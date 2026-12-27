@@ -27,23 +27,23 @@
 - **系统设置 → 用户与群组**：新建本地用户 `e2e`（跑 Xcode / XCUITest 建议选管理员）。
 - **系统设置 → 通用 → 共享**：打开 **屏幕共享（Screen Sharing）** 和 **远程登录（SSH）**，允许 `e2e` 访问。
 
-### 第 2 步：安装并一键初始化
+### 第 2 步：一行安装并初始化（无需 Go 环境）
 
-从 [GitHub Releases](https://github.com/sunny0826/aquarun/releases) 下载预编译静态二进制，或从源码安装：
+直接下载经 SHA-256 校验的预编译静态二进制并启动引导初始化：
 
 ```bash
-git clone https://github.com/sunny0826/aquarun.git
-cd aquarun
-./install.sh --with-skill
+curl -fsSL https://raw.githubusercontent.com/sunny0826/aquarun/main/install.sh | bash
 aquarun init
 ```
-*(或直接 `CGO_ENABLED=0 go install github.com/sunny0826/aquarun/cmd/aquarun@v0.1.0 && aquarun init`。)*
+
+*(也可 `CGO_ENABLED=0 go install github.com/sunny0826/aquarun/cmd/aquarun@latest && aquarun init`，或从 [GitHub Releases](https://github.com/sunny0826/aquarun/releases) 手动下载。)*
 
 `aquarun init` 会一步自动串起所有配置：
 - 校验 `e2e` 用户、SSH（:22）和屏幕共享（:5900），缺哪项自动帮你弹开对应系统设置页；
 - 自动生成本机专用回环密钥 `~/.ssh/id_e2e_local` 并完成免密授权；
 - 自动写入 `0600` 权限的 `~/.config/aquarun/config.json`；
 - 按需询问开启 `DevToolsSecurity` 与 `Automation Mode`（不跑 XCUITest 可加 `--skip-xcuitest` 跳过）；
+- 自动把内嵌的 Agent Skill 与全局规则装进本机已检测到的 Antigravity / Codex / Claude Code（可加 `--skip-agent` 跳过）；
 - 自动拉起虚拟桌面登录窗口（选择 **「登录为你自己」** 后最小化，不要注销），等会话就绪后自动跑 `aquarun doctor` 验证真机 Metal GPU。
 
 > 若自带屏幕共享客户端仍拦截回环，可用 TigerVNC Viewer 直连 `127.0.0.1:5900` 并选择 **「登录为你自己」**。
@@ -52,6 +52,9 @@ aquarun init
 ```bash
 # 重启 Mac 后跑一次：免密建隧道、拉起虚拟桌面并等待就绪
 aquarun connect
+
+# 0.2 秒极速总览（会话、SSH、配置与 Agent 接入状态）
+aquarun status
 
 # 1 秒快速体检（Aqua 会话 + SSH + Metal GPU）
 aquarun check
@@ -98,8 +101,14 @@ aquarun --extra-path ~/flutter/bin -- flutter test integration_test/
 
 ## AI Agent 自动识别接入
 
-- **Skill**：`skills/aquarun/SKILL.md`（执行 `./install.sh --with-skill` 自动安装到 `~/.agents/skills/aquarun/`）。
-- **全局强制规则**：将 `rules/aquarun.md` 放入 `~/.gemini/config/rules/` 或在 `~/.codex/AGENTS.md` / `~/.claude/CLAUDE.md` 中引用，即可让 Agent 在检测到本机装有 `aquarun` 时自动离屏跑测，且重启未重连时只提示你执行 `aquarun connect`，绝不静默退回主屏抢鼠标。
+Skill 与全局规则已经直接内嵌在 `aquarun` 单二进制中（无需 clone 仓库），一条命令即可自动接入本机已安装的 Antigravity / Codex / Claude Code：
+
+```bash
+aquarun install-agent
+aquarun install-agent --dry-run
+```
+
+`aquarun init` 默认会自动执行这一步；接入后 Agent 会在检测到 `aquarun` 时自动离屏跑测，且在重启未重连时只提示执行 `aquarun connect`，绝不静默退回主屏抢鼠标。
 
 ## 安全与使用边界
 

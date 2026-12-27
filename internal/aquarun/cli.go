@@ -71,6 +71,10 @@ func Main(argv []string) int {
 			return RunConnect(argv[1:])
 		case "auto":
 			return RunAuto(argv[1:])
+		case "status":
+			return RunStatus(argv[1:])
+		case "install-agent":
+			return RunInstallAgent(argv[1:])
 		case "version", "--version", "-version":
 			fmt.Printf("aquarun %s\n", Version)
 			return 0
@@ -88,8 +92,10 @@ func Main(argv []string) int {
 	fs.SetOutput(os.Stderr)
 	fs.Usage = func() {
 		fmt.Fprintln(os.Stderr, "Usage:")
-		fmt.Fprintln(os.Stderr, "  aquarun init [flags]           One-time setup (SSH key, config, XCUITest switches, virtual display)")
+		fmt.Fprintln(os.Stderr, "  aquarun init [flags]           One-time setup (SSH key, config, XCUITest switches, agent hooks, virtual display)")
 		fmt.Fprintln(os.Stderr, "  aquarun connect [flags]        Open & wait for secondary virtual desktop (use once after reboot)")
+		fmt.Fprintln(os.Stderr, "  aquarun status [flags]         Instant overview of session, SSH, config, and agent hooks")
+		fmt.Fprintln(os.Stderr, "  aquarun install-agent [flags]  Install embedded skill & rules for Antigravity, Codex, and Claude Code")
 		fmt.Fprintln(os.Stderr, "  aquarun auto [flags] -- <cmd>  CI-friendly auto mode (offscreen if configured & online, foreground on unconfigured/non-macOS runners, exit 75 if offline)")
 		fmt.Fprintln(os.Stderr, "  aquarun doctor [flags]         Diagnose prerequisites with exact fix commands")
 		fmt.Fprintln(os.Stderr, "  aquarun check [flags]          Fast preflight check (Aqua session + Metal GPU)")

@@ -77,6 +77,7 @@ func RunInit(argv []string) int {
 		flagSSHKey     = fs.String("ssh-key", envOr("AQUARUN_SSH_KEY", existing.SSHKey), "Dedicated loopback SSH key path")
 		flagSharedRoot = fs.String("shared-root", envOr("AQUARUN_SHARED_ROOT", existing.SharedRoot), "Shared APFS root directory")
 		flagSkipXCUI   = fs.Bool("skip-xcuitest", false, "Skip DevToolsSecurity / automationmodetool prompts")
+		flagSkipAgent  = fs.Bool("skip-agent", false, "Skip AI coding agent skill/rule installation")
 		flagNoConnect  = fs.Bool("no-connect", false, "Do not open Screen Sharing automatically at the end")
 		preserveFlags  stringList
 	)
@@ -103,12 +104,13 @@ func RunInit(argv []string) int {
 
 	uid, err := ResolveTargetUID(user, LookupUserID, os.Getuid())
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "\n[1/5] Missing macOS user %q: %v\n", user, err)
-		fmt.Fprintf(os.Stderr, "      Create a local macOS user named %q in System Settings -> Users & Groups, then re-run 'aquarun init'.\n", user)
+		fmt.Fprintf(os.Stderr, "\n[1/6] Missing macOS user %q: %v\n", user, err)
+		fmt.Fprintf(os.Stderr, "      In System Settings -> Users & Groups -> Add User... -> Administrator -> Account Name: %s\n", user)
+		fmt.Fprintln(os.Stderr, "      Then re-run 'aquarun init'.")
 		openSystemSettingsPane("x-apple.systempreferences:com.apple.Users-Groups-Settings.extension")
 		return 1
 	}
-	fmt.Printf("[1/5] Found macOS user %s (uid=%d)\n", user, uid)
+	fmt.Printf("[1/6] Found macOS user %s (uid=%d)\n", user, uid)
 
 	missingSharing := []string{}
 	if !tcpListening(22) {
@@ -118,19 +120,19 @@ func RunInit(argv []string) int {
 		missingSharing = append(missingSharing, "Screen Sharing (VNC)")
 	}
 	if len(missingSharing) > 0 {
-		fmt.Fprintf(os.Stderr, "\n[2/5] Please enable in System Settings -> General -> Sharing: %s\n", strings.Join(missingSharing, " + "))
+		fmt.Fprintf(os.Stderr, "\n[2/6] Please enable in System Settings -> General -> Sharing: %s\n", strings.Join(missingSharing, " + "))
 		fmt.Fprintf(os.Stderr, "      Allow user %q access, then re-run 'aquarun init'.\n", user)
 		openSystemSettingsPane("x-apple.systempreferences:com.apple.Sharing-Settings.extension")
 		return 1
 	}
-	fmt.Println("[2/5] Remote Login (:22) and Screen Sharing (:5900) are active")
+	fmt.Println("[2/6] Remote Login (:22) and Screen Sharing (:5900) are active")
 
 	if _, err := os.Stat(sshKey); os.IsNotExist(err) {
 		if err := os.MkdirAll(filepath.Dir(sshKey), 0o700); err != nil {
 			fmt.Fprintf(os.Stderr, "[aquarun] ERROR: create ssh dir: %v\n", err)
 			return 1
 		}
-		fmt.Printf("[3/5] Generating dedicated loopback SSH key: %s\n", sshKey)
+		fmt.Printf("[3/6] Generating dedicated loopback SSH key: %s\n", sshKey)
 		kg := exec.Command("ssh-keygen", "-t", "ed25519", "-N", "", "-f", sshKey)
 		kg.Stdout = os.Stdout
 		kg.Stderr = os.Stderr
@@ -141,7 +143,7 @@ func RunInit(argv []string) int {
 	}
 
 	if _, err := sshRun(user, sshKey, "true", nil); err != nil {
-		fmt.Printf("[3/5] Authorizing %s for %s@127.0.0.1 (enter %s's password once)...\n", sshKey+".pub", user, user)
+		fmt.Printf("[3/6] Authorizing %s for %s@127.0.0.1 (enter %s's password once)...\n", sshKey+".pub", user, user)
 		copyCmd := exec.Command("ssh-copy-id", "-i", sshKey+".pub", fmt.Sprintf("%s@127.0.0.1", user))
 		copyCmd.Stdin = os.Stdin
 		copyCmd.Stdout = os.Stdout
@@ -151,7 +153,7 @@ func RunInit(argv []string) int {
 			return 1
 		}
 	}
-	fmt.Printf("[3/5] Passwordless loopback SSH ready (%s@127.0.0.1)\n", user)
+	fmt.Printf("[3/6] Passwordless loopback SSH ready (%s@127.0.0.1)\n", user)
 
 	cfg := existing
 	cfg.User = user
@@ -162,7 +164,7 @@ func RunInit(argv []string) int {
 		fmt.Fprintf(os.Stderr, "[aquarun] ERROR: write config %s: %v\n", *flagConfig, err)
 		return 1
 	}
-	fmt.Printf("[4/5] Saved config (0600): %s\n", *flagConfig)
+	fmt.Printf("[4/6] Saved config (0600): %s\n", *flagConfig)
 
 	if !*flagSkipXCUI {
 		devOut, _ := exec.Command("/usr/sbin/DevToolsSecurity", "-status").CombinedOutput()
@@ -171,7 +173,7 @@ func RunInit(argv []string) int {
 		autoLower := strings.ToLower(string(autoOut))
 		needAuto := !strings.Contains(autoLower, "does not require user authentication") && !strings.Contains(autoLower, "automation mode is enabled")
 		if needDev || needAuto {
-			fmt.Println("[5/5] XCUITest requires enabling DevToolsSecurity and non-interactive Automation Mode (uses sudo once).")
+			fmt.Println("[5/6] XCUITest requires enabling DevToolsSecurity and non-interactive Automation Mode (uses sudo once).")
 			if promptYesNo(os.Stdin, os.Stdout, "      Enable them now?", true) {
 				if needDev {
 					c := exec.Command("sudo", "/usr/sbin/DevToolsSecurity", "-enable")
@@ -185,10 +187,31 @@ func RunInit(argv []string) int {
 				}
 			}
 		} else {
-			fmt.Println("[5/5] XCUITest switches already enabled")
+			fmt.Println("[5/6] XCUITest switches already enabled")
 		}
 	} else {
-		fmt.Println("[5/5] Skipped XCUITest switches (--skip-xcuitest)")
+		fmt.Println("[5/6] Skipped XCUITest switches (--skip-xcuitest)")
+	}
+
+	if !*flagSkipAgent {
+		if actions, aErr := InstallAgentIntegrations(home, false, false); aErr == nil {
+			installedAny := false
+			for _, a := range actions {
+				if a.Status != "OK" {
+					installedAny = true
+				}
+			}
+			if installedAny {
+				fmt.Println("[6/6] Installed AI coding agent skill & rules:")
+				for _, a := range actions {
+					fmt.Printf("      [%-9s] %-17s %s\n", a.Status, a.Target, a.Path)
+				}
+			} else {
+				fmt.Println("[6/6] AI coding agent skill & rules already up to date")
+			}
+		}
+	} else {
+		fmt.Println("[6/6] Skipped AI coding agent integration (--skip-agent)")
 	}
 
 	raw, ioregErr := exec.Command("ioreg", "-n", "Root", "-d1", "-a").Output()

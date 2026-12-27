@@ -29,21 +29,21 @@ Built as a single static **zero-dependency Go binary** (`CGO_ENABLED=0`, no Pyth
 
 ### 2. Install & run `aquarun init`
 
-Download a prebuilt binary from [GitHub Releases](https://github.com/sunny0826/aquarun/releases), or build from source:
+Install the SHA-256 verified binary (no Go required) and run interactive setup:
 
 ```bash
-git clone https://github.com/sunny0826/aquarun.git
-cd aquarun
-./install.sh --with-skill
+curl -fsSL https://raw.githubusercontent.com/sunny0826/aquarun/main/install.sh | bash
 aquarun init
 ```
-*(Or `CGO_ENABLED=0 go install github.com/sunny0826/aquarun/cmd/aquarun@v0.1.0 && aquarun init`.)*
+
+*(Alternative: `CGO_ENABLED=0 go install github.com/sunny0826/aquarun/cmd/aquarun@latest && aquarun init`, or download from [GitHub Releases](https://github.com/sunny0826/aquarun/releases).)*
 
 `aquarun init` guides you through everything in one shot:
 - verifies user `e2e`, SSH (:22), and Screen Sharing (:5900) (opens the exact System Settings pane if missing);
 - generates a dedicated loopback SSH key (`~/.ssh/id_e2e_local`) and configures passwordless loopback login;
 - writes `~/.config/aquarun/config.json` (`0600`);
 - optionally enables `DevToolsSecurity` and non-interactive `Automation Mode` for XCUITest;
+- automatically installs the embedded AI agent skill & rules for detected agents (Antigravity, Codex, Claude Code; skip with `--skip-agent`);
 - opens Screen Sharing for you to choose **Log in as yourself**, waits until `gui/<uid>` is active, and runs `aquarun doctor` to verify Metal GPU access.
 
 > If macOS's built-in Screen Sharing client still blocks loopback, connect to `127.0.0.1:5900` with TigerVNC Viewer and choose **Log in as yourself**, then minimize the window (do not log out).
@@ -52,6 +52,9 @@ aquarun init
 ```bash
 # Once after rebooting your Mac (opens virtual display & waits until ready)
 aquarun connect
+
+# Instant overview of session, SSH, config, and agent hooks (<0.2s)
+aquarun status
 
 # Fast preflight check (Aqua session + SSH + Metal GPU)
 aquarun check
@@ -118,8 +121,14 @@ Override any field via CLI flags (`--user`, `--ssh-key`, `--shared-root`, `--tim
 
 ## AI Coding Agent Integration
 
-- **Skill**: `skills/aquarun/SKILL.md` (installed to `~/.agents/skills/aquarun/` via `./install.sh --with-skill`).
-- **Always-on Global Rule**: Copy or `@`-include `rules/aquarun.md` in your agent's global rules (e.g. `~/.gemini/config/rules/`, `~/.codex/AGENTS.md`, or `~/.claude/CLAUDE.md`) so agents automatically use `aquarun` whenever `~/.local/bin/aquarun` is installed, and prompt you to run `aquarun connect` instead of silently hijacking your screen after a reboot.
+The Skill and global rule are embedded directly inside the `aquarun` binary (no repo clone needed). Run:
+
+```bash
+aquarun install-agent          # auto-detects Antigravity, Codex, and Claude Code
+aquarun install-agent --dry-run
+```
+
+`aquarun init` runs this automatically. Installed hooks tell coding agents to auto-detect `aquarun`, run `aquarun check` first, and ask you to run `aquarun connect` instead of silently hijacking your screen after a reboot.
 
 ## Security & Scope Notes
 

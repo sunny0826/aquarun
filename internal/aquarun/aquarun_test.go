@@ -281,3 +281,52 @@ func TestResolveAutoModeAllBranches(t *testing.T) {
 		t.Fatalf("expected foreground when fallback enabled, got %+v", dFallback)
 	}
 }
+
+func TestInstallAgentIdempotentAndNoDuplicates(t *testing.T) {
+	home := t.TempDir()
+	for _, d := range []string{".gemini", ".codex", ".claude"} {
+		if err := os.MkdirAll(filepath.Join(home, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	codexAgents := filepath.Join(home, ".codex", "AGENTS.md")
+	if err := os.WriteFile(codexAgents, []byte("@/tmp/other.md\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	preview, err := InstallAgentIntegrations(home, false, true)
+	if err != nil || len(preview) != 5 {
+		t.Fatalf("expected 5 dry-run actions, got %d err=%v", len(preview), err)
+	}
+	if fileExists(filepath.Join(home, ".agents", "skills", "aquarun", "SKILL.md")) {
+		t.Fatal("dry-run should not write files")
+	}
+
+	first, err := InstallAgentIntegrations(home, false, false)
+	if err != nil || len(first) != 5 {
+		t.Fatalf("expected 5 installed actions, got %d err=%v", len(first), err)
+	}
+	for _, a := range first {
+		if a.Status != "INSTALLED" && a.Status != "LINKED" {
+			t.Fatalf("expected INSTALLED/LINKED on first run, got %+v", a)
+		}
+	}
+	rawCodex, err := os.ReadFile(codexAgents)
+	if err != nil || !strings.Contains(string(rawCodex), "@"+filepath.Join(home, ".agents", "rules", "aquarun.md")) {
+		t.Fatalf("expected canonical rule include in codex AGENTS.md, got %q", string(rawCodex))
+	}
+
+	second, err := InstallAgentIntegrations(home, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range second {
+		if a.Status != "OK" {
+			t.Fatalf("expected OK on idempotent second run, got %+v", a)
+		}
+	}
+	rawCodex2, _ := os.ReadFile(codexAgents)
+	if strings.Count(string(rawCodex2), "aquarun.md") != 1 {
+		t.Fatalf("duplicate include written to AGENTS.md: %q", string(rawCodex2))
+	}
+}
