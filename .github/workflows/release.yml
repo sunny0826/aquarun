@@ -1,0 +1,56 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: false
+      - name: Vet and test
+        run: |
+          go vet ./...
+          go test -race -count=1 ./...
+      - name: Build release archives
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          VER="${TAG#v}"
+          mkdir -p dist
+          for ARCH in arm64 amd64; do
+            STAGE="dist/stage-${ARCH}"
+            mkdir -p "${STAGE}"
+            CGO_ENABLED=0 GOOS=darwin GOARCH="${ARCH}" \
+              go build -trimpath \
+              -ldflags="-s -w -X github.com/sunny0826/aquarun/internal/aquarun.Version=${TAG}" \
+              -o "${STAGE}/aquarun" ./cmd/aquarun
+            cp LICENSE README.md README.zh-CN.md "${STAGE}/"
+            tar -C "${STAGE}" -czf "dist/aquarun_${VER}_darwin_${ARCH}.tar.gz" aquarun LICENSE README.md README.zh-CN.md
+            rm -rf "${STAGE}"
+          done
+          (cd dist && sha256sum aquarun_*.tar.gz > checksums.txt)
+          ls -lh dist/
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          gh release create "${TAG}" \
+            dist/aquarun_*.tar.gz \
+            dist/checksums.txt \
+            --title "aquarun ${TAG}" \
+            --generate-notes

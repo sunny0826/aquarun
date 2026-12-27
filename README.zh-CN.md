@@ -28,13 +28,16 @@
 - **系统设置 → 通用 → 共享**：打开 **屏幕共享（Screen Sharing）** 和 **远程登录（SSH）**，允许 `e2e` 访问。
 
 ### 第 2 步：安装并一键初始化
+
+从 [GitHub Releases](https://github.com/sunny0826/aquarun/releases) 下载预编译静态二进制，或从源码安装：
+
 ```bash
 git clone https://github.com/sunny0826/aquarun.git
 cd aquarun
 ./install.sh --with-skill
 aquarun init
 ```
-*(或直接 `CGO_ENABLED=0 go install github.com/sunny0826/aquarun/cmd/aquarun@latest && aquarun init`。)*
+*(或直接 `CGO_ENABLED=0 go install github.com/sunny0826/aquarun/cmd/aquarun@v0.1.0 && aquarun init`。)*
 
 `aquarun init` 会一步自动串起所有配置：
 - 校验 `e2e` 用户、SSH（:22）和屏幕共享（:5900），缺哪项自动帮你弹开对应系统设置页；
@@ -80,7 +83,7 @@ aquarun --extra-path ~/flutter/bin -- flutter test integration_test/
 
 ```yaml
 - id: ui-e2e
-  uses: sunny0826/aquarun@v1
+  uses: sunny0826/aquarun@v0.1.0
   with:
     run: xcodebuild test -scheme MyAppUITests -destination platform=macOS
     preserve-paths: build,DerivedData

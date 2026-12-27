@@ -8,7 +8,8 @@ SKILL_DIR="${HOME}/.agents/skills/aquarun"
 mkdir -p "${BIN_DIR}"
 (
   cd "${REPO_DIR}"
-  CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "${BIN_DIR}/aquarun" ./cmd/aquarun
+  VER="$(git describe --tags --always --dirty 2>/dev/null || echo dev)"
+  CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X github.com/sunny0826/aquarun/internal/aquarun.Version=${VER}" -o "${BIN_DIR}/aquarun" ./cmd/aquarun
 )
 chmod 755 "${BIN_DIR}/aquarun"
 echo "Installed CLI: ${BIN_DIR}/aquarun"

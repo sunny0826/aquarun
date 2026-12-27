@@ -10,6 +10,8 @@ import (
 	"strings"
 )
 
+var Version = "dev"
+
 var passthroughEnvKeys = []string{
 	"GOPROXY", "GOTOOLCHAIN",
 	"ALL_PROXY", "all_proxy",
@@ -69,6 +71,9 @@ func Main(argv []string) int {
 			return RunConnect(argv[1:])
 		case "auto":
 			return RunAuto(argv[1:])
+		case "version", "--version", "-version":
+			fmt.Printf("aquarun %s\n", Version)
+			return 0
 		case "doctor":
 			return Main(append([]string{"--doctor"}, argv[1:]...))
 		case "check":
@@ -88,6 +93,7 @@ func Main(argv []string) int {
 		fmt.Fprintln(os.Stderr, "  aquarun auto [flags] -- <cmd>  CI-friendly auto mode (offscreen if configured & online, foreground on unconfigured/non-macOS runners, exit 75 if offline)")
 		fmt.Fprintln(os.Stderr, "  aquarun doctor [flags]         Diagnose prerequisites with exact fix commands")
 		fmt.Fprintln(os.Stderr, "  aquarun check [flags]          Fast preflight check (Aqua session + Metal GPU)")
+		fmt.Fprintln(os.Stderr, "  aquarun version                Print aquarun version")
 		fmt.Fprintln(os.Stderr, "  aquarun [flags] [--] <cmd...>  Run command in secondary user's offscreen Aqua session")
 		fmt.Fprintln(os.Stderr, "\nFlags:")
 		fs.PrintDefaults()

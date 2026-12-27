@@ -28,13 +28,16 @@ Built as a single static **zero-dependency Go binary** (`CGO_ENABLED=0`, no Pyth
 - **System Settings → General → Sharing**: enable **Screen Sharing** and **Remote Login (SSH)** and allow `e2e`.
 
 ### 2. Install & run `aquarun init`
+
+Download a prebuilt binary from [GitHub Releases](https://github.com/sunny0826/aquarun/releases), or build from source:
+
 ```bash
 git clone https://github.com/sunny0826/aquarun.git
 cd aquarun
 ./install.sh --with-skill
 aquarun init
 ```
-*(Or `CGO_ENABLED=0 go install github.com/sunny0826/aquarun/cmd/aquarun@latest && aquarun init`.)*
+*(Or `CGO_ENABLED=0 go install github.com/sunny0826/aquarun/cmd/aquarun@v0.1.0 && aquarun init`.)*
 
 `aquarun init` guides you through everything in one shot:
 - verifies user `e2e`, SSH (:22), and Screen Sharing (:5900) (opens the exact System Settings pane if missing);
@@ -100,7 +103,7 @@ Override any field via CLI flags (`--user`, `--ssh-key`, `--shared-root`, `--tim
 
 ```yaml
 - id: ui-e2e
-  uses: sunny0826/aquarun@v1
+  uses: sunny0826/aquarun@v0.1.0
   with:
     run: xcodebuild test -scheme MyAppUITests -destination platform=macOS
     preserve-paths: build,DerivedData
