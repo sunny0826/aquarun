@@ -124,7 +124,7 @@ Override any field via CLI flags (`--user`, `--ssh-key`, `--shared-root`, `--tim
 
 ```yaml
 - id: ui-e2e
-  uses: sunny0826/aquarun@v0.1.0
+  uses: sunny0826/aquarun@v0.2.0
   with:
     run: xcodebuild test -scheme MyAppUITests -destination platform=macOS
     preserve-paths: build,DerivedData
