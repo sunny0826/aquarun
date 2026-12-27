@@ -129,12 +129,14 @@ func Main(argv []string) int {
 		flagNoSync     = fs.Bool("no-sync", false, "Skip workspace rsync and run inside /tmp")
 		flagNoMise     = fs.Bool("no-mise", false, "Skip automatic mise trust/install")
 		preserveFlags  stringList
+		syncBackFlags  stringList
 		excludeFlags   stringList
 		extraPathFlags stringList
 		envFlags       stringList
 		assetFlags     stringList
 	)
 	fs.Var(&preserveFlags, "preserve-path", "Relative path kept across syncs & granted caller ACL (repeatable)")
+	fs.Var(&syncBackFlags, "sync-back", "Relative directory synced back from offscreen workspace after run, even on failure (repeatable)")
 	fs.Var(&excludeFlags, "exclude", "Additional rsync exclude pattern (repeatable)")
 	fs.Var(&extraPathFlags, "extra-path", "Additional PATH entry inside the offscreen session (repeatable)")
 	fs.Var(&envFlags, "env", "Forward env var (KEY=VAL or KEY, repeatable)")
@@ -191,6 +193,7 @@ func Main(argv []string) int {
 	}
 
 	preservePaths := cleanRelPaths(append(append([]string{}, cfg.PreservePaths...), preserveFlags...))
+	syncBackPaths := cleanRelPaths(syncBackFlags)
 	excludes := append(append([]string{}, cfg.Excludes...), excludeFlags...)
 	extraPaths := cleanExtraPaths(append(append([]string{}, cfg.ExtraPaths...), extraPathFlags...))
 
@@ -221,6 +224,7 @@ func Main(argv []string) int {
 		envVars[k] = staged
 	}
 
+	localRoot := ""
 	workspaceRoot := ""
 	workdir := "/tmp"
 	if !*flagNoSync {
@@ -230,6 +234,7 @@ func Main(argv []string) int {
 			return 1
 		}
 		root, rel := DetectSyncRoot(cwd)
+		localRoot = root
 		fmt.Printf("[aquarun] Syncing %s -> %s (%s)...\n", filepath.Base(root), user, filepath.Join(sharedRoot, "workspaces"))
 		ws, syncErr := SyncWorkspace(root, user, sshKey, sharedRoot, preservePaths, excludes)
 		if syncErr != nil {
@@ -258,8 +263,12 @@ func Main(argv []string) int {
 		Timeout:       *flagTimeout,
 		UseMise:       !*flagNoMise,
 		PreservePaths: preservePaths,
+		SyncBackPaths: syncBackPaths,
 		ExtraPaths:    extraPaths,
 	})
+	if workspaceRoot != "" && localRoot != "" && len(syncBackPaths) > 0 {
+		SyncBackWorkspacePaths(workspaceRoot, localRoot, user, sshKey, syncBackPaths)
+	}
 	if runErr != nil {
 		fmt.Fprintf(os.Stderr, "[aquarun] ERROR: %v\n", runErr)
 		return 1

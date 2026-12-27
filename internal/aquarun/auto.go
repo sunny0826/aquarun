@@ -53,12 +53,19 @@ func firstLine(s string) string {
 	return line
 }
 
-func runForeground(cmdArgs []string) int {
+func runForeground(cmdArgs []string, extraEnv map[string]string) int {
 	if len(cmdArgs) == 0 {
 		fmt.Fprintln(os.Stderr, "[aquarun] ERROR: specify a command to run")
 		return 2
 	}
 	cmd := exec.Command(cmdArgs[0], cmdArgs[1:]...)
+	if len(extraEnv) > 0 {
+		env := os.Environ()
+		for k, v := range extraEnv {
+			env = append(env, k+"="+v)
+		}
+		cmd.Env = env
+	}
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
@@ -104,12 +111,14 @@ func RunAuto(argv []string) int {
 		flagNoSync          = fs.Bool("no-sync", false, "Skip workspace rsync and run inside /tmp")
 		flagNoMise          = fs.Bool("no-mise", false, "Skip automatic mise trust/install")
 		preserveFlags       stringList
+		syncBackFlags       stringList
 		excludeFlags        stringList
 		extraPathFlags      stringList
 		envFlags            stringList
 		assetFlags          stringList
 	)
 	fs.Var(&preserveFlags, "preserve-path", "Relative path kept across syncs & granted caller ACL (repeatable)")
+	fs.Var(&syncBackFlags, "sync-back", "Relative directory synced back after offscreen run (repeatable)")
 	fs.Var(&excludeFlags, "exclude", "Additional rsync exclude pattern (repeatable)")
 	fs.Var(&extraPathFlags, "extra-path", "Additional PATH entry inside the offscreen session (repeatable)")
 	fs.Var(&envFlags, "env", "Forward env var (KEY=VAL or KEY, repeatable)")
@@ -152,8 +161,19 @@ func RunAuto(argv []string) int {
 
 	switch decision.Mode {
 	case "foreground":
+		fgEnv := map[string]string{}
+		for _, item := range envFlags {
+			if k, v, ok := strings.Cut(item, "="); ok {
+				fgEnv[k] = v
+			}
+		}
+		for _, item := range assetFlags {
+			if k, rawPath, ok := strings.Cut(item, "="); ok && strings.TrimSpace(k) != "" {
+				fgEnv[k] = ExpandHome(rawPath)
+			}
+		}
 		fmt.Printf("[aquarun] mode=foreground (%s)\n", decision.Reason)
-		return runForeground(cmdArgs)
+		return runForeground(cmdArgs, fgEnv)
 	case "unavailable":
 		fmt.Fprintf(os.Stderr, "[aquarun] mode=unavailable (%s); refusing to hijack primary desktop (exit %d)\n", decision.Reason, *flagUnavailableExit)
 		return *flagUnavailableExit
@@ -175,6 +195,9 @@ func RunAuto(argv []string) int {
 		}
 		for _, p := range preserveFlags {
 			forward = append(forward, "--preserve-path", p)
+		}
+		for _, sb := range syncBackFlags {
+			forward = append(forward, "--sync-back", sb)
 		}
 		for _, ex := range excludeFlags {
 			forward = append(forward, "--exclude", ex)

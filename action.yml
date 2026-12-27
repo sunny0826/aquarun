@@ -17,8 +17,20 @@ inputs:
     description: "Comma-separated relative paths to keep across syncs and grant caller ACLs (e.g. 'build,DerivedData')."
     required: false
     default: ""
+  sync-back-paths:
+    description: "Comma-separated relative directories synced back into workspace after offscreen runs (even on failure, e.g. for actions/upload-artifact)."
+    required: false
+    default: ""
   extra-paths:
     description: "Comma-separated extra PATH directories inside the offscreen session."
+    required: false
+    default: ""
+  env-vars:
+    description: "Comma-separated environment variable names (or KEY=VALUE pairs) forwarded into the offscreen session."
+    required: false
+    default: ""
+  stage-assets:
+    description: "Newline-separated ENV_NAME=/local/path entries staged via APFS CoW when offscreen (exported as-is in foreground)."
     required: false
     default: ""
   timeout:
@@ -50,7 +62,10 @@ runs:
         AQUARUN_ACTION_SHELL: ${{ inputs.shell }}
         AQUARUN_ACTION_UNAVAILABLE_EXIT: ${{ inputs.unavailable-exit-code }}
         AQUARUN_ACTION_PRESERVE_PATHS: ${{ inputs.preserve-paths }}
+        AQUARUN_ACTION_SYNC_BACK_PATHS: ${{ inputs.sync-back-paths }}
         AQUARUN_ACTION_EXTRA_PATHS: ${{ inputs.extra-paths }}
+        AQUARUN_ACTION_ENV_VARS: ${{ inputs.env-vars }}
+        AQUARUN_ACTION_STAGE_ASSETS: ${{ inputs.stage-assets }}
         AQUARUN_ACTION_TIMEOUT: ${{ inputs.timeout }}
         AQUARUN_ACTION_FALLBACK_FG: ${{ inputs.fallback-foreground }}
       run: |
@@ -59,6 +74,19 @@ runs:
         if [ "$(uname -s)" != "Darwin" ] || ! command -v aquarun >/dev/null 2>&1; then
           echo "[aquarun-action] mode=foreground (aquarun not installed on runner)"
           echo "mode=foreground" >> "${GITHUB_OUTPUT}"
+          if [ -n "${AQUARUN_ACTION_STAGE_ASSETS}" ]; then
+            while IFS= read -r line; do
+              line="${line#"${line%%[![:space:]]*}"}"
+              line="${line%"${line##*[![:space:]]}"}"
+              case "$line" in
+                *=*)
+                  k="${line%%=*}"
+                  v="${line#*=}"
+                  [ -n "$k" ] && [ -n "$v" ] && export "${k}=${v}"
+                  ;;
+              esac
+            done <<< "${AQUARUN_ACTION_STAGE_ASSETS}"
+          fi
           exec "${AQUARUN_ACTION_SHELL}" -euo pipefail -c "${AQUARUN_ACTION_CMD}"
         fi
 
@@ -77,6 +105,14 @@ runs:
             [ -n "$p" ] && args+=(--preserve-path "$p")
           done
         fi
+        if [ -n "${AQUARUN_ACTION_SYNC_BACK_PATHS}" ]; then
+          IFS=',' read -ra _sb <<< "${AQUARUN_ACTION_SYNC_BACK_PATHS}"
+          for p in "${_sb[@]}"; do
+            p="${p#"${p%%[![:space:]]*}"}"
+            p="${p%"${p##*[![:space:]]}"}"
+            [ -n "$p" ] && args+=(--sync-back "$p")
+          done
+        fi
         if [ -n "${AQUARUN_ACTION_EXTRA_PATHS}" ]; then
           IFS=',' read -ra _ep <<< "${AQUARUN_ACTION_EXTRA_PATHS}"
           for p in "${_ep[@]}"; do
@@ -84,6 +120,27 @@ runs:
             p="${p%"${p##*[![:space:]]}"}"
             [ -n "$p" ] && args+=(--extra-path "$p")
           done
+        fi
+        if [ -n "${AQUARUN_ACTION_ENV_VARS}" ]; then
+          IFS=',' read -ra _ev <<< "${AQUARUN_ACTION_ENV_VARS}"
+          for item in "${_ev[@]}"; do
+            item="${item#"${item%%[![:space:]]*}"}"
+            item="${item%"${item##*[![:space:]]}"}"
+            [ -n "$item" ] && args+=(--env "$item")
+          done
+        fi
+        if [ -n "${AQUARUN_ACTION_STAGE_ASSETS}" ]; then
+          while IFS= read -r line; do
+            line="${line#"${line%%[![:space:]]*}"}"
+            line="${line%"${line##*[![:space:]]}"}"
+            case "$line" in
+              *=*)
+                k="${line%%=*}"
+                v="${line#*=}"
+                [ -n "$k" ] && [ -n "$v" ] && [ -e "$v" ] && args+=(--stage-asset "${k}=${v}")
+                ;;
+            esac
+          done <<< "${AQUARUN_ACTION_STAGE_ASSETS}"
         fi
         args+=(-- "${AQUARUN_ACTION_SHELL}" -euo pipefail -c "${AQUARUN_ACTION_CMD}")
         exec aquarun "${args[@]}"

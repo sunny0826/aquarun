@@ -27,6 +27,7 @@ type JobSpec struct {
 	CallerUser    string            `json:"caller_user"`
 	UseMise       bool              `json:"use_mise"`
 	PreservePaths []string          `json:"preserve_paths"`
+	SyncBackPaths []string          `json:"sync_back_paths,omitempty"`
 	ExtraPaths    []string          `json:"extra_paths,omitempty"`
 	ExitFile      string            `json:"exit_file"`
 }
@@ -43,6 +44,7 @@ type RunOptions struct {
 	Timeout       int
 	UseMise       bool
 	PreservePaths []string
+	SyncBackPaths []string
 	ExtraPaths    []string
 	Output        io.Writer
 }
@@ -114,6 +116,7 @@ func RunInAquaSession(opts RunOptions) (int, error) {
 		CallerUser:    CurrentUsername(),
 		UseMise:       opts.UseMise,
 		PreservePaths: cleanRelPaths(opts.PreservePaths),
+		SyncBackPaths: cleanRelPaths(opts.SyncBackPaths),
 		ExtraPaths:    cleanExtraPaths(opts.ExtraPaths),
 		ExitFile:      exitFile,
 	}
@@ -211,7 +214,8 @@ func ExecJobFile(path string) int {
 	defer func() {
 		if spec.WorkspaceRoot != "" && spec.CallerUser != "" {
 			acl := fmt.Sprintf("user:%s allow read,write,execute,delete,append,file_inherit,directory_inherit", spec.CallerUser)
-			for _, rel := range spec.PreservePaths {
+			aclPaths := cleanRelPaths(append(append([]string{}, spec.PreservePaths...), spec.SyncBackPaths...))
+			for _, rel := range aclPaths {
 				target := filepath.Join(spec.WorkspaceRoot, rel)
 				if _, err := os.Stat(target); err == nil {
 					_ = exec.Command("chmod", "-R", "+a", acl, target).Run()

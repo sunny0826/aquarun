@@ -361,3 +361,13 @@ func TestConfigMutationAndChecksumParsing(t *testing.T) {
 		t.Fatalf("unexpected doctor JSON: rc=%d out=%s", rcJSON, outJSON)
 	}
 }
+
+func TestBuildSyncBackArgs(t *testing.T) {
+	args := BuildSyncBackArgs("/Users/Shared/aquarun/workspaces/app-1", "/tmp/work", "/studio/build/out/", "e2e", "/tmp/id_e2e")
+	if args[len(args)-2] != "e2e@127.0.0.1:/Users/Shared/aquarun/workspaces/app-1/studio/build/out/" {
+		t.Fatalf("unexpected remote src: %v", args)
+	}
+	if args[len(args)-1] != "/tmp/work/studio/build/out/" {
+		t.Fatalf("unexpected local dst: %v", args)
+	}
+}

@@ -99,6 +99,41 @@ func SyncWorkspace(root, user, sshKey, sharedRoot string, preservePaths, extraEx
 	return dest, nil
 }
 
+func BuildSyncBackArgs(remoteRoot, localRoot, relPath, user, sshKey string) []string {
+	rsh := []string{"ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new"}
+	if key := ExpandHome(sshKey); key != "" {
+		rsh = append(rsh, "-i", key)
+	}
+	quotedRsh := make([]string, len(rsh))
+	for i, part := range rsh {
+		quotedRsh[i] = ShellQuote(part)
+	}
+	cleanRel := strings.Trim(strings.TrimSpace(relPath), "/")
+	remoteSrc := fmt.Sprintf("%s@127.0.0.1:%s/", user, filepath.Join(remoteRoot, cleanRel))
+	localDst := filepath.Join(localRoot, cleanRel) + "/"
+	return []string{"-a", "-e", strings.Join(quotedRsh, " "), remoteSrc, localDst}
+}
+
+func SyncBackWorkspacePaths(remoteRoot, localRoot, user, sshKey string, relPaths []string) {
+	for _, rel := range cleanRelPaths(relPaths) {
+		remoteDir := filepath.Join(remoteRoot, rel)
+		checkCmd := fmt.Sprintf("[ -d %s ] && echo EXISTS", ShellQuote(remoteDir))
+		out, err := sshRun(user, sshKey, checkCmd, nil)
+		if err != nil || !strings.Contains(string(out), "EXISTS") {
+			continue
+		}
+		localDir := filepath.Join(localRoot, rel)
+		if err := os.MkdirAll(localDir, 0o755); err != nil {
+			fmt.Fprintf(os.Stderr, "[aquarun] WARN: create sync-back dir %s: %v\n", localDir, err)
+			continue
+		}
+		args := BuildSyncBackArgs(remoteRoot, localRoot, rel, user, sshKey)
+		if out, err := exec.Command("rsync", args...).CombinedOutput(); err != nil {
+			fmt.Fprintf(os.Stderr, "[aquarun] WARN: sync-back %s failed: %v (%s)\n", rel, err, strings.TrimSpace(string(out)))
+		}
+	}
+}
+
 func StageAsset(envName, srcRaw, user, sshKey, sharedRoot string) (string, error) {
 	src, err := filepath.Abs(ExpandHome(srcRaw))
 	if err != nil {
