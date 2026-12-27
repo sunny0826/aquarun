@@ -1,0 +1,89 @@
+name: "aquarun — macOS Offscreen UI E2E"
+description: "Run macOS native GUI, XCUITest, and Metal GPU tests offscreen on developer self-hosted Macs, and transparently in foreground on cloud or dedicated runners."
+
+inputs:
+  run:
+    description: "Shell command to execute."
+    required: true
+  working-directory:
+    description: "Working directory for the command."
+    required: false
+    default: "."
+  unavailable-exit-code:
+    description: "Exit code returned when aquarun is configured on the host but the secondary Aqua session is offline."
+    required: false
+    default: "75"
+  preserve-paths:
+    description: "Comma-separated relative paths to keep across syncs and grant caller ACLs (e.g. 'build,DerivedData')."
+    required: false
+    default: ""
+  extra-paths:
+    description: "Comma-separated extra PATH directories inside the offscreen session."
+    required: false
+    default: ""
+  timeout:
+    description: "Optional execution timeout in seconds (defaults to host aquarun config)."
+    required: false
+    default: ""
+  fallback-foreground:
+    description: "Set to 'true' to run in foreground if the configured offscreen session is offline (default: false)."
+    required: false
+    default: "false"
+  shell:
+    description: "Shell binary used to run the command (default: bash)."
+    required: false
+    default: "bash"
+
+outputs:
+  mode:
+    description: "Execution mode used: offscreen, foreground, or unavailable."
+    value: ${{ steps.exec.outputs.mode }}
+
+runs:
+  using: composite
+  steps:
+    - id: exec
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        AQUARUN_ACTION_CMD: ${{ inputs.run }}
+        AQUARUN_ACTION_SHELL: ${{ inputs.shell }}
+        AQUARUN_ACTION_UNAVAILABLE_EXIT: ${{ inputs.unavailable-exit-code }}
+        AQUARUN_ACTION_PRESERVE_PATHS: ${{ inputs.preserve-paths }}
+        AQUARUN_ACTION_EXTRA_PATHS: ${{ inputs.extra-paths }}
+        AQUARUN_ACTION_TIMEOUT: ${{ inputs.timeout }}
+        AQUARUN_ACTION_FALLBACK_FG: ${{ inputs.fallback-foreground }}
+      run: |
+        set -euo pipefail
+        export PATH="${HOME}/.local/bin:/opt/homebrew/bin:/usr/local/bin:${PATH}"
+        if [ "$(uname -s)" != "Darwin" ] || ! command -v aquarun >/dev/null 2>&1; then
+          echo "[aquarun-action] mode=foreground (aquarun not installed on runner)"
+          echo "mode=foreground" >> "${GITHUB_OUTPUT}"
+          exec "${AQUARUN_ACTION_SHELL}" -euo pipefail -c "${AQUARUN_ACTION_CMD}"
+        fi
+
+        args=(auto --unavailable-exit "${AQUARUN_ACTION_UNAVAILABLE_EXIT}")
+        if [ "${AQUARUN_ACTION_FALLBACK_FG}" = "true" ]; then
+          args+=(--fallback-foreground)
+        fi
+        if [ -n "${AQUARUN_ACTION_TIMEOUT}" ]; then
+          args+=(--timeout "${AQUARUN_ACTION_TIMEOUT}")
+        fi
+        if [ -n "${AQUARUN_ACTION_PRESERVE_PATHS}" ]; then
+          IFS=',' read -ra _pp <<< "${AQUARUN_ACTION_PRESERVE_PATHS}"
+          for p in "${_pp[@]}"; do
+            p="${p#"${p%%[![:space:]]*}"}"
+            p="${p%"${p##*[![:space:]]}"}"
+            [ -n "$p" ] && args+=(--preserve-path "$p")
+          done
+        fi
+        if [ -n "${AQUARUN_ACTION_EXTRA_PATHS}" ]; then
+          IFS=',' read -ra _ep <<< "${AQUARUN_ACTION_EXTRA_PATHS}"
+          for p in "${_ep[@]}"; do
+            p="${p#"${p%%[![:space:]]*}"}"
+            p="${p%"${p##*[![:space:]]}"}"
+            [ -n "$p" ] && args+=(--extra-path "$p")
+          done
+        fi
+        args+=(-- "${AQUARUN_ACTION_SHELL}" -euo pipefail -c "${AQUARUN_ACTION_CMD}")
+        exec aquarun "${args[@]}"

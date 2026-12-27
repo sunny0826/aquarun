@@ -1,0 +1,303 @@
+package aquarun
+
+import (
+	"bufio"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"time"
+)
+
+const defaultVNCTunnelPort = 5901
+
+func SaveConfig(path string, cfg Config) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	cfg.PreservePaths = cleanRelPaths(cfg.PreservePaths)
+	cfg.Excludes = cleanRelPaths(cfg.Excludes)
+	cfg.ExtraPaths = cleanExtraPaths(cfg.ExtraPaths)
+	raw, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return err
+	}
+	raw = append(raw, '\n')
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		return err
+	}
+	return os.Chmod(path, 0o600)
+}
+
+func promptYesNo(in io.Reader, out io.Writer, question string, defaultYes bool) bool {
+	hint := "[y/N]"
+	if defaultYes {
+		hint = "[Y/n]"
+	}
+	fmt.Fprintf(out, "%s %s: ", question, hint)
+	reader := bufio.NewReader(in)
+	line, err := reader.ReadString('\n')
+	if err != nil && len(line) == 0 {
+		return defaultYes
+	}
+	ans := strings.ToLower(strings.TrimSpace(line))
+	if ans == "" {
+		return defaultYes
+	}
+	return ans == "y" || ans == "yes"
+}
+
+func openSystemSettingsPane(paneURL string) {
+	if runtime.GOOS == "darwin" {
+		_ = exec.Command("open", paneURL).Run()
+	}
+}
+
+func RunInit(argv []string) int {
+	if runtime.GOOS != "darwin" {
+		fmt.Fprintln(os.Stderr, "[aquarun] ERROR: aquarun init requires macOS")
+		return 2
+	}
+
+	cfgPath := preScanConfigFlag(argv)
+	existing := LoadConfig(cfgPath)
+
+	fs := flag.NewFlagSet("aquarun init", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	var (
+		flagConfig     = fs.String("config", cfgPath, "Config file path")
+		flagUser       = fs.String("user", envOr("AQUARUN_USER", existing.User), "Secondary macOS username")
+		flagSSHKey     = fs.String("ssh-key", envOr("AQUARUN_SSH_KEY", existing.SSHKey), "Dedicated loopback SSH key path")
+		flagSharedRoot = fs.String("shared-root", envOr("AQUARUN_SHARED_ROOT", existing.SharedRoot), "Shared APFS root directory")
+		flagSkipXCUI   = fs.Bool("skip-xcuitest", false, "Skip DevToolsSecurity / automationmodetool prompts")
+		flagNoConnect  = fs.Bool("no-connect", false, "Do not open Screen Sharing automatically at the end")
+		preserveFlags  stringList
+	)
+	fs.Var(&preserveFlags, "preserve-path", "Relative path kept across syncs (repeatable)")
+	if err := fs.Parse(argv); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+
+	user := strings.TrimSpace(*flagUser)
+	if user == "" {
+		user = "e2e"
+	}
+	home, _ := os.UserHomeDir()
+	sshKey := ExpandHome(*flagSSHKey)
+	if sshKey == "" {
+		sshKey = filepath.Join(home, ".ssh", fmt.Sprintf("id_%s_local", user))
+	}
+	sharedRoot := ExpandHome(*flagSharedRoot)
+
+	fmt.Printf("== aquarun init (target user: %s) ==\n", user)
+
+	uid, err := ResolveTargetUID(user, LookupUserID, os.Getuid())
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "\n[1/5] Missing macOS user %q: %v\n", user, err)
+		fmt.Fprintf(os.Stderr, "      Create a local macOS user named %q in System Settings -> Users & Groups, then re-run 'aquarun init'.\n", user)
+		openSystemSettingsPane("x-apple.systempreferences:com.apple.Users-Groups-Settings.extension")
+		return 1
+	}
+	fmt.Printf("[1/5] Found macOS user %s (uid=%d)\n", user, uid)
+
+	missingSharing := []string{}
+	if !tcpListening(22) {
+		missingSharing = append(missingSharing, "Remote Login (SSH)")
+	}
+	if !tcpListening(5900) {
+		missingSharing = append(missingSharing, "Screen Sharing (VNC)")
+	}
+	if len(missingSharing) > 0 {
+		fmt.Fprintf(os.Stderr, "\n[2/5] Please enable in System Settings -> General -> Sharing: %s\n", strings.Join(missingSharing, " + "))
+		fmt.Fprintf(os.Stderr, "      Allow user %q access, then re-run 'aquarun init'.\n", user)
+		openSystemSettingsPane("x-apple.systempreferences:com.apple.Sharing-Settings.extension")
+		return 1
+	}
+	fmt.Println("[2/5] Remote Login (:22) and Screen Sharing (:5900) are active")
+
+	if _, err := os.Stat(sshKey); os.IsNotExist(err) {
+		if err := os.MkdirAll(filepath.Dir(sshKey), 0o700); err != nil {
+			fmt.Fprintf(os.Stderr, "[aquarun] ERROR: create ssh dir: %v\n", err)
+			return 1
+		}
+		fmt.Printf("[3/5] Generating dedicated loopback SSH key: %s\n", sshKey)
+		kg := exec.Command("ssh-keygen", "-t", "ed25519", "-N", "", "-f", sshKey)
+		kg.Stdout = os.Stdout
+		kg.Stderr = os.Stderr
+		if err := kg.Run(); err != nil {
+			fmt.Fprintf(os.Stderr, "[aquarun] ERROR: ssh-keygen failed: %v\n", err)
+			return 1
+		}
+	}
+
+	if _, err := sshRun(user, sshKey, "true", nil); err != nil {
+		fmt.Printf("[3/5] Authorizing %s for %s@127.0.0.1 (enter %s's password once)...\n", sshKey+".pub", user, user)
+		copyCmd := exec.Command("ssh-copy-id", "-i", sshKey+".pub", fmt.Sprintf("%s@127.0.0.1", user))
+		copyCmd.Stdin = os.Stdin
+		copyCmd.Stdout = os.Stdout
+		copyCmd.Stderr = os.Stderr
+		if err := copyCmd.Run(); err != nil {
+			fmt.Fprintf(os.Stderr, "[aquarun] ERROR: ssh-copy-id failed: %v\n", err)
+			return 1
+		}
+	}
+	fmt.Printf("[3/5] Passwordless loopback SSH ready (%s@127.0.0.1)\n", user)
+
+	cfg := existing
+	cfg.User = user
+	cfg.SSHKey = sshKey
+	cfg.SharedRoot = sharedRoot
+	cfg.PreservePaths = cleanRelPaths(append(append([]string{}, existing.PreservePaths...), preserveFlags...))
+	if err := SaveConfig(*flagConfig, cfg); err != nil {
+		fmt.Fprintf(os.Stderr, "[aquarun] ERROR: write config %s: %v\n", *flagConfig, err)
+		return 1
+	}
+	fmt.Printf("[4/5] Saved config (0600): %s\n", *flagConfig)
+
+	if !*flagSkipXCUI {
+		devOut, _ := exec.Command("/usr/sbin/DevToolsSecurity", "-status").CombinedOutput()
+		autoOut, _ := exec.Command("/usr/bin/automationmodetool").CombinedOutput()
+		needDev := !strings.Contains(strings.ToLower(string(devOut)), "enabled")
+		autoLower := strings.ToLower(string(autoOut))
+		needAuto := !strings.Contains(autoLower, "does not require user authentication") && !strings.Contains(autoLower, "automation mode is enabled")
+		if needDev || needAuto {
+			fmt.Println("[5/5] XCUITest requires enabling DevToolsSecurity and non-interactive Automation Mode (uses sudo once).")
+			if promptYesNo(os.Stdin, os.Stdout, "      Enable them now?", true) {
+				if needDev {
+					c := exec.Command("sudo", "/usr/sbin/DevToolsSecurity", "-enable")
+					c.Stdin, c.Stdout, c.Stderr = os.Stdin, os.Stdout, os.Stderr
+					_ = c.Run()
+				}
+				if needAuto {
+					c := exec.Command("sudo", "/usr/bin/automationmodetool", "enable-automationmode-without-authentication")
+					c.Stdin, c.Stdout, c.Stderr = os.Stdin, os.Stdout, os.Stderr
+					_ = c.Run()
+				}
+			}
+		} else {
+			fmt.Println("[5/5] XCUITest switches already enabled")
+		}
+	} else {
+		fmt.Println("[5/5] Skipped XCUITest switches (--skip-xcuitest)")
+	}
+
+	raw, ioregErr := exec.Command("ioreg", "-n", "Root", "-d1", "-a").Output()
+	if ioregErr != nil || ParseConsoleSession(raw, uid, user, CurrentUsername()) != nil {
+		if *flagNoConnect {
+			fmt.Println("\nNext step: run 'aquarun connect' to open the secondary virtual desktop.")
+			return 0
+		}
+		fmt.Println("\nOpening secondary virtual desktop...")
+		if rc := ConnectVirtualDesktop(user, sshKey, defaultVNCTunnelPort, 120, false); rc != 0 {
+			return rc
+		}
+	}
+
+	fmt.Println("\nRunning diagnostics:")
+	return RunDoctor(user, sshKey, sharedRoot)
+}
+
+func RunConnect(argv []string) int {
+	if runtime.GOOS != "darwin" {
+		fmt.Fprintln(os.Stderr, "[aquarun] ERROR: aquarun connect requires macOS")
+		return 2
+	}
+	cfgPath := preScanConfigFlag(argv)
+	cfg := LoadConfig(cfgPath)
+
+	fs := flag.NewFlagSet("aquarun connect", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	var (
+		_          = fs.String("config", cfgPath, "Config file path")
+		flagUser   = fs.String("user", envOr("AQUARUN_USER", cfg.User), "Secondary macOS username")
+		flagSSHKey = fs.String("ssh-key", envOr("AQUARUN_SSH_KEY", cfg.SSHKey), "SSH private key path")
+		flagPort   = fs.Int("port", defaultVNCTunnelPort, "Local loopback port forwarded to 127.0.0.1:5900")
+		flagWait   = fs.Int("wait", 120, "Seconds to wait for GUI session unlock (0 = do not wait)")
+		flagForce  = fs.Bool("force", false, "Open Screen Sharing window even if session is already active")
+	)
+	if err := fs.Parse(argv); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	return ConnectVirtualDesktop(strings.TrimSpace(*flagUser), ExpandHome(*flagSSHKey), *flagPort, *flagWait, *flagForce)
+}
+
+func ConnectVirtualDesktop(user, sshKey string, port, waitSeconds int, force bool) int {
+	uid, err := ResolveTargetUID(user, LookupUserID, os.Getuid())
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[aquarun] ERROR: %v\n", err)
+		return 2
+	}
+	caller := CurrentUsername()
+	if !force {
+		if raw, err := exec.Command("ioreg", "-n", "Root", "-d1", "-a").Output(); err == nil {
+			if ParseConsoleSession(raw, uid, user, caller) == nil {
+				fmt.Printf("[aquarun] Already connected: user=%s uid=%d Aqua session is active and unlocked.\n", user, uid)
+				return 0
+			}
+		}
+	}
+
+	if !tcpListening(5900) {
+		fmt.Fprintln(os.Stderr, "[aquarun] ERROR: Screen Sharing (port 5900) is not listening. Enable it in System Settings -> General -> Sharing.")
+		return 1
+	}
+
+	if !tcpListening(port) {
+		tunnelArgs := []string{
+			"-o", "BatchMode=yes",
+			"-o", "ExitOnForwardFailure=yes",
+			"-o", "ServerAliveInterval=30",
+			"-o", "StrictHostKeyChecking=accept-new",
+		}
+		if sshKey != "" {
+			tunnelArgs = append(tunnelArgs, "-i", sshKey)
+		}
+		tunnelArgs = append(tunnelArgs, "-fNL", fmt.Sprintf("127.0.0.1:%d:127.0.0.1:5900", port), fmt.Sprintf("%s@127.0.0.1", user))
+		if out, err := exec.Command("ssh", tunnelArgs...).CombinedOutput(); err != nil {
+			fmt.Fprintf(os.Stderr, "[aquarun] ERROR: start loopback SSH tunnel on :%d: %v (%s)\n", port, err, strings.TrimSpace(string(out)))
+			fmt.Fprintf(os.Stderr, "         Run 'aquarun init' first if passwordless SSH is not configured.\n")
+			return 1
+		}
+	}
+
+	vncURL := fmt.Sprintf("vnc://127.0.0.1:%d", port)
+	fmt.Printf("[aquarun] Opening %s ...\n", vncURL)
+	fmt.Printf("          1. Log in as %q\n", user)
+	fmt.Println("          2. Choose 'Log in as yourself' (independent virtual display)")
+	fmt.Println("          3. Minimize the Screen Sharing window (do not log out)")
+	if err := exec.Command("open", vncURL).Run(); err != nil {
+		fmt.Fprintf(os.Stderr, "[aquarun] WARN: failed to open %s automatically: %v\n", vncURL, err)
+	}
+
+	if waitSeconds <= 0 {
+		return 0
+	}
+	fmt.Printf("[aquarun] Waiting up to %ds for %s (uid=%d) Aqua session...\n", waitSeconds, user, uid)
+	deadline := time.Now().Add(time.Duration(waitSeconds) * time.Second)
+	for time.Now().Before(deadline) {
+		if raw, err := exec.Command("ioreg", "-n", "Root", "-d1", "-a").Output(); err == nil {
+			if ParseConsoleSession(raw, uid, user, caller) == nil {
+				if _, gErr := sshRun(user, sshKey, fmt.Sprintf("launchctl print gui/%d >/dev/null 2>&1", uid), nil); gErr == nil {
+					fmt.Printf("[aquarun] Connected! user=%s uid=%d Aqua session is ready.\n", user, uid)
+					return 0
+				}
+			}
+		}
+		time.Sleep(1 * time.Second)
+	}
+	fmt.Fprintf(os.Stderr, "[aquarun] Timed out waiting for %s Aqua session; finish logging in and run 'aquarun check'.\n", user)
+	return 1
+}

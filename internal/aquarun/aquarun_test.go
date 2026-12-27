@@ -1,0 +1,283 @@
+package aquarun
+
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+)
+
+func TestLoadConfigDefaultsAndCustomFields(t *testing.T) {
+	dir := t.TempDir()
+	def := LoadConfig(filepath.Join(dir, "missing.json"))
+	if def.User != "e2e" || def.SharedRoot != DefaultSharedRoot || def.Timeout != DefaultTimeout {
+		t.Fatalf("unexpected defaults: %+v", def)
+	}
+
+	cfgPath := filepath.Join(dir, "config.json")
+	payload := `{"user":"uitest","ssh_key":"/tmp/id_test","shared_root":"/Users/Shared/custom","timeout":900,"preserve_paths":["/build/","DerivedData","build"],"excludes":["dist/"]}`
+	if err := os.WriteFile(cfgPath, []byte(payload), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := LoadConfig(cfgPath)
+	if cfg.User != "uitest" || cfg.SSHKey != "/tmp/id_test" || cfg.SharedRoot != "/Users/Shared/custom" || cfg.Timeout != 900 {
+		t.Fatalf("unexpected parsed config: %+v", cfg)
+	}
+	if !slices.Equal(cfg.PreservePaths, []string{"build", "DerivedData"}) {
+		t.Fatalf("unexpected preserve_paths: %v", cfg.PreservePaths)
+	}
+	if !slices.Equal(cfg.Excludes, []string{"dist"}) {
+		t.Fatalf("unexpected excludes: %v", cfg.Excludes)
+	}
+}
+
+func TestResolveTargetUIDRejectsSelfAndMissing(t *testing.T) {
+	okLookup := func(string) (int, error) { return 502, nil }
+	uid, err := ResolveTargetUID("e2e", okLookup, 501)
+	if err != nil || uid != 502 {
+		t.Fatalf("expected 502, got uid=%d err=%v", uid, err)
+	}
+	if _, err := ResolveTargetUID("e2e", okLookup, 502); err == nil || !strings.Contains(err.Error(), "cannot be the same") {
+		t.Fatalf("expected self-user error, got %v", err)
+	}
+	missLookup := func(string) (int, error) { return 0, errors.New("macOS user not found: missing") }
+	if _, err := ResolveTargetUID("missing", missLookup, 501); err == nil || !strings.Contains(err.Error(), "not found") {
+		t.Fatalf("expected missing-user error, got %v", err)
+	}
+}
+
+func TestParseConsoleSessionMatchesSecondaryVirtualDisplay(t *testing.T) {
+	unlocked := []byte(`<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<array><dict>
+  <key>IOConsoleUsers</key>
+  <array>
+    <dict>
+      <key>kCGSSessionUserIDKey</key><integer>501</integer>
+      <key>kCGSSessionOnConsoleKey</key><true/>
+      <key>kCGSessionLoginDoneKey</key><true/>
+      <key>kCGSSessionAuditIDKey</key><data>AAAA</data>
+    </dict>
+    <dict>
+      <key>kCGSSessionUserIDKey</key><integer>502</integer>
+      <key>kCGSSessionOnConsoleKey</key><false/>
+      <key>kCGSessionLoginDoneKey</key><true/>
+    </dict>
+  </array>
+</dict></array>
+</plist>`)
+	if err := ParseConsoleSession(unlocked, 502, "e2e", "alice"); err != nil {
+		t.Fatalf("expected unlocked secondary session to pass, got %v", err)
+	}
+
+	locked := []byte(`<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+  <key>IOConsoleUsers</key>
+  <array>
+    <dict>
+      <key>kCGSSessionUserIDKey</key><integer>502</integer>
+      <key>kCGSSessionOnConsoleKey</key><false/>
+      <key>kCGSessionLoginDoneKey</key><true/>
+      <key>CGSSessionScreenIsLocked</key><true/>
+    </dict>
+  </array>
+</dict>
+</plist>`)
+	if err := ParseConsoleSession(locked, 502, "e2e", "alice"); err == nil || !strings.Contains(err.Error(), "locked") {
+		t.Fatalf("expected locked error, got %v", err)
+	}
+
+	if err := ParseConsoleSession(unlocked, 503, "other", "alice"); err == nil || !strings.Contains(err.Error(), "no active GUI session") {
+		t.Fatalf("expected missing session error, got %v", err)
+	}
+}
+
+func TestBuildRsyncArgsPreservesCachePaths(t *testing.T) {
+	args := BuildRsyncArgs(
+		"/tmp/my-app",
+		"/Users/Shared/aquarun/workspaces/my-app-12345678",
+		"e2e",
+		"/tmp/id_e2e",
+		[]string{"studio/build", "DerivedData"},
+		[]string{"*.tmp"},
+	)
+	for _, want := range []string{
+		"--filter=P /studio/build/",
+		"--exclude=/studio/build/",
+		"--filter=P /DerivedData/",
+		"--exclude=*.tmp",
+		"--exclude=.git",
+		"e2e@127.0.0.1:/Users/Shared/aquarun/workspaces/my-app-12345678/",
+	} {
+		if !slices.Contains(args, want) {
+			t.Fatalf("expected %q in rsync args %v", want, args)
+		}
+	}
+}
+
+func TestWorkspaceSlugIsStableAndSanitized(t *testing.T) {
+	s1 := WorkspaceSlug("/tmp/My Repo!")
+	s2 := WorkspaceSlug("/tmp/My Repo!")
+	if s1 != s2 || !strings.HasPrefix(s1, "My-Repo-") {
+		t.Fatalf("unexpected slug: %q vs %q", s1, s2)
+	}
+}
+
+func TestBuildLaunchAgentPlistIsValidXML(t *testing.T) {
+	plist := buildLaunchAgentPlist("local.aquarun.test", []string{"/Users/Shared/bin/aquarun", "_exec", "/tmp/job & 1.json"}, DefaultPath, "/tmp/out.log")
+	parsed, err := parsePlistXML(plist)
+	if err != nil {
+		t.Fatalf("generated plist failed XML parse: %v\n%s", err, string(plist))
+	}
+	dict, ok := parsed.(map[string]any)
+	if !ok || dict["Label"] != "local.aquarun.test" || dict["LimitLoadToSessionType"] != "Aqua" {
+		t.Fatalf("unexpected parsed plist dict: %+v", dict)
+	}
+	prog, _ := dict["ProgramArguments"].([]any)
+	if len(prog) != 3 || prog[2] != "/tmp/job & 1.json" {
+		t.Fatalf("unexpected ProgramArguments: %v", prog)
+	}
+}
+
+func TestExecJobFileRunsCommandAndWritesExitCode(t *testing.T) {
+	dir := t.TempDir()
+	exitFile := filepath.Join(dir, "exit_code")
+	jobPath := filepath.Join(dir, "job.json")
+	spec := JobSpec{
+		Workdir:  dir,
+		Command:  []string{"/bin/sh", "-c", "exit 0"},
+		Env:      map[string]string{"TEST_KEY": "ok"},
+		ExitFile: exitFile,
+	}
+	raw, _ := json.Marshal(spec)
+	if err := os.WriteFile(jobPath, raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if rc := ExecJobFile(jobPath); rc != 0 {
+		t.Fatalf("expected rc=0, got %d", rc)
+	}
+	got, err := os.ReadFile(exitFile)
+	if err != nil || strings.TrimSpace(string(got)) != "0" {
+		t.Fatalf("expected exit_code=0, got %q err=%v", string(got), err)
+	}
+}
+
+func TestFormatDoctorReportsPassWarnAndFail(t *testing.T) {
+	rcOK, txtOK := FormatDoctor([]DoctorCheck{
+		{Name: "macOS host", Status: "PASS", Detail: "darwin/arm64"},
+		{Name: "Automation Mode", Status: "WARN", Detail: "requires auth", Fix: "sudo automationmodetool ..."},
+	})
+	if rcOK != 0 || !strings.Contains(txtOK, "[PASS] macOS host") || !strings.Contains(txtOK, "fix: sudo automationmodetool") {
+		t.Fatalf("unexpected ok doctor: rc=%d out=%s", rcOK, txtOK)
+	}
+
+	rcFail, txtFail := FormatDoctor([]DoctorCheck{
+		{Name: "Passwordless SSH", Status: "FAIL", Detail: "denied", Fix: "ssh-copy-id ..."},
+	})
+	if rcFail != 1 || !strings.Contains(txtFail, "[FAIL] Passwordless SSH") {
+		t.Fatalf("unexpected fail doctor: rc=%d out=%s", rcFail, txtFail)
+	}
+}
+
+func TestSaveConfigWrites0600AndRoundTrips(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "nested", "config.json")
+	in := Config{
+		User:          "e2e",
+		SSHKey:        "/tmp/id_e2e",
+		SharedRoot:    "/Users/Shared/aquarun",
+		Timeout:       1200,
+		PreservePaths: []string{"/build/", "DerivedData", "build"},
+	}
+	if err := SaveConfig(path, in); err != nil {
+		t.Fatalf("SaveConfig failed: %v", err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("expected 0600 permissions, got %o", perm)
+	}
+	got := LoadConfig(path)
+	if got.User != "e2e" || got.SSHKey != "/tmp/id_e2e" || got.Timeout != 1200 || !slices.Equal(got.PreservePaths, []string{"build", "DerivedData"}) {
+		t.Fatalf("round-trip mismatch: %+v", got)
+	}
+}
+
+func TestPromptYesNo(t *testing.T) {
+	var out strings.Builder
+	if !promptYesNo(strings.NewReader("\n"), &out, "Enable?", true) {
+		t.Fatal("empty input should honor defaultYes=true")
+	}
+	if promptYesNo(strings.NewReader("\n"), &out, "Enable?", false) {
+		t.Fatal("empty input should honor defaultYes=false")
+	}
+	if promptYesNo(strings.NewReader("n\n"), &out, "Enable?", true) {
+		t.Fatal("'n' should return false")
+	}
+	if !promptYesNo(strings.NewReader("yes\n"), &out, "Enable?", false) {
+		t.Fatal("'yes' should return true")
+	}
+}
+
+func TestBuildExecPathIncludesDetectedToolchainsAndExtraPaths(t *testing.T) {
+	home := t.TempDir()
+	for _, rel := range []string{".cargo/bin", "go/bin", ".volta/bin", ".pyenv/shims"} {
+		if err := os.MkdirAll(filepath.Join(home, rel), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := BuildExecPath(home, []string{"~/flutter/bin", "/custom/sdk/bin", "~/flutter/bin"})
+	parts := filepath.SplitList(got)
+	for _, want := range []string{
+		filepath.Join(home, "flutter/bin"),
+		"/custom/sdk/bin",
+		filepath.Join(home, ".cargo/bin"),
+		filepath.Join(home, "go/bin"),
+		filepath.Join(home, ".volta/bin"),
+		filepath.Join(home, ".pyenv/shims"),
+		"/opt/homebrew/bin",
+	} {
+		if !slices.Contains(parts, want) {
+			t.Fatalf("expected %q in PATH %v", want, parts)
+		}
+	}
+	if slices.Contains(parts, filepath.Join(home, ".rbenv/shims")) {
+		t.Fatalf("did not expect missing dir .rbenv/shims in PATH %v", parts)
+	}
+}
+
+func TestResolveAutoModeAllBranches(t *testing.T) {
+	okCheck := func() (int, []string, error) { return 502, nil, nil }
+	failCheck := func() (int, []string, error) { return 0, nil, errors.New("no active GUI session\ndetails") }
+
+	dLinux, _ := ResolveAutoMode("linux", true, okCheck, false)
+	if dLinux.Mode != "foreground" {
+		t.Fatalf("expected foreground on linux, got %+v", dLinux)
+	}
+
+	dUnconfigured, _ := ResolveAutoMode("darwin", false, failCheck, false)
+	if dUnconfigured.Mode != "foreground" {
+		t.Fatalf("expected foreground when unconfigured, got %+v", dUnconfigured)
+	}
+
+	dOffscreen, _ := ResolveAutoMode("darwin", true, okCheck, false)
+	if dOffscreen.Mode != "offscreen" || dOffscreen.UID != 502 {
+		t.Fatalf("expected offscreen uid=502, got %+v", dOffscreen)
+	}
+
+	dUnavailable, _ := ResolveAutoMode("darwin", true, failCheck, false)
+	if dUnavailable.Mode != "unavailable" || dUnavailable.Reason != "no active GUI session" {
+		t.Fatalf("expected unavailable, got %+v", dUnavailable)
+	}
+
+	dFallback, _ := ResolveAutoMode("darwin", true, failCheck, true)
+	if dFallback.Mode != "foreground" {
+		t.Fatalf("expected foreground when fallback enabled, got %+v", dFallback)
+	}
+}
