@@ -74,6 +74,28 @@ runs:
         if [ "$(uname -s)" != "Darwin" ] || ! command -v aquarun >/dev/null 2>&1; then
           echo "[aquarun-action] mode=foreground (aquarun not installed on runner)"
           echo "mode=foreground" >> "${GITHUB_OUTPUT}"
+          if [ -n "${AQUARUN_ACTION_EXTRA_PATHS}" ]; then
+            IFS=',' read -ra _ep <<< "${AQUARUN_ACTION_EXTRA_PATHS}"
+            for p in "${_ep[@]}"; do
+              p="${p#"${p%%[![:space:]]*}"}"
+              p="${p%"${p##*[![:space:]]}"}"
+              [ -n "$p" ] && export PATH="${p}:${PATH}"
+            done
+          fi
+          if [ -n "${AQUARUN_ACTION_ENV_VARS}" ]; then
+            IFS=',' read -ra _ev <<< "${AQUARUN_ACTION_ENV_VARS}"
+            for item in "${_ev[@]}"; do
+              item="${item#"${item%%[![:space:]]*}"}"
+              item="${item%"${item##*[![:space:]]}"}"
+              case "$item" in
+                *=*)
+                  k="${item%%=*}"
+                  v="${item#*=}"
+                  [ -n "$k" ] && export "${k}=${v}"
+                  ;;
+              esac
+            done
+          fi
           if [ -n "${AQUARUN_ACTION_STAGE_ASSETS}" ]; then
             while IFS= read -r line; do
               line="${line#"${line%%[![:space:]]*}"}"
