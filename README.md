@@ -53,13 +53,31 @@ aquarun init
 # Once after rebooting your Mac (opens virtual display & waits until ready)
 aquarun connect
 
-# Instant overview of session, SSH, config, and agent hooks (<0.2s)
+# Instant overview of session, SSH, config, and agent hooks (<0.2s; supports --json)
 aquarun status
+aquarun status --json
+
+# Open the secondary desktop window anytime to watch or debug a failing test live
+aquarun peek
+
+# Manage config without hand-editing JSON
+aquarun config show
+aquarun config add-preserve studio/build
+aquarun config add-extra-path ~/flutter/bin
+
+# Inspect or reclaim shared cache space (/Users/Shared/aquarun)
+aquarun clean --dry-run
+aquarun clean             # clears runs, assets, old binaries
+aquarun clean --all       # also clears synced workspaces
+
+# Check for or install the latest verified GitHub Release
+aquarun upgrade --check
+aquarun upgrade
 
 # Fast preflight check (Aqua session + SSH + Metal GPU)
 aquarun check
 
-# Step-by-step diagnostics with copy-paste fixes
+# Step-by-step diagnostics with copy-paste fixes (supports --json)
 aquarun doctor
 
 # Run any GUI / XCUITest / Metal command from your repo root

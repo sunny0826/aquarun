@@ -69,10 +69,18 @@ func Main(argv []string) int {
 			return RunInit(argv[1:])
 		case "connect":
 			return RunConnect(argv[1:])
+		case "peek":
+			return RunConnect(append([]string{"--force", "--wait", "0"}, argv[1:]...))
 		case "auto":
 			return RunAuto(argv[1:])
 		case "status":
 			return RunStatus(argv[1:])
+		case "clean":
+			return RunClean(argv[1:])
+		case "config":
+			return RunConfig(argv[1:])
+		case "upgrade":
+			return RunUpgrade(argv[1:])
 		case "install-agent":
 			return RunInstallAgent(argv[1:])
 		case "version", "--version", "-version":
@@ -94,11 +102,15 @@ func Main(argv []string) int {
 		fmt.Fprintln(os.Stderr, "Usage:")
 		fmt.Fprintln(os.Stderr, "  aquarun init [flags]           One-time setup (SSH key, config, XCUITest switches, agent hooks, virtual display)")
 		fmt.Fprintln(os.Stderr, "  aquarun connect [flags]        Open & wait for secondary virtual desktop (use once after reboot)")
-		fmt.Fprintln(os.Stderr, "  aquarun status [flags]         Instant overview of session, SSH, config, and agent hooks")
-		fmt.Fprintln(os.Stderr, "  aquarun install-agent [flags]  Install embedded skill & rules for Antigravity, Codex, and Claude Code")
-		fmt.Fprintln(os.Stderr, "  aquarun auto [flags] -- <cmd>  CI-friendly auto mode (offscreen if configured & online, foreground on unconfigured/non-macOS runners, exit 75 if offline)")
-		fmt.Fprintln(os.Stderr, "  aquarun doctor [flags]         Diagnose prerequisites with exact fix commands")
+		fmt.Fprintln(os.Stderr, "  aquarun peek [flags]           Open Screen Sharing window immediately to watch/debug tests live")
+		fmt.Fprintln(os.Stderr, "  aquarun status [--json]        Instant overview of session, SSH, config, and agent hooks")
+		fmt.Fprintln(os.Stderr, "  aquarun doctor [--json]        Diagnose prerequisites with exact fix commands")
 		fmt.Fprintln(os.Stderr, "  aquarun check [flags]          Fast preflight check (Aqua session + Metal GPU)")
+		fmt.Fprintln(os.Stderr, "  aquarun auto [flags] -- <cmd>  CI-friendly auto mode (offscreen if online, foreground on unconfigured runners, exit 75 if offline)")
+		fmt.Fprintln(os.Stderr, "  aquarun config [action]        View or edit preserve_paths / extra_paths without touching JSON")
+		fmt.Fprintln(os.Stderr, "  aquarun clean [--all]          Inspect or reclaim disk space under shared root")
+		fmt.Fprintln(os.Stderr, "  aquarun install-agent [flags]  Install embedded skill & rules for Antigravity, Codex, and Claude Code")
+		fmt.Fprintln(os.Stderr, "  aquarun upgrade [--check]      Self-update to the latest verified GitHub Release")
 		fmt.Fprintln(os.Stderr, "  aquarun version                Print aquarun version")
 		fmt.Fprintln(os.Stderr, "  aquarun [flags] [--] <cmd...>  Run command in secondary user's offscreen Aqua session")
 		fmt.Fprintln(os.Stderr, "\nFlags:")
@@ -108,6 +120,7 @@ func Main(argv []string) int {
 	var (
 		flagConfig     = fs.String("config", cfgPath, "Path to JSON config file")
 		flagDoctor     = fs.Bool("doctor", false, "Diagnose prerequisites step-by-step with exact fix commands")
+		flagJSON       = fs.Bool("json", false, "Output JSON (supported by doctor)")
 		flagCheck      = fs.Bool("check", false, "Fast preflight check (Aqua session, SSH, and Metal GPU)")
 		flagUser       = fs.String("user", envOr("AQUARUN_USER", cfg.User), "Secondary macOS username")
 		flagSSHKey     = fs.String("ssh-key", envOr("AQUARUN_SSH_KEY", cfg.SSHKey), "SSH private key path")
@@ -145,7 +158,7 @@ func Main(argv []string) int {
 	sharedRoot := ExpandHome(*flagSharedRoot)
 
 	if *flagDoctor {
-		return RunDoctor(user, sshKey, sharedRoot)
+		return RunDoctorWithOptions(user, sshKey, sharedRoot, *flagJSON)
 	}
 
 	uid, warnings, err := CheckOffscreenSession(user, sshKey)

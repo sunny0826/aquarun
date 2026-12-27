@@ -1,6 +1,7 @@
 package aquarun
 
 import (
+	"encoding/json"
 	"fmt"
 	"net"
 	"os"
@@ -12,10 +13,10 @@ import (
 )
 
 type DoctorCheck struct {
-	Name   string
-	Status string
-	Detail string
-	Fix    string
+	Name   string `json:"name"`
+	Status string `json:"status"`
+	Detail string `json:"detail"`
+	Fix    string `json:"fix,omitempty"`
 }
 
 func tcpListening(port int) bool {
@@ -30,10 +31,14 @@ func tcpListening(port int) bool {
 }
 
 func FormatDoctor(checks []DoctorCheck) (int, string) {
+	return formatDoctorWithTTY(checks, false)
+}
+
+func formatDoctorWithTTY(checks []DoctorCheck, tty bool) (int, string) {
 	var lines []string
 	failed := false
 	for _, chk := range checks {
-		lines = append(lines, fmt.Sprintf("[%s] %s: %s", chk.Status, chk.Name, chk.Detail))
+		lines = append(lines, fmt.Sprintf("%s %s: %s", colorBadge(chk.Status, tty), chk.Name, chk.Detail))
 		if chk.Fix != "" {
 			lines = append(lines, fmt.Sprintf("       fix: %s", chk.Fix))
 		}
@@ -47,7 +52,29 @@ func FormatDoctor(checks []DoctorCheck) (int, string) {
 	return 0, strings.Join(lines, "\n")
 }
 
+func FormatDoctorJSON(checks []DoctorCheck) (int, string) {
+	failed := false
+	for _, chk := range checks {
+		if chk.Status == "FAIL" {
+			failed = true
+		}
+	}
+	payload := struct {
+		OK     bool          `json:"ok"`
+		Checks []DoctorCheck `json:"checks"`
+	}{OK: !failed, Checks: checks}
+	raw, _ := json.MarshalIndent(payload, "", "  ")
+	if failed {
+		return 1, string(raw)
+	}
+	return 0, string(raw)
+}
+
 func RunDoctor(user, sshKey, sharedRoot string) int {
+	return RunDoctorWithOptions(user, sshKey, sharedRoot, false)
+}
+
+func RunDoctorWithOptions(user, sshKey, sharedRoot string, asJSON bool) int {
 	var checks []DoctorCheck
 	caller := CurrentUsername()
 	keyHint := ExpandHome(sshKey)
@@ -58,9 +85,7 @@ func RunDoctor(user, sshKey, sharedRoot string) int {
 
 	if runtime.GOOS != "darwin" {
 		checks = append(checks, DoctorCheck{Name: "macOS host", Status: "FAIL", Detail: "unsupported platform: " + runtime.GOOS})
-		rc, out := FormatDoctor(checks)
-		fmt.Println(out)
-		return rc
+		return printDoctorResult(checks, asJSON)
 	}
 	checks = append(checks, DoctorCheck{Name: "macOS host", Status: "PASS", Detail: "darwin/" + runtime.GOARCH})
 
@@ -168,7 +193,16 @@ func RunDoctor(user, sshKey, sharedRoot string) int {
 		}
 	}
 
-	rc, out := FormatDoctor(checks)
+	return printDoctorResult(checks, asJSON)
+}
+
+func printDoctorResult(checks []DoctorCheck, asJSON bool) int {
+	if asJSON {
+		rc, out := FormatDoctorJSON(checks)
+		fmt.Println(out)
+		return rc
+	}
+	rc, out := formatDoctorWithTTY(checks, isTTY(os.Stdout))
 	fmt.Println(out)
 	return rc
 }

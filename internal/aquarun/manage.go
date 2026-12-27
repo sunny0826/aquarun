@@ -1,0 +1,323 @@
+package aquarun
+
+import (
+	"archive/tar"
+	"compress/gzip"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"time"
+)
+
+const repoSlug = "sunny0826/aquarun"
+
+func isTTY(f *os.File) bool {
+	if os.Getenv("NO_COLOR") != "" || os.Getenv("TERM") == "dumb" {
+		return false
+	}
+	info, err := f.Stat()
+	return err == nil && (info.Mode()&os.ModeCharDevice) != 0
+}
+
+func colorBadge(status string, tty bool) string {
+	if !tty {
+		return "[" + status + "]"
+	}
+	switch status {
+	case "PASS", "OK", "INSTALLED", "LINKED":
+		return "\033[32m✓\033[0m"
+	case "WARN":
+		return "\033[33m!\033[0m"
+	case "FAIL", "ERROR":
+		return "\033[31m✗\033[0m"
+	default:
+		return "[" + status + "]"
+	}
+}
+
+func RunClean(argv []string) int {
+	if runtime.GOOS != "darwin" {
+		fmt.Fprintln(os.Stderr, "[aquarun] ERROR: aquarun clean requires macOS")
+		return 2
+	}
+	cfgPath := preScanConfigFlag(argv)
+	cfg := LoadConfig(cfgPath)
+
+	fs := flag.NewFlagSet("aquarun clean", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	var (
+		_              = fs.String("config", cfgPath, "Config file path")
+		flagUser       = fs.String("user", envOr("AQUARUN_USER", cfg.User), "Secondary macOS username")
+		flagSSHKey     = fs.String("ssh-key", envOr("AQUARUN_SSH_KEY", cfg.SSHKey), "SSH private key path")
+		flagSharedRoot = fs.String("shared-root", envOr("AQUARUN_SHARED_ROOT", cfg.SharedRoot), "Shared APFS root directory")
+		flagAll        = fs.Bool("all", false, "Also remove synced workspaces and build caches")
+		flagDryRun     = fs.Bool("dry-run", false, "Show disk usage without deleting anything")
+	)
+	if err := fs.Parse(argv); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+
+	user := strings.TrimSpace(*flagUser)
+	sshKey := ExpandHome(*flagSSHKey)
+	sharedRoot := ExpandHome(*flagSharedRoot)
+
+	duCmd := fmt.Sprintf("for d in runs assets bin workspaces; do p=%s/\"$d\"; [ -e \"$p\" ] && du -sh \"$p\"; done", ShellQuote(sharedRoot))
+	if out, err := sshRun(user, sshKey, duCmd, nil); err == nil {
+		trimmed := strings.TrimSpace(string(out))
+		if trimmed == "" {
+			fmt.Printf("[aquarun] Nothing to clean under %s\n", sharedRoot)
+			return 0
+		}
+		fmt.Printf("Shared cache usage (%s):\n%s\n", sharedRoot, trimmed)
+	} else {
+		fmt.Fprintf(os.Stderr, "[aquarun] ERROR: inspect %s via SSH: %v (%s)\n", sharedRoot, err, strings.TrimSpace(string(out)))
+		return 1
+	}
+
+	targets := []string{"runs", "assets", "bin"}
+	if *flagAll {
+		targets = append(targets, "workspaces")
+	}
+	if *flagDryRun {
+		fmt.Printf("[aquarun] Dry run; would remove: %s\n", strings.Join(targets, ", "))
+		return 0
+	}
+
+	var rmParts []string
+	for _, t := range targets {
+		rmParts = append(rmParts, ShellQuote(filepath.Join(sharedRoot, t)))
+	}
+	rmCmd := "rm -rf " + strings.Join(rmParts, " ")
+	if out, err := sshRun(user, sshKey, rmCmd, nil); err != nil {
+		fmt.Fprintf(os.Stderr, "[aquarun] ERROR: clean failed: %v (%s)\n", err, strings.TrimSpace(string(out)))
+		return 1
+	}
+	fmt.Printf("[aquarun] Cleaned: %s\n", strings.Join(targets, ", "))
+	return 0
+}
+
+func RunConfig(argv []string) int {
+	cfgPath := preScanConfigFlag(argv)
+	fs := flag.NewFlagSet("aquarun config", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	flagConfig := fs.String("config", cfgPath, "Config file path")
+	if err := fs.Parse(argv); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	args := fs.Args()
+	action := "show"
+	if len(args) > 0 {
+		action = args[0]
+	}
+
+	cfg := LoadConfig(*flagConfig)
+	switch action {
+	case "show":
+		raw, _ := json.MarshalIndent(cfg, "", "  ")
+		fmt.Println(string(raw))
+		return 0
+	case "add-preserve", "remove-preserve", "add-extra-path", "remove-extra-path":
+		if len(args) < 2 {
+			fmt.Fprintf(os.Stderr, "Usage: aquarun config %s <path> [path...]\n", action)
+			return 2
+		}
+		cfg = ApplyConfigMutation(cfg, action, args[1:])
+		if err := SaveConfig(*flagConfig, cfg); err != nil {
+			fmt.Fprintf(os.Stderr, "[aquarun] ERROR: save config: %v\n", err)
+			return 1
+		}
+		fmt.Printf("[aquarun] Updated %s\n", *flagConfig)
+		return 0
+	default:
+		fmt.Fprintln(os.Stderr, "Usage: aquarun config [show | add-preserve | remove-preserve | add-extra-path | remove-extra-path] [values...]")
+		return 2
+	}
+}
+
+func ApplyConfigMutation(cfg Config, action string, values []string) Config {
+	switch action {
+	case "add-preserve":
+		cfg.PreservePaths = cleanRelPaths(append(append([]string{}, cfg.PreservePaths...), values...))
+	case "remove-preserve":
+		drop := cleanRelPaths(values)
+		cfg.PreservePaths = slices.DeleteFunc(append([]string{}, cfg.PreservePaths...), func(p string) bool {
+			return slices.Contains(drop, p)
+		})
+	case "add-extra-path":
+		cfg.ExtraPaths = cleanExtraPaths(append(append([]string{}, cfg.ExtraPaths...), values...))
+	case "remove-extra-path":
+		drop := cleanExtraPaths(values)
+		cfg.ExtraPaths = slices.DeleteFunc(append([]string{}, cfg.ExtraPaths...), func(p string) bool {
+			return slices.Contains(drop, p)
+		})
+	}
+	return cfg
+}
+
+func ParseChecksumForFile(checksumsText, filename string) (string, error) {
+	for _, line := range strings.Split(checksumsText, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && strings.TrimPrefix(fields[1], "*") == filename {
+			return strings.ToLower(fields[0]), nil
+		}
+	}
+	return "", fmt.Errorf("checksum entry not found for %s", filename)
+}
+
+func httpGetBytes(url string) ([]byte, error) {
+	client := &http.Client{Timeout: 30 * time.Second}
+	req, err := http.NewRequest(http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "aquarun/"+Version)
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("GET %s: HTTP %d", url, resp.StatusCode)
+	}
+	return io.ReadAll(resp.Body)
+}
+
+func extractBinaryFromTarGz(archiveBytes []byte, targetName string) ([]byte, error) {
+	gz, err := gzip.NewReader(strings.NewReader(string(archiveBytes)))
+	if err != nil {
+		return nil, err
+	}
+	defer gz.Close()
+	tr := tar.NewReader(gz)
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		if filepath.Base(hdr.Name) == targetName && hdr.Typeflag == tar.TypeReg {
+			return io.ReadAll(tr)
+		}
+	}
+	return nil, fmt.Errorf("binary %q not found in release archive", targetName)
+}
+
+func RunUpgrade(argv []string) int {
+	if runtime.GOOS != "darwin" {
+		fmt.Fprintln(os.Stderr, "[aquarun] ERROR: aquarun upgrade is supported on macOS")
+		return 2
+	}
+	fs := flag.NewFlagSet("aquarun upgrade", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	var (
+		flagCheck   = fs.Bool("check", false, "Only check if a newer release is available")
+		flagVersion = fs.String("version", "", "Install a specific release tag (e.g. v0.2.0)")
+	)
+	if err := fs.Parse(argv); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+
+	tag := strings.TrimSpace(*flagVersion)
+	if tag == "" {
+		raw, err := httpGetBytes(fmt.Sprintf("https://api.github.com/repos/%s/releases/latest", repoSlug))
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "[aquarun] ERROR: fetch latest release: %v\n", err)
+			return 1
+		}
+		var rel struct {
+			TagName string `json:"tag_name"`
+		}
+		if err := json.Unmarshal(raw, &rel); err != nil || rel.TagName == "" {
+			fmt.Fprintln(os.Stderr, "[aquarun] ERROR: invalid release response from GitHub")
+			return 1
+		}
+		tag = rel.TagName
+	}
+
+	if *flagCheck {
+		if Version == tag {
+			fmt.Printf("aquarun is up to date (%s)\n", Version)
+		} else {
+			fmt.Printf("Update available: %s -> %s (run 'aquarun upgrade')\n", Version, tag)
+		}
+		return 0
+	}
+	if Version == tag && *flagVersion == "" {
+		fmt.Printf("[aquarun] Already at latest version (%s)\n", Version)
+		return 0
+	}
+
+	ver := strings.TrimPrefix(tag, "v")
+	archiveName := fmt.Sprintf("aquarun_%s_darwin_%s.tar.gz", ver, runtime.GOARCH)
+	baseURL := fmt.Sprintf("https://github.com/%s/releases/download/%s", repoSlug, tag)
+
+	fmt.Printf("[aquarun] Downloading %s (%s)...\n", archiveName, tag)
+	archiveBytes, err := httpGetBytes(baseURL + "/" + archiveName)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[aquarun] ERROR: %v\n", err)
+		return 1
+	}
+	checksumsBytes, err := httpGetBytes(baseURL + "/checksums.txt")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[aquarun] ERROR: fetch checksums.txt: %v\n", err)
+		return 1
+	}
+	wantSHA, err := ParseChecksumForFile(string(checksumsBytes), archiveName)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[aquarun] ERROR: %v\n", err)
+		return 1
+	}
+	sum := sha256.Sum256(archiveBytes)
+	gotSHA := hex.EncodeToString(sum[:])
+	if gotSHA != wantSHA {
+		fmt.Fprintf(os.Stderr, "[aquarun] ERROR: SHA-256 mismatch (expected %s, got %s)\n", wantSHA, gotSHA)
+		return 1
+	}
+
+	binBytes, err := extractBinaryFromTarGz(archiveBytes, "aquarun")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[aquarun] ERROR: %v\n", err)
+		return 1
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[aquarun] ERROR: resolve current binary: %v\n", err)
+		return 1
+	}
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = resolved
+	}
+	tmpPath := fmt.Sprintf("%s.upgrade.%d", exe, time.Now().UnixNano())
+	if err := os.WriteFile(tmpPath, binBytes, 0o755); err != nil {
+		fmt.Fprintf(os.Stderr, "[aquarun] ERROR: write upgraded binary: %v\n", err)
+		return 1
+	}
+	if err := os.Rename(tmpPath, exe); err != nil {
+		_ = os.Remove(tmpPath)
+		fmt.Fprintf(os.Stderr, "[aquarun] ERROR: replace %s: %v\n", exe, err)
+		return 1
+	}
+	fmt.Printf("[aquarun] Upgraded %s -> %s (%s)\n", Version, tag, exe)
+	return 0
+}

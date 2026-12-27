@@ -1,6 +1,7 @@
 package aquarun
 
 import (
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -162,6 +163,7 @@ func RunStatus(argv []string) int {
 		_          = fs.String("config", cfgPath, "Config file path")
 		flagUser   = fs.String("user", envOr("AQUARUN_USER", cfg.User), "Secondary macOS username")
 		flagSSHKey = fs.String("ssh-key", envOr("AQUARUN_SSH_KEY", cfg.SSHKey), "SSH private key path")
+		flagJSON   = fs.Bool("json", false, "Output status as JSON")
 	)
 	if err := fs.Parse(argv); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -219,6 +221,37 @@ func RunStatus(argv []string) int {
 	agentSummary := "none (run 'aquarun install-agent')"
 	if len(agents) > 0 {
 		agentSummary = strings.Join(agents, ", ")
+	}
+
+	if *flagJSON {
+		payload := struct {
+			Version       string   `json:"version"`
+			Platform      string   `json:"platform"`
+			ConfigPath    string   `json:"config_path"`
+			ConfigExists  bool     `json:"config_exists"`
+			TargetUser    string   `json:"target_user"`
+			AquaSession   string   `json:"aqua_session"`
+			LoopbackSSH   string   `json:"loopback_ssh"`
+			SharedRoot    string   `json:"shared_root"`
+			PreservePaths []string `json:"preserve_paths,omitempty"`
+			ExtraPaths    []string `json:"extra_paths,omitempty"`
+			AgentHooks    []string `json:"agent_hooks"`
+		}{
+			Version:       Version,
+			Platform:      runtime.GOOS + "/" + runtime.GOARCH,
+			ConfigPath:    cfgPath,
+			ConfigExists:  fileExists(cfgPath),
+			TargetUser:    userDetail,
+			AquaSession:   sessionState,
+			LoopbackSSH:   sshState,
+			SharedRoot:    cfg.SharedRoot,
+			PreservePaths: cfg.PreservePaths,
+			ExtraPaths:    cfg.ExtraPaths,
+			AgentHooks:    agents,
+		}
+		raw, _ := json.MarshalIndent(payload, "", "  ")
+		fmt.Println(string(raw))
+		return 0
 	}
 
 	fmt.Printf("aquarun %s (%s/%s)\n", Version, runtime.GOOS, runtime.GOARCH)

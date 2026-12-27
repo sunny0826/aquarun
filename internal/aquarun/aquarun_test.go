@@ -330,3 +330,34 @@ func TestInstallAgentIdempotentAndNoDuplicates(t *testing.T) {
 		t.Fatalf("duplicate include written to AGENTS.md: %q", string(rawCodex2))
 	}
 }
+
+func TestConfigMutationAndChecksumParsing(t *testing.T) {
+	cfg := Config{User: "e2e", SharedRoot: DefaultSharedRoot, Timeout: DefaultTimeout}
+	cfg = ApplyConfigMutation(cfg, "add-preserve", []string{"/build/", "DerivedData"})
+	if !slices.Equal(cfg.PreservePaths, []string{"build", "DerivedData"}) {
+		t.Fatalf("unexpected preserve_paths: %v", cfg.PreservePaths)
+	}
+	cfg = ApplyConfigMutation(cfg, "remove-preserve", []string{"build"})
+	if !slices.Equal(cfg.PreservePaths, []string{"DerivedData"}) {
+		t.Fatalf("unexpected preserve_paths after remove: %v", cfg.PreservePaths)
+	}
+	cfg = ApplyConfigMutation(cfg, "add-extra-path", []string{"~/flutter/bin", "/opt/custom/bin"})
+	cfg = ApplyConfigMutation(cfg, "remove-extra-path", []string{"/opt/custom/bin"})
+	if !slices.Equal(cfg.ExtraPaths, []string{"~/flutter/bin"}) {
+		t.Fatalf("unexpected extra_paths: %v", cfg.ExtraPaths)
+	}
+
+	checksums := "abcdef0123  aquarun_0.1.0_darwin_arm64.tar.gz\n99887766  aquarun_0.1.0_darwin_amd64.tar.gz\n"
+	got, err := ParseChecksumForFile(checksums, "aquarun_0.1.0_darwin_arm64.tar.gz")
+	if err != nil || got != "abcdef0123" {
+		t.Fatalf("expected abcdef0123, got %q err=%v", got, err)
+	}
+	if _, err := ParseChecksumForFile(checksums, "missing.tar.gz"); err == nil {
+		t.Fatal("expected error for missing file")
+	}
+
+	rcJSON, outJSON := FormatDoctorJSON([]DoctorCheck{{Name: "macOS host", Status: "PASS", Detail: "darwin/arm64"}})
+	if rcJSON != 0 || !strings.Contains(outJSON, `"ok": true`) {
+		t.Fatalf("unexpected doctor JSON: rc=%d out=%s", rcJSON, outJSON)
+	}
+}

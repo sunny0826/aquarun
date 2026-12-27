@@ -53,13 +53,31 @@ aquarun init
 # 重启 Mac 后跑一次：免密建隧道、拉起虚拟桌面并等待就绪
 aquarun connect
 
-# 0.2 秒极速总览（会话、SSH、配置与 Agent 接入状态）
+# 0.2 秒极速总览（会话、SSH、配置与 Agent 接入状态，支持 --json）
 aquarun status
+aquarun status --json
+
+# 排查 UI 失败时 0.5 秒弹开后台虚拟桌面实时看画面
+aquarun peek
+
+# 命令行管理配置（不用手改 JSON）
+aquarun config show
+aquarun config add-preserve studio/build
+aquarun config add-extra-path ~/flutter/bin
+
+# 查看或清理共享缓存目录（/Users/Shared/aquarun）
+aquarun clean --dry-run
+aquarun clean             # 清理临时 runs、assets、旧版本二进制
+aquarun clean --all       # 连同同步的工作区一并清理
+
+# 自检或一键升级到最新 SHA-256 校验过的 GitHub Release
+aquarun upgrade --check
+aquarun upgrade
 
 # 1 秒快速体检（Aqua 会话 + SSH + Metal GPU）
 aquarun check
 
-# 逐项环境诊断（哪项红直接给修复命令）
+# 逐项环境诊断（哪项红直接给修复命令，支持 --json）
 aquarun doctor
 
 # 在任意项目根目录直接前缀 aquarun（不限技术栈：Xcode/Swift、Rust/Tauri、Electron/Playwright、Python/MLX、Go、Flutter、mise 等）
