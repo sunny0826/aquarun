@@ -64,6 +64,12 @@ func ensureIncludeLine(filePath, includeLine, matchToken string, dryRun bool) (s
 	return "LINKED", nil
 }
 
+const antigravityRuleFrontmatter = "---\ntrigger: always_on\ndescription: Run macOS native GUI, XCUITest, and Metal GPU UI E2E tests offscreen via aquarun without stealing primary desktop focus.\n---\n\n"
+
+func antigravityRuleMD() string {
+	return antigravityRuleFrontmatter + aquarunassets.RuleMD
+}
+
 func InstallAgentIntegrations(home string, installAll, dryRun bool) ([]AgentAction, error) {
 	var actions []AgentAction
 
@@ -84,7 +90,7 @@ func InstallAgentIntegrations(home string, installAll, dryRun bool) ([]AgentActi
 	geminiDir := filepath.Join(home, ".gemini")
 	if installAll || dirExists(geminiDir) {
 		geminiRule := filepath.Join(geminiDir, "config", "rules", "aquarun.md")
-		st, err = writeIfChanged(geminiRule, aquarunassets.RuleMD, 0o644, dryRun)
+		st, err = writeIfChanged(geminiRule, antigravityRuleMD(), 0o644, dryRun)
 		if err != nil {
 			return actions, err
 		}

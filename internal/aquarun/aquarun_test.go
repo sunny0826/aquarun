@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	aquarunassets "github.com/sunny0826/aquarun"
 )
 
 func TestLoadConfigDefaultsAndCustomFields(t *testing.T) {
@@ -328,6 +330,104 @@ func TestInstallAgentIdempotentAndNoDuplicates(t *testing.T) {
 	rawCodex2, _ := os.ReadFile(codexAgents)
 	if strings.Count(string(rawCodex2), "aquarun.md") != 1 {
 		t.Fatalf("duplicate include written to AGENTS.md: %q", string(rawCodex2))
+	}
+}
+
+func TestInstallAgentAntigravityRuleFrontmatter(t *testing.T) {
+	home := t.TempDir()
+	for _, d := range []string{".gemini", ".codex", ".claude"} {
+		if err := os.MkdirAll(filepath.Join(home, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := InstallAgentIntegrations(home, false, false); err != nil {
+		t.Fatal(err)
+	}
+
+	geminiRule := filepath.Join(home, ".gemini", "config", "rules", "aquarun.md")
+	raw, err := os.ReadFile(geminiRule)
+	if err != nil {
+		t.Fatal(err)
+	}
+	frontmatter := "---\ntrigger: always_on\ndescription: Run macOS native GUI, XCUITest, and Metal GPU UI E2E tests offscreen via aquarun without stealing primary desktop focus.\n---\n\n"
+	if !strings.HasPrefix(string(raw), frontmatter) {
+		t.Fatalf("antigravity rule missing required frontmatter: %q", string(raw))
+	}
+	if string(raw) != antigravityRuleMD() {
+		t.Fatal("antigravity rule content does not match expected rendered rule")
+	}
+	if strings.Count(string(raw), "trigger: always_on") != 1 {
+		t.Fatalf("duplicate frontmatter in antigravity rule: %q", string(raw))
+	}
+
+	canonicalRule := filepath.Join(home, ".agents", "rules", "aquarun.md")
+	rawCanonical, err := os.ReadFile(canonicalRule)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(rawCanonical) != aquarunassets.RuleMD {
+		t.Fatal("canonical rule must not include antigravity-specific frontmatter")
+	}
+
+	claudeRule := filepath.Join(home, ".claude", "rules", "aquarun.md")
+	rawClaude, err := os.ReadFile(claudeRule)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(rawClaude) != aquarunassets.RuleMD {
+		t.Fatal("claude code rule must not include antigravity-specific frontmatter")
+	}
+	if strings.HasPrefix(string(rawClaude), "---\n") {
+		t.Fatalf("claude code rule unexpectedly has frontmatter: %q", string(rawClaude))
+	}
+}
+
+func TestInstallAgentUpgradesAntigravityRuleWithoutFrontmatter(t *testing.T) {
+	home := t.TempDir()
+	geminiRule := filepath.Join(home, ".gemini", "config", "rules", "aquarun.md")
+	if err := os.MkdirAll(filepath.Dir(geminiRule), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(geminiRule, []byte(aquarunassets.RuleMD), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	first, err := InstallAgentIntegrations(home, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	status := ""
+	for _, a := range first {
+		if a.Target == "Antigravity Rule" {
+			status = a.Status
+		}
+	}
+	if status != "INSTALLED" {
+		t.Fatalf("expected legacy antigravity rule upgraded with INSTALLED, got %q", status)
+	}
+	raw, err := os.ReadFile(geminiRule)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(raw) != antigravityRuleMD() || !strings.HasPrefix(string(raw), "---\ntrigger: always_on\n") {
+		t.Fatalf("legacy antigravity rule not upgraded: %q", string(raw))
+	}
+
+	second, err := InstallAgentIntegrations(home, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range second {
+		if a.Status != "OK" {
+			t.Fatalf("expected OK on idempotent rerun, got %+v", a)
+		}
+	}
+	rawAgain, err := os.ReadFile(geminiRule)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(rawAgain) != string(raw) {
+		t.Fatal("antigravity rule changed on idempotent rerun")
 	}
 }
 
