@@ -48,6 +48,7 @@ type AdoptOptions struct {
 	SessionType   string
 	ExtraPaths    []string
 	Env           map[string]string
+	NoIsolateDirs bool
 	WaitSec       int
 	Force         bool
 	NoStart       bool
@@ -752,6 +753,7 @@ func (m *RunnerManager) adoptOne(entry runnerHostEntry, opts AdoptOptions, dir s
 	rec.AquaReady = aquaReady
 	rec.AquaDetail = aquaDetail
 	bootstrapPlanned := !opts.NoStart && (sessionType == RunnerSessionBackground || aquaReady)
+	effectiveEnv := BuildRunnerIsolatedEnv(dir, opts.Env, opts.NoIsolateDirs)
 
 	var workerPID int
 	var busy bool
@@ -874,7 +876,10 @@ func (m *RunnerManager) adoptOne(entry runnerHostEntry, opts AdoptOptions, dir s
 			planned = append(planned, RunnerChange{Kind: "file", Action: "retain", Target: runsvcDst, Summary: "Would keep existing runsvc.sh"})
 		}
 		planned = append(planned, RunnerChange{Kind: "file", Action: "write", Target: filepath.Join(dir, ".path"), Summary: "Would write .path"})
-		if len(opts.Env) > 0 {
+		if !opts.NoIsolateDirs {
+			planned = append(planned, RunnerChange{Kind: "dir", Action: "create", Target: RunnerIsolatedRootDir(dir), Summary: "Would create isolated tmp/cache directories (0700)"})
+		}
+		if len(opts.Env) > 0 || !opts.NoIsolateDirs {
 			planned = append(planned, RunnerChange{Kind: "file", Action: "write", Target: filepath.Join(dir, ".env"), Summary: "Would preserve existing .env and merge --env overrides (0600)"})
 		}
 		planned = append(planned,
@@ -934,6 +939,12 @@ func (m *RunnerManager) adoptOne(entry runnerHostEntry, opts AdoptOptions, dir s
 		restoreLegacy()
 		rec.Changes = changes
 		return m.failWithEvent(rec, fmt.Errorf("%w (rolled back legacy runner state)", cause), 1)
+	}
+	if !opts.NoIsolateDirs {
+		if err := EnsureRunnerIsolatedDirs(host, dir); err != nil {
+			return abort(fmt.Errorf("create isolated runner directories: %w", err))
+		}
+		changes = append(changes, RunnerChange{Kind: "dir", Action: "create", Target: RunnerIsolatedRootDir(dir), Summary: "Created isolated tmp/cache directories (0700)"})
 	}
 
 	for _, plan := range plans {
@@ -999,8 +1010,9 @@ func (m *RunnerManager) adoptOne(entry runnerHostEntry, opts AdoptOptions, dir s
 	if raw, readErr := host.ReadFile(envPath); readErr == nil {
 		existingEnv = string(raw)
 	}
-	if existingEnv != "" || len(opts.Env) > 0 {
-		merged := MergeDotEnv(existingEnv, opts.Env)
+	envAdditions := AdoptIsolatedEnvAdditions(existingEnv, opts.Env, dir, opts.NoIsolateDirs)
+	if existingEnv != "" || len(envAdditions) > 0 {
+		merged := MergeDotEnv(existingEnv, envAdditions)
 		if writeErr := host.WriteFile(envPath, []byte(merged), 0o600); writeErr != nil {
 			return abort(fmt.Errorf("write .env: %w", writeErr))
 		}
@@ -1027,7 +1039,7 @@ func (m *RunnerManager) adoptOne(entry runnerHostEntry, opts AdoptOptions, dir s
 		HomeDir:     home,
 		SessionType: sessionType,
 		ExtraPaths:  opts.ExtraPaths,
-		Env:         opts.Env,
+		Env:         effectiveEnv,
 		LogPath:     filepath.Join(dir, "_diag", "aquarun-launchd.log"),
 	})
 	if writeErr := host.WriteFile(plistPath, plistBytes, 0o644); writeErr != nil {
@@ -1049,6 +1061,7 @@ func (m *RunnerManager) adoptOne(entry runnerHostEntry, opts AdoptOptions, dir s
 		LegacyServiceBackup: serviceBackupPath,
 		ExtraPaths:          cleanExtraPaths(opts.ExtraPaths),
 		Env:                 opts.Env,
+		NoIsolateDirs:       opts.NoIsolateDirs,
 		CreatedAt:           m.now().UTC().Format(time.RFC3339),
 	}
 	if writeErr := WriteRunnerRecord(host, home, record); writeErr != nil {
@@ -1095,6 +1108,7 @@ func (m *RunnerManager) adoptOne(entry runnerHostEntry, opts AdoptOptions, dir s
 		Status:   rec.Status,
 		Message:  rec.Summary,
 	})
+	m.rememberOffscreenUser(&rec, mode, host.User())
 	return rec, nil
 }
 

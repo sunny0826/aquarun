@@ -25,6 +25,7 @@ func SaveConfig(path string, cfg Config) error {
 	cfg.PreservePaths = cleanRelPaths(cfg.PreservePaths)
 	cfg.Excludes = cleanRelPaths(cfg.Excludes)
 	cfg.ExtraPaths = cleanExtraPaths(cfg.ExtraPaths)
+	cfg.OffscreenUsers = cleanOffscreenUsers(cfg.OffscreenUsers)
 	raw, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return err

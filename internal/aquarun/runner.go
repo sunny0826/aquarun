@@ -2,6 +2,7 @@ package aquarun
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -47,6 +48,7 @@ type RunOptions struct {
 	SyncBackPaths []string
 	ExtraPaths    []string
 	Output        io.Writer
+	NoGUILock     bool
 }
 
 func sshRun(user, sshKey, remoteCmd string, stdin []byte) ([]byte, error) {
@@ -96,6 +98,30 @@ func randomHex(n int) string {
 }
 
 func RunInAquaSession(opts RunOptions) (int, error) {
+	if !opts.NoGUILock {
+		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+		lock, lockErr := AcquireGUILock(ctx, GUILockOptions{
+			SharedRoot: opts.SharedRoot,
+			User:       opts.User,
+			UID:        opts.UID,
+			Command:    strings.Join(opts.Command, " "),
+			Timeout:    time.Duration(opts.Timeout) * time.Second,
+		})
+		stop()
+		if lockErr != nil {
+			switch {
+			case errors.Is(lockErr, ErrGUILockTimeout):
+				fmt.Fprintln(os.Stderr, "\n[aquarun] Timed out waiting for GUI session lock")
+				return 124, nil
+			case errors.Is(lockErr, ErrGUILockCanceled):
+				fmt.Fprintln(os.Stderr, "\n[aquarun] Interrupted while waiting for GUI session lock")
+				return 130, nil
+			default:
+				return 1, lockErr
+			}
+		}
+		defer func() { _ = lock.Release() }()
+	}
 	remoteBin, err := ensureRemoteBinary(opts.User, opts.SSHKey, opts.SharedRoot)
 	if err != nil {
 		return 1, err
@@ -317,6 +343,7 @@ func ProbeMetal(user string, uid int, sshKey, sharedRoot string) (int, string, e
 		Command:    []string{"/usr/bin/swift", "-e", `import Metal; let d = MTLCreateSystemDefaultDevice(); print("Metal:", d?.name ?? "NONE", "Unified:", d?.hasUnifiedMemory ?? false)`},
 		Timeout:    60,
 		Output:     &buf,
+		NoGUILock:  true,
 	})
 	return rc, strings.TrimSpace(buf.String()), err
 }

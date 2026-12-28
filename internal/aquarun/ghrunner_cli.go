@@ -18,6 +18,7 @@ import (
 
 func printRunnerUsage() {
 	fmt.Fprintln(os.Stderr, "Usage:")
+	fmt.Fprintln(os.Stderr, "  aquarun runner up [flags] [url|owner/repo]")
 	fmt.Fprintln(os.Stderr, "  aquarun runner plan [flags] [--url <github-url>]")
 	fmt.Fprintln(os.Stderr, "  aquarun runner add [flags] --url <github-url> [--id <id>]")
 	fmt.Fprintln(os.Stderr, "  aquarun runner adopt [flags] [--scan | --all-discovered | <dir>]")
@@ -51,6 +52,8 @@ func RunGHRunner(argv []string) int {
 	sub := argv[0]
 	rest := argv[1:]
 	switch sub {
+	case "up":
+		return runRunnerUp(rest)
 	case "plan":
 		return runRunnerPlan(rest)
 	case "add":
@@ -118,7 +121,7 @@ func (f *runnerCLIFlags) manager() (*RunnerManager, string) {
 	cfg := LoadConfig(cfgPath)
 	sshKeyRaw := strings.TrimSpace(*f.sshKey)
 	if sshKeyRaw == "" {
-		sshKeyRaw = envOr("AQUARUN_SSH_KEY", cfg.SSHKey)
+		sshKeyRaw = envOr("AQUARUN_SSH_KEY", "")
 	}
 	actor := strings.TrimSpace(*f.actor)
 	if actor == "" {
@@ -498,6 +501,107 @@ func printRunnerReceipt(rec RunnerReceipt, asJSON bool, err error, follow bool) 
 	return rc
 }
 
+func parseRunnerUpArgs(argv []string, cfgPath string) (UpOptions, *runnerCLIFlags, error) {
+	fs := flag.NewFlagSet("aquarun runner up", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	common := addRunnerCommonFlags(fs, cfgPath)
+	var (
+		flagURL           = fs.String("url", "", "GitHub repository/org/enterprise URL (default: current git remote)")
+		flagRemoteName    = fs.String("remote-name", "origin", "Git remote name used when --url is omitted")
+		flagID            = fs.String("id", "", "Runner id (default derived from URL)")
+		flagName          = fs.String("name", "", "Runner name shown in GitHub (default: id)")
+		flagRunnerGroup   = fs.String("runner-group", "", "Runner group name")
+		flagWork          = fs.String("work", "", "Runner work folder (default: _work)")
+		flagDir           = fs.String("dir", "", "Runner install directory")
+		flagSessionType   = fs.String("session-type", "", "LaunchAgent session type: Aqua or Background")
+		flagEphemeral     = fs.Bool("ephemeral", false, "Register an ephemeral runner")
+		flagReplace       = fs.Bool("replace", false, "Replace an existing runner with the same name on GitHub")
+		flagDisableUpdate = fs.Bool("disable-update", false, "Disable actions/runner self-update (passes --disableupdate)")
+		flagVersion       = fs.String("version", "", "actions/runner release version (default: latest)")
+		flagToken         = fs.String("token", "", "Runner registration token (prefer --token-stdin or AQUARUN_RUNNER_TOKEN)")
+		flagTokenStdin    = fs.Bool("token-stdin", false, "Read runner registration token from stdin")
+		flagNoAdopt       = fs.Bool("no-adopt", false, "Do not adopt a discovered legacy runner; register a new one")
+		flagNoConnect     = fs.Bool("no-connect", false, "Do not automatically connect an offscreen Aqua session")
+		flagNoIsolateDirs = fs.Bool("no-isolate-dirs", false, "Disable per-runner isolated TMPDIR/RUNNER_TEMP/XDG_CACHE_HOME directories")
+		flagWaitOnline    = fs.Int("wait-online", 15, "Seconds to wait for GitHub to report the runner online (0 to skip)")
+		flagDryRun        = fs.Bool("dry-run", false, "Preview planned actions without changing host state")
+		labels            stringList
+		extraPaths        stringList
+		envFlags          stringList
+	)
+	fs.Var(&labels, "labels", "Additional runner labels (comma-separated, repeatable)")
+	fs.Var(&extraPaths, "extra-path", "Additional PATH entry for the LaunchAgent (repeatable)")
+	fs.Var(&envFlags, "env", "Environment variable KEY=VALUE for the runner (repeatable)")
+	positional, err := parseRunnerFlags(fs, argv)
+	if err != nil {
+		return UpOptions{}, nil, err
+	}
+	if len(positional) > 1 {
+		return UpOptions{}, nil, fmt.Errorf("unexpected extra arguments: %s", strings.Join(positional[1:], " "))
+	}
+	rawURL := strings.TrimSpace(*flagURL)
+	if len(positional) == 1 {
+		arg := strings.TrimSpace(positional[0])
+		if arg == "" {
+			return UpOptions{}, nil, errors.New("runner target must not be empty")
+		}
+		if rawURL != "" && rawURL != arg {
+			nu, err1 := NormalizeRunnerTargetInput(rawURL)
+			na, err2 := NormalizeRunnerTargetInput(arg)
+			if err1 != nil || err2 != nil || !strings.EqualFold(nu, na) {
+				return UpOptions{}, nil, fmt.Errorf("runner target specified twice: %q and %q", rawURL, arg)
+			}
+		} else if rawURL == "" {
+			rawURL = arg
+		}
+	}
+	if *flagWaitOnline < 0 {
+		return UpOptions{}, nil, fmt.Errorf("invalid --wait-online %d (expected >= 0)", *flagWaitOnline)
+	}
+	env, err := parseRunnerEnvFlags(envFlags)
+	if err != nil {
+		return UpOptions{}, nil, err
+	}
+	return UpOptions{
+		URL:           rawURL,
+		RemoteName:    *flagRemoteName,
+		ID:            *flagID,
+		Name:          *flagName,
+		Labels:        labels,
+		RunnerGroup:   *flagRunnerGroup,
+		WorkFolder:    *flagWork,
+		Dir:           *flagDir,
+		SessionType:   *flagSessionType,
+		Ephemeral:     *flagEphemeral,
+		Replace:       *flagReplace,
+		DisableUpdate: *flagDisableUpdate,
+		ExtraPaths:    extraPaths,
+		Env:           env,
+		TokenOptions:  runnerTokenOptions(*flagToken, *flagTokenStdin),
+		Version:       *flagVersion,
+		NoAdopt:       *flagNoAdopt,
+		NoConnect:     *flagNoConnect,
+		NoIsolateDirs: *flagNoIsolateDirs,
+		WaitOnlineSec: *flagWaitOnline,
+		DryRun:        *flagDryRun,
+	}, common, nil
+}
+
+func runRunnerUp(argv []string) int {
+	cfgPath := preScanConfigFlag(argv)
+	opts, common, err := parseRunnerUpArgs(argv, cfgPath)
+	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		fmt.Fprintf(os.Stderr, "[aquarun] ERROR: %v\n", err)
+		return 2
+	}
+	mgr, _ := common.manager()
+	rec, err := mgr.Up(opts)
+	return printRunnerReceipt(rec, *common.json, err, false)
+}
+
 func runRunnerPlan(argv []string) int {
 	cfgPath := preScanConfigFlag(argv)
 	fs := flag.NewFlagSet("aquarun runner plan", flag.ContinueOnError)
@@ -558,6 +662,7 @@ func runRunnerAdd(argv []string) int {
 		flagReplace       = fs.Bool("replace", false, "Replace an existing runner with the same name on GitHub")
 		flagDisableUpdate = fs.Bool("disable-update", false, "Disable actions/runner self-update (passes --disableupdate)")
 		flagVersion       = fs.String("version", "", "actions/runner release version (default: latest)")
+		flagNoIsolateDirs = fs.Bool("no-isolate-dirs", false, "Disable per-runner isolated TMPDIR/RUNNER_TEMP/XDG_CACHE_HOME directories")
 		flagDryRun        = fs.Bool("dry-run", false, "Preview planned actions without changing host state")
 		flagToken         = fs.String("token", "", "Runner registration token (prefer --token-stdin or AQUARUN_RUNNER_TOKEN)")
 		flagTokenStdin    = fs.Bool("token-stdin", false, "Read runner registration token from stdin")
@@ -595,6 +700,7 @@ func runRunnerAdd(argv []string) int {
 		Dir:           *flagDir,
 		SessionType:   *flagSessionType,
 		Ephemeral:     *flagEphemeral,
+		NoIsolateDirs: *flagNoIsolateDirs,
 		Replace:       *flagReplace,
 		DisableUpdate: *flagDisableUpdate,
 		ExtraPaths:    extraPaths,
@@ -612,16 +718,17 @@ func runRunnerAdopt(argv []string) int {
 	fs.SetOutput(os.Stderr)
 	common := addRunnerCommonFlags(fs, cfgPath)
 	var (
-		flagScan    = fs.Bool("scan", false, "Scan for unmanaged legacy actions.runner LaunchAgents and print adoption commands")
-		flagAll     = fs.Bool("all-discovered", false, "Adopt every discovered unmanaged legacy runner")
-		flagID      = fs.String("id", "", "Runner id for the adopted runner")
-		flagSession = fs.String("session-type", "", "LaunchAgent session type: Aqua or Background")
-		flagWait    = fs.Int("wait", 0, "Seconds to wait for an active Runner.Worker to drain before adopting")
-		flagForce   = fs.Bool("force", false, "Adopt even if a job is running")
-		flagNoStart = fs.Bool("no-start", false, "Write configuration but do not bootstrap the LaunchAgent")
-		flagDryRun  = fs.Bool("dry-run", false, "Preview planned actions without changing host state")
-		extraPaths  stringList
-		envFlags    stringList
+		flagScan          = fs.Bool("scan", false, "Scan for unmanaged legacy actions.runner LaunchAgents and print adoption commands")
+		flagAll           = fs.Bool("all-discovered", false, "Adopt every discovered unmanaged legacy runner")
+		flagID            = fs.String("id", "", "Runner id for the adopted runner")
+		flagSession       = fs.String("session-type", "", "LaunchAgent session type: Aqua or Background")
+		flagWait          = fs.Int("wait", 0, "Seconds to wait for an active Runner.Worker to drain before adopting")
+		flagForce         = fs.Bool("force", false, "Adopt even if a job is running")
+		flagNoStart       = fs.Bool("no-start", false, "Write configuration but do not bootstrap the LaunchAgent")
+		flagNoIsolateDirs = fs.Bool("no-isolate-dirs", false, "Disable per-runner isolated TMPDIR/RUNNER_TEMP/XDG_CACHE_HOME directories")
+		flagDryRun        = fs.Bool("dry-run", false, "Preview planned actions without changing host state")
+		extraPaths        stringList
+		envFlags          stringList
 	)
 	fs.Var(&extraPaths, "extra-path", "Additional PATH entry for the LaunchAgent (repeatable)")
 	fs.Var(&envFlags, "env", "Environment variable KEY=VALUE to merge into .env (repeatable)")
@@ -672,6 +779,7 @@ func runRunnerAdopt(argv []string) int {
 		WaitSec:       *flagWait,
 		Force:         *flagForce,
 		NoStart:       *flagNoStart,
+		NoIsolateDirs: *flagNoIsolateDirs,
 		DryRun:        *flagDryRun,
 	})
 	return printRunnerReceipt(rec, *common.json, err, false)

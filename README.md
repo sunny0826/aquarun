@@ -143,6 +143,9 @@ Override any field via CLI flags (`--user`, `--ssh-key`, `--shared-root`, `--tim
 `aquarun` can also install, adopt, and operate self-hosted GitHub Actions runners on macOS with one binary:
 
 ```bash
+aquarun runner up                            # one-shot idempotent up (derives repo from git origin)
+aquarun runner up owner/repo --actor agent --json
+aquarun runner up https://github.com/org/repo --wait-online 30
 aquarun runner plan --json                 # read-only inventory: managed runners, legacy plists, Aqua/auth readiness
 aquarun runner add --url https://github.com/org/repo --actor agent --json
 aquarun runner adopt --actor agent --json /path/to/existing-runner
@@ -150,11 +153,17 @@ aquarun runner detach <id>                  # stop managing without deleting run
 aquarun runner list --discover --remote --json
 aquarun runner update --all --check
 aquarun runner clean --all --work --dry-run
+aquarun config add-user e2e2 --ssh-key ~/.ssh/id_e2e2   # register an additional offscreen user
+aquarun runner up --mode offscreen --user e2e2           # bring up a runner for that user
 aquarun runner doctor --json
 aquarun runner ui                           # local loopback dashboard + audit stream
 ```
 
+- **One-shot idempotent `up`**: `aquarun runner up` with no target derives the repository from the current directory's git `origin`, or accepts `owner/repo` / a full URL. It reuses an already running managed runner, starts a stopped one, adopts a single matching legacy runner in place, or installs and registers a new one. Supports `--dry-run`, `--no-adopt`, `--no-connect`, and `--wait-online <sec>`.
 - **Automatic `offscreen` / `host` mode**: with an offscreen secondary user configured, runner management targets that user by default; otherwise it targets the current user. Override with `--mode host|offscreen`.
+- **Per-runner directory isolation**: each runner defaults to `<runnerDir>/_aquarun/{tmp,cache}` for `TMPDIR` / `RUNNER_TEMP` / `XDG_CACHE_HOME` without overriding non-empty user values; disable with `--no-isolate-dirs`. `clean --work` only cleans the isolated `tmp`.
+- **Per-user GUI serialization lock**: `aquarun` takes a cross-process lock (`<shared_root>/locks/gui-<uid>.lock`, auto-released on crash) before running commands in an offscreen Aqua session; skip with `--no-gui-lock` or `AQUARUN_NO_GUI_LOCK=1`.
+- **Multiple offscreen users**: `aquarun config add-user <user> [--ssh-key <path>]` / `remove-user <user>` manage `offscreen_users`; `runner up --mode offscreen --user <user>` only matches that user's managed runners and shifts auto-assigned runner IDs when occupied (e.g. `repo-2`).
 - **Agent-friendly planning and audit**: `plan --json` is read-only; mutations accept `--actor agent` and emit JSON receipts, warnings, next actions, and rollback commands into the local audit stream (`history`).
 - **Existing runners**: `discover`/`adopt` take over an existing `actions.runner.*` LaunchAgent without re-registering or `chown`; `detach` never runs `config.sh remove` and never deletes `_work`.
 - **Lightweight visual panel**: `aquarun runner ui` binds `127.0.0.1` with a session token, shows live states, logs, remnant plists, doctor warnings, and every Agent/CLI/UI action (supports `--read-only --no-open`).

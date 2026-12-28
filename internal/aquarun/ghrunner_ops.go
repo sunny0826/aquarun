@@ -297,6 +297,12 @@ func (m *RunnerManager) updateOne(id string, opts UpdateOptions) (RunnerReceipt,
 	}
 
 	changes := make([]RunnerChange, 0, 8)
+	if !loc.record.NoIsolateDirs {
+		if err := EnsureRunnerIsolatedDirs(loc.entry.host, loc.record.Dir); err != nil {
+			return m.failWithEvent(rec, fmt.Errorf("create isolated runner directories: %w", err), 1)
+		}
+		changes = append(changes, RunnerChange{Kind: "dir", Action: "create", Target: RunnerIsolatedRootDir(loc.record.Dir), Summary: "Ensured isolated tmp/cache directories (0700)"})
+	}
 	if err := loc.entry.host.LaunchctlBootout(label, plistPath); err != nil {
 		return m.failWithEvent(rec, err, 1)
 	}
@@ -331,7 +337,7 @@ func (m *RunnerManager) updateOne(id string, opts UpdateOptions) (RunnerReceipt,
 		HomeDir:     loc.home,
 		SessionType: sessionType,
 		ExtraPaths:  loc.record.ExtraPaths,
-		Env:         loc.record.Env,
+		Env:         BuildRunnerIsolatedEnv(loc.record.Dir, loc.record.Env, loc.record.NoIsolateDirs),
 		LogPath:     filepath.Join(loc.record.Dir, "_diag", "aquarun-launchd.log"),
 	})
 	if err := loc.entry.host.WriteFile(plistPath, plistBytes, 0o644); err != nil {
@@ -582,6 +588,16 @@ func (m *RunnerManager) cleanOne(id string, opts CleanOptions) (RunnerReceipt, e
 				summary: fmt.Sprintf("Delete _work directory (%d bytes)", size),
 			})
 		}
+		isoTmp := RunnerIsolatedTmpDir(loc.record.Dir)
+		if exists, isDir, statErr := loc.entry.host.PathExists(isoTmp); statErr == nil && exists && isDir {
+			size := loc.entry.host.DirSizeBytes(isoTmp)
+			targets = append(targets, cleanTarget{
+				kind:    "isolated_tmp",
+				path:    isoTmp,
+				size:    size,
+				summary: fmt.Sprintf("Delete isolated tmp directory (%d bytes)", size),
+			})
+		}
 	}
 	var total int64
 	for _, t := range targets {
@@ -608,7 +624,7 @@ func (m *RunnerManager) cleanOne(id string, opts CleanOptions) (RunnerReceipt, e
 	changes := make([]RunnerChange, 0, len(targets))
 	for _, t := range targets {
 		var removeErr error
-		if t.kind == "work" {
+		if t.kind == "work" || t.kind == "isolated_tmp" {
 			removeErr = loc.entry.host.RemoveAll(t.path)
 		} else {
 			removeErr = loc.entry.host.Remove(t.path)

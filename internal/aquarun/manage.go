@@ -113,13 +113,14 @@ func RunConfig(argv []string) int {
 	fs := flag.NewFlagSet("aquarun config", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	flagConfig := fs.String("config", cfgPath, "Config file path")
-	if err := fs.Parse(argv); err != nil {
+	flagSSHKey := fs.String("ssh-key", "", "SSH private key path for add-user")
+	args, err := parseRunnerFlags(fs, argv)
+	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
 		}
 		return 2
 	}
-	args := fs.Args()
 	action := "show"
 	if len(args) > 0 {
 		action = args[0]
@@ -130,6 +131,30 @@ func RunConfig(argv []string) int {
 	case "show":
 		raw, _ := json.MarshalIndent(cfg, "", "  ")
 		fmt.Println(string(raw))
+		return 0
+	case "add-user":
+		if len(args) < 2 || strings.TrimSpace(args[1]) == "" {
+			fmt.Fprintln(os.Stderr, "Usage: aquarun config add-user <username> [--ssh-key <path>]")
+			return 2
+		}
+		cfg, _ = AddOffscreenUser(cfg, args[1], *flagSSHKey)
+		if err := SaveConfig(*flagConfig, cfg); err != nil {
+			fmt.Fprintf(os.Stderr, "[aquarun] ERROR: save config: %v\n", err)
+			return 1
+		}
+		fmt.Printf("[aquarun] Updated %s\n", *flagConfig)
+		return 0
+	case "remove-user":
+		if len(args) < 2 || strings.TrimSpace(args[1]) == "" {
+			fmt.Fprintln(os.Stderr, "Usage: aquarun config remove-user <username>")
+			return 2
+		}
+		cfg, _ = RemoveOffscreenUser(cfg, args[1])
+		if err := SaveConfig(*flagConfig, cfg); err != nil {
+			fmt.Fprintf(os.Stderr, "[aquarun] ERROR: save config: %v\n", err)
+			return 1
+		}
+		fmt.Printf("[aquarun] Updated %s\n", *flagConfig)
 		return 0
 	case "add-preserve", "remove-preserve", "add-extra-path", "remove-extra-path":
 		if len(args) < 2 {
@@ -144,7 +169,7 @@ func RunConfig(argv []string) int {
 		fmt.Printf("[aquarun] Updated %s\n", *flagConfig)
 		return 0
 	default:
-		fmt.Fprintln(os.Stderr, "Usage: aquarun config [show | add-preserve | remove-preserve | add-extra-path | remove-extra-path] [values...]")
+		fmt.Fprintln(os.Stderr, "Usage: aquarun config [show | add-user | remove-user | add-preserve | remove-preserve | add-extra-path | remove-extra-path] [values...]")
 		return 2
 	}
 }
