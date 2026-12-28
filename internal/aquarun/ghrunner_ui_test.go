@@ -240,14 +240,12 @@ func TestRunnerUITokenExchangeCookie(t *testing.T) {
 		t.Fatalf("loopback cookie should remain usable over http: %q", cookie)
 	}
 
-	// Invalid token is rejected and never sets a cookie.
 	badResp, badRaw := uiRequest(t, srv, http.MethodGet, "/?token=deadbeef", nil, nil)
 	uiExpectStatus(t, badResp, badRaw, http.StatusUnauthorized)
 	if len(badResp.Header.Values("Set-Cookie")) != 0 {
 		t.Fatal("invalid token must not set cookie")
 	}
 
-	// A cookie-jar client can exchange the token once and then use the cookie.
 	jar, err := cookiejar.New(nil)
 	if err != nil {
 		t.Fatal(err)
@@ -350,12 +348,10 @@ func TestRunnerUIWriteProtection(t *testing.T) {
 		t.Fatalf("expected OK ui receipt, got %+v", rec)
 	}
 
-	// Empty Origin is accepted when the CSRF header is valid.
 	noOrigin := map[string]string{"X-Aquarun-Token": srv.SessionToken, "X-Aquarun-CSRF": srv.CSRFToken}
 	resp, raw = uiRequest(t, srv, http.MethodPost, "/api/runners/guard2/start", map[string]any{}, noOrigin)
 	uiExpectStatus(t, resp, raw, http.StatusOK)
 
-	// GET routes reject wrong methods.
 	resp, raw = uiRequest(t, srv, http.MethodPost, "/api/overview", map[string]any{}, uiWriteHeaders(srv))
 	uiExpectStatus(t, resp, raw, http.StatusMethodNotAllowed)
 	resp, raw = uiRequest(t, srv, http.MethodGet, startPath, nil, uiAuthHeaders(srv))
@@ -522,7 +518,6 @@ func TestRunnerUIOverviewAggregates(t *testing.T) {
 		t.Fatalf("expected adopt next action for legacy runner, got %+v", ov.NextActions)
 	}
 
-	// Offscreen primary host with offline Aqua surfaces connect_command.
 	mgr.FlagMode = RunnerModeOffscreen
 	offSrv := startTestUIServer(t, mgr, RunnerUIOptions{})
 	resp, raw = uiRequest(t, offSrv, http.MethodGet, "/api/overview", nil, uiAuthHeaders(offSrv))
@@ -585,7 +580,6 @@ func TestRunnerUIActionsStartStopRestart(t *testing.T) {
 	srv := startTestUIServer(t, mgr, RunnerUIOptions{})
 	headers := uiWriteHeaders(srv)
 
-	// Start.
 	resp, raw := uiRequest(t, srv, http.MethodPost, "/api/runners/op/start", map[string]any{}, headers)
 	uiExpectStatus(t, resp, raw, http.StatusOK)
 	var rec RunnerReceipt
@@ -597,7 +591,6 @@ func TestRunnerUIActionsStartStopRestart(t *testing.T) {
 		t.Fatalf("expected bootstrap of runner plist, got %+v", host.bootstrapped)
 	}
 
-	// Stop normal.
 	resp, raw = uiRequest(t, srv, http.MethodPost, "/api/runners/op/stop", map[string]any{}, headers)
 	uiExpectStatus(t, resp, raw, http.StatusOK)
 	rec = RunnerReceipt{}
@@ -609,7 +602,6 @@ func TestRunnerUIActionsStartStopRestart(t *testing.T) {
 		t.Fatalf("expected bootout for op, got %+v", host.bootouts)
 	}
 
-	// Busy stop returns 409 with full receipt including worker_pid.
 	label := RunnerLabelForID("op")
 	host.launchd[label] = LaunchdStatus{Loaded: true, PID: 200, State: "running"}
 	host.busy[filepath.Clean(dir)] = 999
@@ -632,7 +624,6 @@ func TestRunnerUIActionsStartStopRestart(t *testing.T) {
 		t.Fatalf("unexpected force stop receipt: %+v", rec)
 	}
 
-	// Busy restart returns 409, then force succeeds.
 	busyDir := RunnerInstallDir(home, "op2")
 	busyRunning := LaunchdStatus{Loaded: true, PID: 300, State: "running"}
 	seedFakeRunner(t, host, home, RunnerRecord{ID: "op2", Dir: busyDir, Mode: RunnerModeHost, User: "xd"}, seedRunnerOptions{
@@ -653,7 +644,6 @@ func TestRunnerUIActionsStartStopRestart(t *testing.T) {
 		t.Fatalf("unexpected force restart receipt: %+v", rec)
 	}
 
-	// Missing runner maps to 404, and audit events carry actor=ui.
 	resp, raw = uiRequest(t, srv, http.MethodPost, "/api/runners/missing/start", map[string]any{}, headers)
 	uiExpectStatus(t, resp, raw, http.StatusNotFound)
 	events, err := ReadRunnerEvents(mgr.EventsPath, 0)
@@ -684,7 +674,6 @@ func TestRunnerUIAdoptPreviewAndAdopt(t *testing.T) {
 	srv := startTestUIServer(t, mgr, RunnerUIOptions{})
 	headers := uiWriteHeaders(srv)
 
-	// Preview is a true dry-run with zero side effects.
 	resp, raw := uiRequest(t, srv, http.MethodPost, "/api/adopt/preview", map[string]any{"dir": legacyDir, "id": "legacy-ui"}, headers)
 	uiExpectStatus(t, resp, raw, http.StatusOK)
 	var preview RunnerReceipt
@@ -708,7 +697,6 @@ func TestRunnerUIAdoptPreviewAndAdopt(t *testing.T) {
 		t.Fatalf("adopt preview must not append audit events: err=%v events=%+v", err, events)
 	}
 
-	// Actual adopt writes actor=ui audit record and keeps the runner directory.
 	resp, raw = uiRequest(t, srv, http.MethodPost, "/api/adopt", map[string]any{"dir": legacyDir, "id": "legacy-ui"}, headers)
 	uiExpectStatus(t, resp, raw, http.StatusOK)
 	var adopted RunnerReceipt
@@ -737,7 +725,6 @@ func TestRunnerUIAdoptPreviewAndAdopt(t *testing.T) {
 		t.Fatalf("unexpected adopt audit event: %+v", last)
 	}
 
-	// Adopt busy returns 409 with worker_pid and does not mutate until forced.
 	resp, raw = uiRequest(t, srv, http.MethodPost, "/api/adopt", map[string]any{"dir": busyDir, "id": "legacy-busy"}, headers)
 	uiExpectStatus(t, resp, raw, http.StatusConflict)
 	var busyRec RunnerReceipt
@@ -799,7 +786,6 @@ func TestRunnerUIDetachRestoreLegacy(t *testing.T) {
 		t.Fatalf("unexpected detach audit event: %+v", last)
 	}
 
-	// Busy detach returns 409 and force succeeds.
 	busyDir := "/Users/xd/actions-runner-detach-busy"
 	seedFakeRunner(t, host, home, RunnerRecord{ID: "det-busy2", Dir: busyDir, Mode: RunnerModeHost, User: "xd"}, seedRunnerOptions{
 		createDir: true, createPlist: true, dotRunner: dotRunnerFixture("det-busy2", "https://github.com/acme/demo"),

@@ -39,7 +39,6 @@ func printRunnerUsage() {
 	fmt.Fprintln(os.Stderr, "Run 'aquarun runner <cmd> --help' for command-specific flags.")
 }
 
-// RunGHRunner is the entry point for `aquarun runner <subcommand>`.
 func RunGHRunner(argv []string) int {
 	if runtime.GOOS != "darwin" {
 		fmt.Fprintln(os.Stderr, "[aquarun] ERROR: aquarun runner requires macOS")
@@ -150,9 +149,6 @@ func runnerParseError(fs *flag.FlagSet, argv []string, err error) (int, bool) {
 	return 0, true
 }
 
-// parseRunnerFlags parses flags for `aquarun runner <subcommand>` even when
-// flags appear after positional arguments (such as `<dir>` or `<id>`), while
-// honoring `--` as end-of-flags and delegating all flag validation to fs.Parse.
 func parseRunnerFlags(fs *flag.FlagSet, argv []string) ([]string, error) {
 	type boolFlag interface {
 		IsBoolFlag() bool
@@ -353,7 +349,6 @@ func printRunnerViewLine(indent string, v RunnerView, tty bool, detailed bool) {
 	}
 }
 
-// RecBadge renders a runner state with color when attached to a TTY.
 func RecBadge(state string, tty bool) string {
 	if !tty {
 		return "[" + state + "]"

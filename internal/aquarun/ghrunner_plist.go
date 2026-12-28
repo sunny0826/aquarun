@@ -9,7 +9,6 @@ import (
 	"strings"
 )
 
-// LaunchdStatus is the parsed subset of `launchctl print gui/<uid>/<label>`.
 type LaunchdStatus struct {
 	Loaded       bool   `json:"loaded"`
 	PID          int    `json:"pid,omitempty"`
@@ -18,7 +17,6 @@ type LaunchdStatus struct {
 	HasLastExit  bool   `json:"has_last_exit,omitempty"`
 }
 
-// Running reports whether the launch agent currently has a live process.
 func (s LaunchdStatus) Running() bool {
 	if !s.Loaded {
 		return false
@@ -26,8 +24,6 @@ func (s LaunchdStatus) Running() bool {
 	return s.PID > 0 || strings.EqualFold(s.State, "running")
 }
 
-// ParseLaunchctlPrint extracts pid, state, and last exit code from
-// `launchctl print` output. Not-loaded output yields Loaded=false.
 func ParseLaunchctlPrint(output string) LaunchdStatus {
 	status := LaunchdStatus{}
 	if strings.Contains(output, "Could not find service") || strings.Contains(output, "Could not find specified service") {
@@ -56,7 +52,6 @@ func ParseLaunchctlPrint(output string) LaunchdStatus {
 		if v, ok := strings.CutPrefix(line, "last exit code = "); ok {
 			state := strings.TrimSpace(v)
 			if strings.HasPrefix(state, "(") {
-				// e.g. "(never exited)"
 				continue
 			}
 			if code, err := strconv.Atoi(state); err == nil {
@@ -69,7 +64,6 @@ func ParseLaunchctlPrint(output string) LaunchdStatus {
 	return status
 }
 
-// RunnerPlistSpec describes the LaunchAgent plist generated for one runner.
 type RunnerPlistSpec struct {
 	ID               string
 	Label            string
@@ -93,8 +87,6 @@ func sanitizePlistValue(s string) string {
 	return strings.ReplaceAll(s, "\x00", "")
 }
 
-// BuildRunnerLaunchAgentPlist renders a deterministic LaunchAgent plist with
-// Interactive process type, SuccessfulExit KeepAlive, and a full environment.
 func BuildRunnerLaunchAgentPlist(spec RunnerPlistSpec) []byte {
 	label := strings.TrimSpace(spec.Label)
 	if label == "" {
@@ -207,8 +199,6 @@ func formatDotEnvLine(key, value string) string {
 	return key + "=" + formatDotEnvValue(value)
 }
 
-// MergeDotEnv updates or appends KEY=VALUE lines while preserving unrelated
-// lines and comments, sorting newly added keys for deterministic output.
 func MergeDotEnv(existing string, additions map[string]string) string {
 	existing = strings.TrimPrefix(existing, "\ufeff")
 	existing = strings.ReplaceAll(existing, "\r\n", "\n")
@@ -269,10 +259,6 @@ func MergeDotEnv(existing string, additions map[string]string) string {
 	return strings.Join(lines, "\n") + "\n"
 }
 
-// MergeRunnerDotPath builds the colon-separated PATH written to `<runnerDir>/.path`
-// (which actions/runner's runsvc.sh exports directly as PATH). It puts explicit
-// extraPaths first, preserves existing .path entries, and ensures standard
-// toolchain and system PATH directories remain present.
 func MergeRunnerDotPath(existing, home string, extraPaths []string) string {
 	var dirs []string
 	seen := map[string]struct{}{}

@@ -6,23 +6,18 @@ import (
 	"strings"
 )
 
-// RunnerIsolatedRootDir returns the per-runner isolation root under runnerDir.
 func RunnerIsolatedRootDir(runnerDir string) string {
 	return filepath.Join(runnerDir, "_aquarun")
 }
 
-// RunnerIsolatedTmpDir returns the isolated TMPDIR/RUNNER_TEMP for a runner.
 func RunnerIsolatedTmpDir(runnerDir string) string {
 	return filepath.Join(RunnerIsolatedRootDir(runnerDir), "tmp")
 }
 
-// RunnerIsolatedCacheDir returns the isolated XDG_CACHE_HOME for a runner.
 func RunnerIsolatedCacheDir(runnerDir string) string {
 	return filepath.Join(RunnerIsolatedRootDir(runnerDir), "cache")
 }
 
-// BuildRunnerIsolatedEnv copies userEnv and fills missing isolation variables.
-// User-provided non-empty values are never overwritten.
 func BuildRunnerIsolatedEnv(runnerDir string, userEnv map[string]string, disabled bool) map[string]string {
 	out := make(map[string]string, len(userEnv)+3)
 	for k, v := range userEnv {
@@ -45,8 +40,6 @@ func BuildRunnerIsolatedEnv(runnerDir string, userEnv map[string]string, disable
 	return out
 }
 
-// AdoptIsolatedEnvAdditions merges userEnv with isolation defaults while only
-// filling isolation keys that are absent (or empty) in the existing .env file.
 func AdoptIsolatedEnvAdditions(existingEnv string, userEnv map[string]string, runnerDir string, disabled bool) map[string]string {
 	out := make(map[string]string, len(userEnv)+3)
 	existingKeys := map[string]bool{}
@@ -83,7 +76,6 @@ func AdoptIsolatedEnvAdditions(existingEnv string, userEnv map[string]string, ru
 	return out
 }
 
-// EnsureRunnerIsolatedDirs creates the isolated tmp and cache directories on host.
 func EnsureRunnerIsolatedDirs(host RunnerHost, runnerDir string) error {
 	if strings.TrimSpace(runnerDir) == "" {
 		return fmt.Errorf("runner directory must not be empty")

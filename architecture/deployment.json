@@ -1,0 +1,112 @@
+{
+  "schema_version": "1.0.0",
+  "module": "github.com/sunny0826/aquarun",
+  "go_version": "1.24",
+  "max_external_dependencies": 0,
+  "forbid_replace_directives": true,
+  "build_targets": [
+    {
+      "goos": "darwin",
+      "goarch": "arm64",
+      "cgo_enabled": false,
+      "entrypoint": "./cmd/aquarun"
+    },
+    {
+      "goos": "darwin",
+      "goarch": "amd64",
+      "cgo_enabled": false,
+      "entrypoint": "./cmd/aquarun"
+    }
+  ],
+  "release_contract": {
+    "workflow": ".github/workflows/release.yml",
+    "tag_pattern": "v*",
+    "archive_template": "aquarun_<version>_darwin_<arch>.tar.gz",
+    "archive_members": [
+      "aquarun",
+      "LICENSE",
+      "README.md",
+      "README.zh-CN.md"
+    ],
+    "checksum_file": "checksums.txt",
+    "checksum_algorithm": "sha256",
+    "installer_script": "install.sh"
+  },
+  "ci_contract": {
+    "workflow": ".github/workflows/ci.yml",
+    "matrix_os": [
+      "ubuntu-latest",
+      "macos-latest"
+    ],
+    "self_hosted_labels": [
+      "self-hosted",
+      "macOS",
+      "ARM64"
+    ],
+    "fork_pr_must_not_use_self_hosted": true,
+    "required_commands": [
+      "gofmt -l .",
+      "bash -n install.sh",
+      "go vet ./...",
+      "go test -race -count=1"
+    ]
+  },
+  "composite_action_contract": {
+    "file": "action.yml",
+    "using": "composite",
+    "inputs": [
+      "run",
+      "working-directory",
+      "unavailable-exit-code",
+      "preserve-paths",
+      "sync-back-paths",
+      "extra-paths",
+      "env-vars",
+      "stage-assets",
+      "timeout",
+      "fallback-foreground",
+      "auto-install",
+      "aquarun-version",
+      "shell"
+    ],
+    "outputs": [
+      "mode"
+    ],
+    "default_unavailable_exit_code": 75,
+    "must_unset_token_after_install": "AQUARUN_GITHUB_TOKEN"
+  },
+  "repository_classification": {
+    "prose_docs": [
+      "AGENTS.md",
+      "MAINTENANCE.md",
+      "README.md",
+      "README.zh-CN.md"
+    ],
+    "legal_files": [
+      "LICENSE"
+    ],
+    "embedded_assets": [
+      "skills/aquarun/SKILL.md",
+      "rules/aquarun.md",
+      "internal/aquarun/ui/runner.html"
+    ],
+    "architecture_specs": [
+      "architecture/topology.json",
+      "architecture/deployment.json",
+      "architecture/governance.json"
+    ],
+    "code_files": [
+      "go.mod",
+      "assets.go",
+      "install.sh",
+      "action.yml",
+      ".gitignore"
+    ],
+    "code_dirs": [
+      "architecture",
+      "cmd",
+      "internal",
+      ".github/workflows"
+    ]
+  }
+}

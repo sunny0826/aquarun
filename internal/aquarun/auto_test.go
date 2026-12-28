@@ -41,7 +41,6 @@ func TestRunAutoForegroundAppliesExtraPaths(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Direct command lookup must find binaries inside --extra-path and preserve order.
 	rc := RunAuto([]string{
 		"--config", missingCfg,
 		"--extra-path", dir1,
@@ -56,7 +55,6 @@ func TestRunAutoForegroundAppliesExtraPaths(t *testing.T) {
 		t.Fatalf("expected from-dir1, got %q err=%v", string(got), err)
 	}
 
-	// Shell command must inherit expanded ~/... and preserve extra-path precedence.
 	rc = RunAuto([]string{
 		"--config", missingCfg,
 		"--extra-path", dir1,
@@ -77,7 +75,6 @@ func TestRunAutoForegroundAppliesExtraPaths(t *testing.T) {
 		t.Fatalf("expected mode=foreground in GITHUB_OUTPUT, got %q", string(ghBytes))
 	}
 
-	// Configured host with fallback-foreground merges config extra_paths + CLI --extra-path.
 	cfgDir := filepath.Join(tmp, "cfg-bin")
 	cfgOut := filepath.Join(tmp, "cfg-out.txt")
 	writeExecScript(t, cfgDir, "cfg-tool", "echo from-cfg > "+ShellQuote(cfgOut))
@@ -108,7 +105,6 @@ func TestRunAutoForegroundAppliesExtraPaths(t *testing.T) {
 		t.Fatalf("expected order-tool output from-dir1, got %q err=%v", string(got), err)
 	}
 
-	// Explicit --env PATH=... takes precedence over --extra-path (matches action.yml shell & offscreen).
 	explicitDir := filepath.Join(tmp, "explicit-bin")
 	writeExecScript(t, explicitDir, "order-tool", "echo from-explicit > "+ShellQuote(outFile))
 	rc = RunAuto([]string{
@@ -362,7 +358,6 @@ func TestInstallShRejectsInvalidTags(t *testing.T) {
 		}
 	}
 
-	// Token must be passed via stdin (-K -), never in curl argv, and reject header injection.
 	argvLog := filepath.Join(tmp, "curl-argv.log")
 	stdinLog := filepath.Join(tmp, "curl-stdin.log")
 	writeExecScript(t, shimDir, "curl", strings.Join([]string{
@@ -407,7 +402,6 @@ func TestInstallShRejectsInvalidTags(t *testing.T) {
 		t.Fatalf("expected invalid token rejection, got err=%v out=%s", badErr, string(badOut))
 	}
 
-	// Unrelated GH_TOKEN / GITHUB_TOKEN (e.g. GHES) must not be forwarded when AQUARUN_GITHUB_TOKEN is empty.
 	_ = os.Remove(stdinLog)
 	ghesCmd := exec.Command("bash", installPath)
 	ghesCmd.Env = []string{

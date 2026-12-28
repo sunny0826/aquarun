@@ -9,8 +9,6 @@ import (
 	"strings"
 )
 
-// redactURLCredentials hides userinfo (tokens/passwords) before a URL is
-// echoed in an error or JSON receipt.
 func redactURLCredentials(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -25,7 +23,6 @@ func redactURLCredentials(raw string) string {
 		}
 		return trimmed
 	}
-	// SCP-style remote: [userinfo@]host:path. Only git@ is not sensitive.
 	if at := strings.Index(trimmed, "@"); at > 0 {
 		rest := trimmed[at+1:]
 		if colon := strings.Index(rest, ":"); colon > 0 {
@@ -46,9 +43,6 @@ func urlParseReason(err error) error {
 	return err
 }
 
-// NormalizeRunnerTargetInput turns user-friendly GitHub runner targets (full
-// URLs, git SSH/SCP remotes, and owner/repo shorthands) into a canonical
-// GitHub web URL validated by ParseGitHubRunnerURL.
 func NormalizeRunnerTargetInput(raw string) (string, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
@@ -120,9 +114,6 @@ func cleanRunnerTargetPath(raw string) string {
 	return strings.Trim(p, "/")
 }
 
-// ResolveGitRemoteURL reads a git remote URL from dir. When remoteName is
-// empty it defaults to origin; if origin is absent but exactly one remote
-// exists, that remote is used automatically.
 func ResolveGitRemoteURL(dir, remoteName string) (string, error) {
 	dir = strings.TrimSpace(dir)
 	if dir == "" {
@@ -172,7 +163,6 @@ func ResolveGitRemoteURL(dir, remoteName string) (string, error) {
 	}
 }
 
-// UpOptions controls the idempotent one-shot `aquarun runner up` workflow.
 type UpOptions struct {
 	URL, RemoteName, ID, Name, RunnerGroup, WorkFolder, Dir, SessionType, Version string
 	Labels, ExtraPaths                                                            []string
@@ -220,8 +210,6 @@ func (m *RunnerManager) ensureAqua(mode, user string) error {
 	return nil
 }
 
-// Up resolves the target repository, reuses or adopts an existing runner when
-// possible, or installs a new one, then ensures it is running and online.
 func (m *RunnerManager) Up(opts UpOptions) (RunnerReceipt, error) {
 	rec := RunnerReceipt{Action: "up", DryRun: opts.DryRun, Actor: m.actor()}
 	target, err := m.resolveUpTarget(opts)

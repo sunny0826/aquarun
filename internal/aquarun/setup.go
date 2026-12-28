@@ -93,7 +93,6 @@ func RunInit(argv []string) int {
 		return 2
 	}
 
-	// Privileged mode only honors explicit CLI flags (never config files or caller env vars).
 	if *flagPrivileged {
 		return RunPrivilegedInit(privilegedInitOptions{
 			User:         strings.TrimSpace(*flagUser),

@@ -159,7 +159,6 @@ func isOpenSSHKeyType(token string) bool {
 	return strings.HasPrefix(token, "ssh-") || strings.HasPrefix(token, "ecdsa-sha2-") || strings.HasPrefix(token, "sk-")
 }
 
-// parseAuthorizedKeyLine extracts any leading options string plus the key type and base64 blob.
 func parseAuthorizedKeyLine(line string) (options, keyType, keyBlob string, ok bool) {
 	s := strings.TrimSpace(line)
 	if s == "" || strings.HasPrefix(s, "#") {
@@ -169,7 +168,6 @@ func parseAuthorizedKeyLine(line string) (options, keyType, keyBlob string, ok b
 	if len(fields) >= 2 && isOpenSSHKeyType(fields[0]) {
 		return "", fields[0], fields[1], true
 	}
-	// OpenSSH options end at the first unquoted whitespace (respecting \" escapes).
 	inQuotes := false
 	escaped := false
 	splitIdx := -1
@@ -264,7 +262,6 @@ func InstallAuthorizedKeyFile(homeDir, rawPubKey string, uid, gid int, chownFn f
 				continue
 			}
 			if opts == "" {
-				// Bare unrestricted entry for this exact key: restrict first copy or drop if already covered.
 				upgradedBare = true
 				changed = true
 				if !hasRestricted {
@@ -273,7 +270,6 @@ func InstallAuthorizedKeyFile(homeDir, rawPubKey string, uid, gid int, chownFn f
 				}
 				continue
 			}
-			// Preserve lines that already carry explicit options (including extra user restrictions).
 			outLines = append(outLines, line)
 		}
 	}

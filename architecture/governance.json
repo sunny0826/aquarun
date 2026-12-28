@@ -1,0 +1,133 @@
+{
+  "schema_version": "1.0.0",
+  "horizon_years": 100,
+  "allowed_go_directives": [
+    "//go:build ",
+    "//go:embed "
+  ],
+  "allowed_shebang_prefix": "#!",
+  "exit_code_contracts": {
+    "0": "success",
+    "1": "runtime_or_check_failure",
+    "2": "usage_or_precondition_error",
+    "75": "offscreen_unavailable_refuse_hijack",
+    "124": "execution_or_lock_timeout",
+    "130": "signal_interrupted"
+  },
+  "cli_subcommands": [
+    "init",
+    "connect",
+    "runner",
+    "peek",
+    "auto",
+    "status",
+    "clean",
+    "config",
+    "upgrade",
+    "install-agent",
+    "version",
+    "doctor",
+    "check"
+  ],
+  "runner_subcommands": [
+    "up",
+    "plan",
+    "add",
+    "adopt",
+    "detach",
+    "list",
+    "status",
+    "start",
+    "stop",
+    "restart",
+    "update",
+    "clean",
+    "doctor",
+    "logs",
+    "remove",
+    "history",
+    "ui"
+  ],
+  "rules": [
+    {
+      "id": "GOV-001",
+      "name": "zero_comments_in_code",
+      "enforced_by": "TestGovernanceZeroCommentsInCode"
+    },
+    {
+      "id": "GOV-002",
+      "name": "zero_doc_code_intersection",
+      "enforced_by": "TestGovernanceZeroDocCodeIntersection"
+    },
+    {
+      "id": "GOV-003",
+      "name": "zero_external_dependencies",
+      "enforced_by": "TestGovernanceZeroExternalDependencies"
+    },
+    {
+      "id": "GOV-004",
+      "name": "repository_file_classification",
+      "enforced_by": "TestGovernanceRepositoryFileClassification"
+    },
+    {
+      "id": "GOV-005",
+      "name": "governance_registry_completeness",
+      "enforced_by": "TestGovernanceRuleRegistryCompleteness"
+    },
+    {
+      "id": "ARCH-001",
+      "name": "topology_bidirectional_verification",
+      "enforced_by": "TestTopologyBidirectionalVerification"
+    },
+    {
+      "id": "ARCH-002",
+      "name": "topology_no_undeclared_network_endpoints",
+      "enforced_by": "TestTopologyNoUndeclaredNetworkEndpoints"
+    },
+    {
+      "id": "ARCH-003",
+      "name": "deployment_and_ci_pipeline_contract",
+      "enforced_by": "TestDeploymentAndCIPipelineContract"
+    },
+    {
+      "id": "ARCH-004",
+      "name": "embedded_assets_match_cli_contract",
+      "enforced_by": "TestEmbeddedRuntimeAssetsMatchCLIContract"
+    },
+    {
+      "id": "CTR-001",
+      "name": "privileged_init_ignores_config_and_env",
+      "enforced_by": "TestContractPrivilegedInitIgnoresConfigAndEnv"
+    },
+    {
+      "id": "CTR-002",
+      "name": "gui_lock_ignores_tmpdir_and_retains_inode",
+      "enforced_by": "TestContractGUILockIgnoresTmpdirAndRetainsInode"
+    },
+    {
+      "id": "CTR-003",
+      "name": "loopback_only_ssh_and_ui_boundaries",
+      "enforced_by": "TestContractLoopbackOnlyBoundaries"
+    },
+    {
+      "id": "CTR-004",
+      "name": "auto_mode_never_silently_hijacks_foreground",
+      "enforced_by": "TestContractAutoModeNeverSilentlyHijacksForeground"
+    },
+    {
+      "id": "CTR-005",
+      "name": "runner_audit_redacts_secrets_and_caps_ring",
+      "enforced_by": "TestContractRunnerAuditRedactsSecretsAndCapsRing"
+    },
+    {
+      "id": "CTR-006",
+      "name": "runner_dir_and_user_validation_boundaries",
+      "enforced_by": "TestContractValidationBoundaries"
+    },
+    {
+      "id": "CTR-007",
+      "name": "runner_plist_interactive_aqua_defaults",
+      "enforced_by": "TestContractRunnerPlistDefaults"
+    }
+  ]
+}

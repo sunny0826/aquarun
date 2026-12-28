@@ -14,13 +14,10 @@ import (
 )
 
 var (
-	// ErrGUILockTimeout is returned when waiting for the GUI lock exceeds Timeout.
-	ErrGUILockTimeout = errors.New("timed out waiting for GUI session lock")
-	// ErrGUILockCanceled is returned when the wait context is canceled.
+	ErrGUILockTimeout  = errors.New("timed out waiting for GUI session lock")
 	ErrGUILockCanceled = errors.New("canceled while waiting for GUI session lock")
 )
 
-// GUILockMeta is the JSON payload written into the per-user GUI lock file.
 type GUILockMeta struct {
 	PID        int    `json:"pid"`
 	User       string `json:"user,omitempty"`
@@ -28,7 +25,6 @@ type GUILockMeta struct {
 	AcquiredAt string `json:"acquired_at,omitempty"`
 }
 
-// GUILockOptions configures AcquireGUILock.
 type GUILockOptions struct {
 	SharedRoot   string
 	User         string
@@ -38,17 +34,12 @@ type GUILockOptions struct {
 	StatusWriter io.Writer
 }
 
-// GUILock is an exclusive cross-process lock guarding a user's Aqua GUI session.
 type GUILock struct {
 	file     *os.File
 	path     string
 	released bool
 }
 
-// GUILockPath returns the lock path under sharedRoot/locks, falling back to a
-// fixed /tmp path when the shared lock directory cannot be created or written.
-// It never uses os.TempDir()/TMPDIR because each runner may isolate TMPDIR.
-// It returns "" when neither location is writable.
 func GUILockPath(sharedRoot string, uid int) string {
 	name := fmt.Sprintf("gui-%d.lock", uid)
 	if root := strings.TrimSpace(sharedRoot); root != "" {
@@ -103,8 +94,6 @@ func releaseGUILockFile(f *os.File) error {
 	return closeErr
 }
 
-// AcquireGUILock takes an exclusive kernel-managed flock for one user's GUI
-// session, waiting up to opts.Timeout while reporting queue status.
 func AcquireGUILock(ctx context.Context, opts GUILockOptions) (*GUILock, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -207,7 +196,6 @@ func AcquireGUILock(ctx context.Context, opts GUILockOptions) (*GUILock, error) 
 	return &GUILock{file: f, path: path}, nil
 }
 
-// Path returns the lock file path.
 func (l *GUILock) Path() string {
 	if l == nil {
 		return ""
@@ -215,8 +203,6 @@ func (l *GUILock) Path() string {
 	return l.path
 }
 
-// Release unlocks and closes the lock file. It is safe to call more than once.
-// The lock file itself is intentionally retained to avoid inode races.
 func (l *GUILock) Release() error {
 	if l == nil || l.released || l.file == nil {
 		return nil

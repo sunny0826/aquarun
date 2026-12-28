@@ -112,7 +112,6 @@ func TestRunnerUpdateCheckDryRunAndApply(t *testing.T) {
 		t.Fatalf("--check changed .aquarun-version to %q", got)
 	}
 
-	// Up-to-date check.
 	seedRunnerFile(host, RunnerVersionFilePath(dir), "2.999.0\n", 0o644)
 	upToDate, err := mgr.Update(UpdateOptions{ID: "alpha", Check: true})
 	if err != nil || !upToDate.OK || upToDate.UpdateAvailable == nil || *upToDate.UpdateAvailable {
@@ -137,7 +136,6 @@ func TestRunnerUpdateCheckDryRunAndApply(t *testing.T) {
 		t.Fatalf("dry-run must not write audit events: %v", statErr)
 	}
 
-	// Busy protection returns runner_busy / exit 3 without mutating.
 	host.busy[filepath.Clean(dir)] = 4321
 	busyRec, busyErr := mgr.Update(UpdateOptions{ID: "alpha"})
 	if busyErr == nil || !errors.Is(busyErr, ErrRunnerBusy) || busyRec.OK || busyRec.Code != "runner_busy" || busyRec.ExitCode != 3 {
@@ -305,7 +303,6 @@ func TestRunnerCleanDiagWorkAndCache(t *testing.T) {
 		t.Fatalf("expected clean audit event: events=%+v err=%v", events, err)
 	}
 
-	// Busy --work is blocked with rc=3 and mutates nothing.
 	seedRunnerFile(host, runnerLog, "runner log again", 0o644)
 	host.busy[filepath.Clean(dir)] = 555
 	busyRec, busyErr := mgr.Clean(CleanOptions{ID: "alpha", Work: true})
@@ -316,7 +313,6 @@ func TestRunnerCleanDiagWorkAndCache(t *testing.T) {
 		t.Fatal("busy clean must not mutate files")
 	}
 
-	// Force cleans _work and reports bytes.
 	forceRec, err := mgr.Clean(CleanOptions{ID: "alpha", Work: true, Force: true})
 	if err != nil || !forceRec.OK || forceRec.ExitCode != 0 {
 		t.Fatalf("forced clean --work failed: err=%v rec=%+v", err, forceRec)
@@ -340,7 +336,6 @@ func TestRunnerCleanDiagWorkAndCache(t *testing.T) {
 		t.Fatalf("expected force warning, got %+v", forceRec.Warnings)
 	}
 
-	// Idle --work cleans without force.
 	workDir2 := filepath.Join(dir, "_work")
 	if err := host.MkdirAll(workDir2, 0o755); err != nil {
 		t.Fatal(err)
@@ -351,7 +346,6 @@ func TestRunnerCleanDiagWorkAndCache(t *testing.T) {
 		t.Fatalf("idle clean --work failed: err=%v rec=%+v hasDir=%t", err, idleRec, host.hasDir(workDir2))
 	}
 
-	// Cache cleaning only touches *.tar.gz.
 	cacheDir := mgr.CacheDir
 	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -435,7 +429,6 @@ func TestRunnerDoctorHealthyAndWarnings(t *testing.T) {
 		}
 	}
 
-	// Degraded runner is a FAIL.
 	home := "/Users/e2e"
 	badHost := newFakeHost(RunnerModeHost, "e2e", 501, home)
 	seedFakeRunner(t, badHost, home, RunnerRecord{ID: "broken", Dir: RunnerInstallDir(home, "broken"), Mode: RunnerModeHost}, seedRunnerOptions{})
@@ -448,7 +441,6 @@ func TestRunnerDoctorHealthyAndWarnings(t *testing.T) {
 		t.Fatalf("expected Managed runners FAIL, got %+v", badReport.Checks)
 	}
 
-	// Legacy plist conflict is a WARN, not a FAIL.
 	legacyMgr, legacyHost := healthyDoctorFixture(t)
 	seedLegacyRunner(t, legacyHost, home, legacySeedOptions{
 		Dir:         "/Users/e2e/actions-runner-legacy",
@@ -464,7 +456,6 @@ func TestRunnerDoctorHealthyAndWarnings(t *testing.T) {
 		t.Fatalf("expected legacy WARN with adopt fix, got %+v", legacyReport.Checks)
 	}
 
-	// pmset AC sleep > 0 is a WARN with the exact fix.
 	sleepMgr, _ := healthyDoctorFixture(t)
 	sleepMgr.PMSetFn = func() (string, error) {
 		return "AC Power:\n sleep 15\n displaysleep 5\nBattery Power:\n sleep 5\n", nil
@@ -477,7 +468,6 @@ func TestRunnerDoctorHealthyAndWarnings(t *testing.T) {
 		t.Fatalf("expected Power sleep WARN, got %+v", sleepReport.Checks)
 	}
 
-	// Low disk (< 15 GiB) is a WARN.
 	diskMgr, _ := healthyDoctorFixture(t)
 	diskMgr.DiskFreeFn = func(string) (uint64, error) { return 5 << 30, nil }
 	diskReport, err := diskMgr.Doctor()
@@ -488,7 +478,6 @@ func TestRunnerDoctorHealthyAndWarnings(t *testing.T) {
 		t.Fatalf("expected Disk space WARN, got %+v", diskReport.Checks)
 	}
 
-	// Offscreen runner with offline Aqua triggers the offscreen check.
 	offHost := newFakeHost(RunnerModeOffscreen, "e2e", 502, home)
 	offHost.aquaReady = false
 	offHost.aquaDetail = "offline"
@@ -510,7 +499,6 @@ func TestRunnerDoctorHealthyAndWarnings(t *testing.T) {
 		t.Fatalf("expected Offscreen session WARN, got %+v", offReport.Checks)
 	}
 
-	// Non-macOS platform is a FAIL.
 	linuxMgr, _ := healthyDoctorFixture(t)
 	linuxMgr.GOOS = "linux"
 	linuxReport, err := linuxMgr.Doctor()
@@ -664,7 +652,6 @@ func TestRunnerRemoteReconcile(t *testing.T) {
 		t.Fatalf("expected status --remote call, got %d repo calls", repoCalls.Load())
 	}
 
-	// No token degrades to a warning without failing local listing.
 	noAuthMgr, _ := newOpsManager(t, map[string]*fakeRunnerHost{RunnerModeHost: host}, &GitHubClient{
 		HTTPClient: srv.Client(),
 		GHTokenFn:  func(string) (string, error) { return "", errors.New("no github token") },
@@ -688,7 +675,6 @@ func TestRunnerRemoteReconcile(t *testing.T) {
 		}
 	}
 
-	// API failure also degrades to a warning.
 	failRepo.Store(true)
 	failRec, err := mgr.List(ListOptions{Remote: true})
 	if err != nil || !failRec.OK || len(failRec.Runners) != 4 {

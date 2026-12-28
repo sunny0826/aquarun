@@ -33,8 +33,6 @@ const (
 
 var runnerIDPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,48}$`)
 
-// ValidateRunnerID rejects empty, path-like, whitespace, uppercase and overly
-// long runner identifiers.
 func ValidateRunnerID(id string) error {
 	if id == "" {
 		return errors.New("runner id must not be empty")
@@ -51,7 +49,6 @@ func ValidateRunnerID(id string) error {
 	return nil
 }
 
-// SanitizeRunnerID normalizes a repository or custom name into a legal runner id.
 func SanitizeRunnerID(raw string) string {
 	lower := strings.ToLower(strings.TrimSpace(raw))
 	var b strings.Builder
@@ -102,8 +99,6 @@ var forbiddenRunnerDirs = map[string]struct{}{
 	"/private/etc":  {},
 }
 
-// ValidateRunnerDir guards destructive lifecycle operations against targeting
-// system directories or the user's home directory itself.
 func ValidateRunnerDir(dir, homeDir string) error {
 	trimmed := strings.TrimSpace(dir)
 	if trimmed == "" {
@@ -160,7 +155,6 @@ func RunnerDescriptorPath(home, id string) string {
 	return filepath.Join(RunnerDescriptorsDir(home), id+".json")
 }
 
-// RunnerBackupPlistsDir is reserved for M2 legacy plist backup handling.
 func RunnerBackupPlistsDir(home string) string {
 	return filepath.Join(home, ".local", "share", "aquarun", "backup-plists")
 }
@@ -169,12 +163,10 @@ func RunnerPlistPath(home, id string) string {
 	return filepath.Join(home, "Library", "LaunchAgents", RunnerLabelForID(id)+".plist")
 }
 
-// RunnerVersionFilePath stores the aquarun-managed actions/runner version.
 func RunnerVersionFilePath(dir string) string {
 	return filepath.Join(dir, ".aquarun-version")
 }
 
-// NormalizeRunnerVersion strips a leading "v" and trims whitespace/newlines.
 func NormalizeRunnerVersion(raw string) string {
 	s := strings.TrimSpace(raw)
 	if idx := strings.IndexAny(s, "\r\n"); idx >= 0 {
@@ -186,8 +178,6 @@ func NormalizeRunnerVersion(raw string) string {
 
 var runnerDepsVersionRE = regexp.MustCompile(`Runner\.(?:Listener|Worker)/([0-9]+\.[0-9]+\.[0-9]+)`)
 
-// ParseRunnerVersionFromDeps extracts an actions/runner version from
-// bin/Runner.Listener.deps.json when .aquarun-version is absent.
 func ParseRunnerVersionFromDeps(raw []byte) string {
 	var parsed struct {
 		Libraries map[string]json.RawMessage `json:"libraries"`
@@ -221,7 +211,6 @@ func readInstalledRunnerVersion(host RunnerHost, dir string) string {
 	return ""
 }
 
-// RunnerDownloadCacheDir is the current user's shared actions/runner cache.
 func RunnerDownloadCacheDir() string {
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
@@ -230,7 +219,6 @@ func RunnerDownloadCacheDir() string {
 	return filepath.Join(home, ".cache", "aquarun", "actions-runner")
 }
 
-// DefaultRunnerEventsPath is the current user's append-only runner audit log.
 func DefaultRunnerEventsPath() string {
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
@@ -253,8 +241,6 @@ func expandTargetHome(raw, home string) string {
 	return ExpandHome(trimmed)
 }
 
-// RunnerRecord is the thin aquarun descriptor stored in runners.d/<id>.json.
-// It intentionally never copies .runner registration fields or runtime state.
 type RunnerRecord struct {
 	ID                  string            `json:"id"`
 	Dir                 string            `json:"dir"`
@@ -309,7 +295,6 @@ func ReadRunnerRecord(host RunnerHost, home, id string) (RunnerRecord, error) {
 	return rec, nil
 }
 
-// DotRunnerConfig is the parsed read-only projection of <runnerDir>/.runner.
 type DotRunnerConfig struct {
 	AgentID    string `json:"agent_id,omitempty"`
 	AgentName  string `json:"agent_name,omitempty"`
@@ -322,8 +307,6 @@ type DotRunnerConfig struct {
 
 var utf8BOM = []byte{0xef, 0xbb, 0xbf}
 
-// ParseDotRunnerConfig parses .runner JSON, stripping a leading UTF-8 BOM that
-// the actions/runner agent may write on some platforms.
 func ParseDotRunnerConfig(raw []byte) (DotRunnerConfig, error) {
 	trimmed := bytes.TrimSpace(bytes.TrimPrefix(raw, utf8BOM))
 	if len(trimmed) == 0 {
@@ -358,7 +341,6 @@ func ParseDotRunnerConfig(raw []byte) (DotRunnerConfig, error) {
 	}, nil
 }
 
-// RunnerEvent is one sanitized entry in the current user's runner audit stream.
 type RunnerEvent struct {
 	Time            string         `json:"time"`
 	Actor           string         `json:"actor,omitempty"`
@@ -408,9 +390,6 @@ func sanitizeRunnerEvent(ev RunnerEvent) RunnerEvent {
 	return ev
 }
 
-// AppendRunnerEvent appends one sanitized event to the JSONL audit stream,
-// atomically rewriting the file with a ring cap of RunnerEventLimit entries
-// and 0600 permissions.
 func AppendRunnerEvent(path string, ev RunnerEvent) error {
 	if strings.TrimSpace(path) == "" {
 		return errors.New("runner event path must not be empty")
@@ -469,8 +448,6 @@ func AppendRunnerEvent(path string, ev RunnerEvent) error {
 	return nil
 }
 
-// ReadRunnerEvents reads events in chronological order. When limit > 0 only
-// the most recent limit events are returned (still chronological).
 func ReadRunnerEvents(path string, limit int) ([]RunnerEvent, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -497,7 +474,6 @@ func ReadRunnerEvents(path string, limit int) ([]RunnerEvent, error) {
 	return events, nil
 }
 
-// RunnerAction mirrors InitAction, giving agents a stable machine-readable next step.
 type RunnerAction struct {
 	ID      string `json:"id"`
 	Kind    string `json:"kind"`
@@ -506,7 +482,6 @@ type RunnerAction struct {
 	URL     string `json:"url,omitempty"`
 }
 
-// RunnerChange describes one file, registration, or launchd mutation.
 type RunnerChange struct {
 	Kind    string `json:"kind"`
 	Action  string `json:"action"`
@@ -514,7 +489,6 @@ type RunnerChange struct {
 	Summary string `json:"summary,omitempty"`
 }
 
-// RunnerView is the inspected state of one managed runner.
 type RunnerView struct {
 	ID               string   `json:"id"`
 	Dir              string   `json:"dir"`
@@ -545,7 +519,6 @@ type RunnerView struct {
 	agentID string
 }
 
-// RunnerReceipt is the agent-friendly result returned by every runner command.
 type RunnerReceipt struct {
 	OK               bool               `json:"ok"`
 	Action           string             `json:"action"`
@@ -584,7 +557,6 @@ type RunnerReceipt struct {
 	WorkerPID        int                `json:"worker_pid,omitempty"`
 }
 
-// sortRunnerViews orders runner views deterministically by id, mode, then user.
 func sortRunnerViews(views []RunnerView) {
 	sort.Slice(views, func(i, j int) bool {
 		if views[i].ID != views[j].ID {

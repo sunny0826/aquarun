@@ -35,7 +35,6 @@ const (
 	runnerUIConnectCommand = "aquarun connect --wait 0"
 )
 
-// RunnerUIOptions configures the local loopback runner panel server.
 type RunnerUIOptions struct {
 	Manager        *RunnerManager
 	Port           int
@@ -43,7 +42,6 @@ type RunnerUIOptions struct {
 	RefreshSeconds int
 }
 
-// RunnerUIServer is a running loopback-only micro HTTP server for `aquarun runner ui`.
 type RunnerUIServer struct {
 	Addr         string
 	URL          string
@@ -103,7 +101,6 @@ type runnerUIOverview struct {
 	Error        string             `json:"error,omitempty"`
 }
 
-// StartRunnerUIServer binds a loopback-only HTTP server and returns its handle.
 func StartRunnerUIServer(opts RunnerUIOptions) (*RunnerUIServer, error) {
 	if opts.Manager == nil {
 		return nil, errors.New("runner ui requires a runner manager")
@@ -160,8 +157,6 @@ func StartRunnerUIServer(opts RunnerUIOptions) (*RunnerUIServer, error) {
 	return svr, nil
 }
 
-// Close gracefully shuts down the server, closing the listener immediately when
-// the context is already done.
 func (s *RunnerUIServer) Close(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()

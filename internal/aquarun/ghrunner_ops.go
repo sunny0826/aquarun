@@ -13,8 +13,6 @@ import (
 	"syscall"
 )
 
-// applyRemoteState reconciles local runner views against GitHub's runner list.
-// API failures degrade to warnings rather than failing the local listing.
 func (m *RunnerManager) applyRemoteState(views []RunnerView) []string {
 	if len(views) == 0 {
 		return nil
@@ -83,7 +81,6 @@ func matchRemoteRunner(view RunnerView, remote []RemoteRunnerInfo) *RemoteRunner
 	return nil
 }
 
-// UpdateOptions controls updating the actions/runner package of managed runners.
 type UpdateOptions struct {
 	ID      string
 	All     bool
@@ -94,7 +91,6 @@ type UpdateOptions struct {
 	DryRun  bool
 }
 
-// Update checks or installs a newer verified actions/runner package in place.
 func (m *RunnerManager) Update(opts UpdateOptions) (RunnerReceipt, error) {
 	if opts.All {
 		return m.updateAll(opts)
@@ -293,7 +289,6 @@ func (m *RunnerManager) updateRunnerOn(id, mode, user string, opts UpdateOptions
 		return m.failWithEvent(rec, fmt.Errorf("download actions/runner: %w", err), 1)
 	}
 
-	// Re-check busy status right before bootout in case a job started while downloading.
 	if !opts.Force {
 		if workerPID, busy := m.waitForWorkerIdle(loc.entry.host, loc.record.Dir, opts.WaitSec); busy {
 			return m.busyFailure(rec, id, loc, workerPID)
@@ -383,7 +378,6 @@ func (m *RunnerManager) updateRunnerOn(id, mode, user string, opts UpdateOptions
 	return rec, nil
 }
 
-// CleanOptions controls runner disk cleanup.
 type CleanOptions struct {
 	ID      string
 	All     bool
@@ -405,8 +399,6 @@ func runnerFileSize(host RunnerHost, path string) int64 {
 	return host.DirSizeBytes(path)
 }
 
-// Clean removes historical diagnostic logs, optional _work directories, and
-// cached actions/runner archives.
 func (m *RunnerManager) Clean(opts CleanOptions) (RunnerReceipt, error) {
 	rec := RunnerReceipt{Action: "clean", DryRun: opts.DryRun, Actor: m.actor()}
 	id := strings.TrimSpace(opts.ID)
@@ -748,16 +740,13 @@ func (m *RunnerManager) cleanCache(opts CleanOptions) (RunnerReceipt, error) {
 	return rec, nil
 }
 
-// DoctorOptions controls runner health checks.
 type DoctorOptions struct{}
 
-// RunnerDoctorReport is the structured result of runner doctor.
 type RunnerDoctorReport struct {
 	OK     bool          `json:"ok"`
 	Checks []DoctorCheck `json:"checks"`
 }
 
-// ExitCode returns 1 when any check failed, otherwise 0.
 func (r RunnerDoctorReport) ExitCode() int {
 	if r.OK {
 		return 0
@@ -797,8 +786,6 @@ func defaultDiskFreeBytes(path string) (uint64, error) {
 	return uint64(stat.Bavail) * uint64(stat.Bsize), nil
 }
 
-// ParsePMSetACSleep extracts the AC-powered sleep timer (seconds) from
-// `pmset -g custom` or `pmset -g` output.
 func ParsePMSetACSleep(output string) (int, bool) {
 	section := ""
 	acSleep, haveAC := 0, false
@@ -846,7 +833,6 @@ func ParsePMSetACSleep(output string) (int, bool) {
 	return 0, false
 }
 
-// Doctor performs local runner health checks with no external network calls.
 func (m *RunnerManager) Doctor(_ ...DoctorOptions) (RunnerDoctorReport, error) {
 	report := RunnerDoctorReport{Checks: []DoctorCheck{}}
 	add := func(name, status, detail, fix string) {
@@ -1026,7 +1012,6 @@ func runnerPathExecutable(host RunnerHost, path string) bool {
 	return err == nil
 }
 
-// RunnerStatusSummary is a compact local-only runner state summary.
 type RunnerStatusSummary struct {
 	Total       int `json:"total"`
 	RunningIdle int `json:"running_idle"`
@@ -1036,7 +1021,6 @@ type RunnerStatusSummary struct {
 	Degraded    int `json:"degraded"`
 }
 
-// Compact renders non-zero state counts for human-readable status lines.
 func (s RunnerStatusSummary) Compact() string {
 	var parts []string
 	add := func(label string, n int) {

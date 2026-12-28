@@ -13,9 +13,6 @@ import (
 	"syscall"
 )
 
-// RunnerHost abstracts the target macOS user that owns GitHub Actions runners.
-// It hides the difference between the current user ("host") and the dedicated
-// offscreen user reached through loopback SSH ("offscreen").
 type RunnerHost interface {
 	Mode() string
 	User() string
@@ -42,10 +39,6 @@ type RunnerHost interface {
 	DirSizeBytes(path string) int64
 }
 
-// ResolveDefaultRunnerMode decides whether runner management targets the
-// current user ("host") or the configured offscreen user ("offscreen").
-// An explicit --mode flag always wins; otherwise configured offscreen users
-// default to offscreen and unconfigured machines default to host.
 func ResolveDefaultRunnerMode(cfgPath, envUser, flagUser, flagMode string) (string, error) {
 	mode := strings.TrimSpace(flagMode)
 	if mode != "" {
@@ -68,7 +61,6 @@ type localRunnerHost struct {
 	home string
 }
 
-// NewLocalRunnerHost returns a RunnerHost targeting the current macOS user.
 func NewLocalRunnerHost() *localRunnerHost {
 	home, _ := os.UserHomeDir()
 	return &localRunnerHost{
@@ -313,8 +305,6 @@ type sshRunnerHost struct {
 	home   string
 }
 
-// NewSSHRunnerHost returns a RunnerHost targeting a dedicated offscreen macOS
-// user reached through passwordless loopback SSH.
 func NewSSHRunnerHost(user, sshKey string) (*sshRunnerHost, error) {
 	user = strings.TrimSpace(user)
 	if err := ValidateUsername(user); err != nil {
@@ -607,8 +597,6 @@ func parseBusyWorkerPS(output, runnerDir string) (int, bool) {
 	return 0, false
 }
 
-// commandReferencesRunnerDir matches runnerDir on path-component boundaries so
-// sibling directories such as /Users/xd/runner-2 never match /Users/xd/runner.
 func commandReferencesRunnerDir(cmd, dir string) bool {
 	dir = filepath.Clean(strings.TrimSpace(dir))
 	if dir == "" || dir == "." || dir == "/" {

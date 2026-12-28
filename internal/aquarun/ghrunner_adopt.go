@@ -11,14 +11,10 @@ import (
 	"time"
 )
 
-// runnerDirOwnerHost is implemented by hosts that can report the UID owning a
-// filesystem path. It lets adopt distinguish host vs offscreen ownership
-// without ever changing ownership across users.
 type runnerDirOwnerHost interface {
 	DirOwnerUID(path string) (int, bool)
 }
 
-// DiscoveredRunner is one existing actions.runner LaunchAgent found on a host.
 type DiscoveredRunner struct {
 	Mode                  string   `json:"mode"`
 	User                  string   `json:"user,omitempty"`
@@ -39,8 +35,6 @@ type DiscoveredRunner struct {
 	Warnings              []string `json:"warnings,omitempty"`
 }
 
-// AdoptOptions controls in-place adoption of an existing actions/runner
-// directory and its legacy LaunchAgent plist.
 type AdoptOptions struct {
 	Dir           string
 	AllDiscovered bool
@@ -57,8 +51,6 @@ type AdoptOptions struct {
 	DryRun        bool
 }
 
-// DetachOptions controls safe unmanagement of an adopted runner. Detach never
-// runs `config.sh remove` and never deletes the runner directory or _work.
 type DetachOptions struct {
 	RestoreLegacy bool
 	WaitSec       int
@@ -293,8 +285,6 @@ func detectDirOwner(dir string, entries []runnerHostEntry) (runnerHostEntry, boo
 	return runnerHostEntry{}, false
 }
 
-// DiscoverLegacyRunners scans every reachable host for unmanaged legacy
-// actions.runner.* LaunchAgents and reports adoption suggestions.
 func (m *RunnerManager) DiscoverLegacyRunners() ([]DiscoveredRunner, []string, error) {
 	entries, warnings, err := m.collectHosts()
 	if err != nil {
@@ -399,8 +389,6 @@ func (m *RunnerManager) DiscoverLegacyRunners() ([]DiscoveredRunner, []string, e
 	return out, warnings, nil
 }
 
-// ScanLegacyRunners returns a receipt describing discovered legacy runners and
-// adoption next actions (the backing implementation for `adopt --scan`).
 func (m *RunnerManager) ScanLegacyRunners() (RunnerReceipt, error) {
 	rec := RunnerReceipt{Action: "adopt", Actor: m.actor()}
 	discovered, warnings, err := m.DiscoverLegacyRunners()
@@ -432,7 +420,6 @@ func (m *RunnerManager) ScanLegacyRunners() (RunnerReceipt, error) {
 	return rec, nil
 }
 
-// Adopt adopts existing runner directories in place without sudo or chown.
 func (m *RunnerManager) Adopt(opts AdoptOptions) (RunnerReceipt, error) {
 	if opts.AllDiscovered {
 		return m.adoptAllDiscovered(opts)
@@ -845,8 +832,6 @@ func (m *RunnerManager) adoptOne(entry runnerHostEntry, opts AdoptOptions, dir s
 		legacyOrigPrimary = plans[0].ref.Path
 	}
 
-	// Legacy ./svc.sh writes a `.service` marker inside the runner directory;
-	// upstream `config.sh remove` refuses to deregister while `.service` exists.
 	serviceMarkerPath := filepath.Join(dir, ".service")
 	serviceMarkerExists, serviceMarkerIsDir, err := host.PathExists(serviceMarkerPath)
 	if err != nil {
@@ -1279,8 +1264,6 @@ func (m *RunnerManager) legacyPendingAquaActions(mode, user, plistPath, label st
 	return actions
 }
 
-// Detach safely unmanages a runner without touching .runner, .credentials,
-// _work, or GitHub registration. Optionally restores a backed-up legacy plist.
 func (m *RunnerManager) Detach(id string, opts DetachOptions) (RunnerReceipt, error) {
 	rec := RunnerReceipt{Action: "detach", DryRun: opts.DryRun, Actor: m.actor(), RunnerID: strings.TrimSpace(id)}
 	id = strings.TrimSpace(id)

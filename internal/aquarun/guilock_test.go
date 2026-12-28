@@ -65,7 +65,6 @@ func TestAcquireGUILockExclusiveMetaAndRelease(t *testing.T) {
 		t.Fatalf("lock meta must not retain command arguments: %s", raw)
 	}
 
-	// A second holder must block, report queue status, and time out.
 	var status bytes.Buffer
 	start := time.Now()
 	second, err := AcquireGUILock(context.Background(), GUILockOptions{

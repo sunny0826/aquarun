@@ -13,12 +13,8 @@ import (
 	"time"
 )
 
-// ErrRunnerBusy is returned when a stop/restart/remove is blocked by an active
-// Runner.Worker process so callers can map it to exit code 3.
 var ErrRunnerBusy = errors.New("runner is busy running a job")
 
-// RunnerManager orchestrates GitHub Actions runner lifecycle operations for
-// the current user ("host") or the configured offscreen user ("offscreen").
 type RunnerManager struct {
 	ConfigPath string
 	Config     Config
@@ -32,7 +28,6 @@ type RunnerManager struct {
 	EventsPath string
 	CacheDir   string
 
-	// Injectable hooks for deterministic tests.
 	HostFactory        func(mode string) (RunnerHost, error)
 	HostFactoryForUser func(mode, user string) (RunnerHost, error)
 	Now                func() time.Time
@@ -47,7 +42,6 @@ type RunnerManager struct {
 	EnsureAquaFn       func(mode, user string) error
 }
 
-// NewRunnerManager builds a manager wired to real host/GitHub implementations.
 func NewRunnerManager(cfgPath string, cfg Config, envUser, flagUser, sshKey, flagMode, actor string) *RunnerManager {
 	return &RunnerManager{
 		ConfigPath: cfgPath,
@@ -60,7 +54,6 @@ func NewRunnerManager(cfgPath string, cfg Config, envUser, flagUser, sshKey, fla
 	}
 }
 
-// PlanOptions controls read-only planning (no side effects).
 type PlanOptions struct {
 	URL         string
 	ID          string
@@ -73,7 +66,6 @@ type PlanOptions struct {
 	Ephemeral   bool
 }
 
-// AddOptions controls runner installation and registration.
 type AddOptions struct {
 	ID            string
 	URL           string
@@ -94,7 +86,6 @@ type AddOptions struct {
 	Version       string
 }
 
-// RemoveOptions controls runner teardown.
 type RemoveOptions struct {
 	Force        bool
 	KeepDir      bool
@@ -400,7 +391,6 @@ func buildRunnerAddCommand(target GitHubTarget, id, name string, labels []string
 	return strings.Join(parts, " ")
 }
 
-// BuildRunnerRemoveCommand returns the rollback/teardown command for a runner.
 func BuildRunnerRemoveCommand(id string) string {
 	return "aquarun runner remove --id " + FormatShellArg(id) + " --force"
 }
@@ -617,8 +607,6 @@ func (m *RunnerManager) locateRunner(id string) (locatedRunner, []string, error)
 	return m.locateRunnerOn(id, "", "")
 }
 
-// locateRunnerOn locates a runner by id, optionally restricted to an exact
-// (mode, host user) pair so same-named runners across users never collide.
 func (m *RunnerManager) locateRunnerOn(id, mode, user string) (locatedRunner, []string, error) {
 	if err := ValidateRunnerID(id); err != nil {
 		return locatedRunner{}, nil, err
@@ -671,7 +659,6 @@ func (m *RunnerManager) locateRunnerOn(id, mode, user string) (locatedRunner, []
 	return locatedRunner{}, warnings, fmt.Errorf("runner %q not found", id)
 }
 
-// Plan inspects the target host and optional GitHub URL with zero side effects.
 func (m *RunnerManager) Plan(opts PlanOptions) (RunnerReceipt, error) {
 	rec := RunnerReceipt{Action: "plan", Actor: m.actor()}
 	mode, host, err := m.selectedHost()
@@ -830,7 +817,6 @@ func buildRunnerConfigCommand(dir string, target GitHubTarget, name string, labe
 	return fmt.Sprintf("cd %s && IFS= read -r ACTIONS_RUNNER_INPUT_TOKEN && export ACTIONS_RUNNER_INPUT_TOKEN && ./config.sh %s", ShellQuote(dir), strings.Join(quoted, " "))
 }
 
-// Add installs and registers a runner. It rolls back partial host state on failure.
 func (m *RunnerManager) Add(opts AddOptions) (RunnerReceipt, error) {
 	rec := RunnerReceipt{Action: "add", DryRun: opts.DryRun, Actor: m.actor()}
 	mode, host, err := m.selectedHost()
@@ -1088,19 +1074,16 @@ func (m *RunnerManager) Add(opts AddOptions) (RunnerReceipt, error) {
 	return rec, nil
 }
 
-// ListOptions controls runner listing, optional legacy discovery, and remote GitHub status reconciliation.
 type ListOptions struct {
 	Discover bool
 	Remote   bool
 	WithSize bool
 }
 
-// StatusOptions controls runner status inspection options.
 type StatusOptions struct {
 	Remote bool
 }
 
-// List merges managed runners from host and configured offscreen hosts.
 func (m *RunnerManager) List(opts ...ListOptions) (RunnerReceipt, error) {
 	var opt ListOptions
 	if len(opts) > 0 {
@@ -1144,7 +1127,6 @@ func (m *RunnerManager) List(opts ...ListOptions) (RunnerReceipt, error) {
 	return rec, nil
 }
 
-// Status inspects one managed runner, including optional _work disk usage.
 func (m *RunnerManager) Status(id string, opts ...StatusOptions) (RunnerReceipt, error) {
 	var opt StatusOptions
 	if len(opts) > 0 {
@@ -1286,7 +1268,6 @@ func (m *RunnerManager) forEachRunner(rec RunnerReceipt, fn func(mode, user, id 
 	return rec, errors.New(rec.Error)
 }
 
-// Start bootstraps or kickstarts one runner, or all managed runners when all is true.
 func (m *RunnerManager) Start(id string, all bool, dryRun bool) (RunnerReceipt, error) {
 	if all {
 		return m.forEachRunner(RunnerReceipt{Action: "start", DryRun: dryRun, Actor: m.actor()}, func(mode, user, rid string) (RunnerReceipt, error) {
@@ -1402,8 +1383,6 @@ func (m *RunnerManager) startRunnerOn(id, mode, user string, dryRun bool) (Runne
 	return rec, nil
 }
 
-// Stop stops one runner, or all managed runners when all is true. Active jobs
-// are protected by exit code 3 unless --wait or --force is used.
 func (m *RunnerManager) Stop(id string, all bool, waitSec int, force bool, dryRun bool) (RunnerReceipt, error) {
 	if all {
 		return m.forEachRunner(RunnerReceipt{Action: "stop", DryRun: dryRun, Actor: m.actor()}, func(mode, user, rid string) (RunnerReceipt, error) {
@@ -1517,7 +1496,6 @@ func (m *RunnerManager) stopRunnerOn(id, mode, user string, waitSec int, force, 
 	return rec, nil
 }
 
-// Restart re-renders the LaunchAgent plist (refreshing PATH/env) and restarts the runner.
 func (m *RunnerManager) Restart(id string, all bool, waitSec int, force bool, dryRun bool) (RunnerReceipt, error) {
 	if all {
 		return m.forEachRunner(RunnerReceipt{Action: "restart", DryRun: dryRun, Actor: m.actor()}, func(mode, user, rid string) (RunnerReceipt, error) {
@@ -1678,7 +1656,6 @@ func tailLines(lines []string, n int) []string {
 	return lines[len(lines)-n:]
 }
 
-// Logs reads the launchd log or the most recent Runner_*.log diagnostics file.
 func (m *RunnerManager) Logs(id string, lines int, follow, diag bool) (RunnerReceipt, error) {
 	rec := RunnerReceipt{Action: "logs", Actor: m.actor(), RunnerID: strings.TrimSpace(id)}
 	loc, warnings, err := m.locateRunner(strings.TrimSpace(id))
@@ -1796,7 +1773,6 @@ func runnerTargetFromDotRunner(host RunnerHost, dir string) (*GitHubTarget, erro
 	return &target, nil
 }
 
-// Remove stops, deregisters, and deletes a runner.
 func (m *RunnerManager) Remove(id string, opts RemoveOptions) (RunnerReceipt, error) {
 	rec := RunnerReceipt{Action: "remove", DryRun: opts.DryRun, Actor: m.actor(), RunnerID: strings.TrimSpace(id)}
 	id = strings.TrimSpace(id)
@@ -1826,7 +1802,6 @@ func (m *RunnerManager) Remove(id string, opts RemoveOptions) (RunnerReceipt, er
 	dirExists = dirExists && isDir
 	plistExists, _, _ := loc.entry.host.PathExists(plistPath)
 
-	// Busy protection comes before any mutation.
 	if dirExists {
 		var workerPID int
 		var busy bool
@@ -1843,7 +1818,6 @@ func (m *RunnerManager) Remove(id string, opts RemoveOptions) (RunnerReceipt, er
 		}
 	}
 
-	// Determine GitHub deregistration feasibility before touching local state.
 	var target *GitHubTarget
 	skipDeregister := true
 	if dirExists {
@@ -1931,7 +1905,6 @@ func (m *RunnerManager) Remove(id string, opts RemoveOptions) (RunnerReceipt, er
 		return rec, nil
 	}
 
-	// Re-check busy status right before bootout in case a job started while minting the remove token.
 	if dirExists && !opts.Force {
 		if workerPID, busy := m.waitForWorkerIdle(loc.entry.host, loc.record.Dir, opts.WaitSec); busy {
 			return m.busyFailure(rec, id, loc, workerPID)
@@ -1999,7 +1972,6 @@ func (m *RunnerManager) Remove(id string, opts RemoveOptions) (RunnerReceipt, er
 	return rec, nil
 }
 
-// History returns recent runner audit events in chronological order.
 func (m *RunnerManager) History(limit int) (RunnerReceipt, error) {
 	rec := RunnerReceipt{Action: "history", Actor: m.actor()}
 	if limit <= 0 {

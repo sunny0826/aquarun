@@ -28,7 +28,6 @@ func cleanOffscreenUsers(items []OffscreenUserConfig) []OffscreenUserConfig {
 	return out
 }
 
-// AllOffscreenUsers merges c.User with offscreen_users, preserving order and deduping.
 func (c Config) AllOffscreenUsers() []OffscreenUserConfig {
 	var out []OffscreenUserConfig
 	seen := map[string]bool{}
@@ -49,8 +48,6 @@ func (c Config) AllOffscreenUsers() []OffscreenUserConfig {
 	return out
 }
 
-// ResolveOffscreenSSHKey picks fallbackKey, matching offscreen_users SSHKey,
-// primary user key, ~/.ssh/id_<user>_local (if present), then c.SSHKey.
 func (c Config) ResolveOffscreenSSHKey(user, fallbackKey string) string {
 	if key := strings.TrimSpace(fallbackKey); key != "" {
 		return ExpandHome(key)
@@ -75,7 +72,6 @@ func (c Config) ResolveOffscreenSSHKey(user, fallbackKey string) string {
 	return ExpandHome(c.SSHKey)
 }
 
-// AddOffscreenUser adds an offscreen user entry, or updates its SSH key.
 func AddOffscreenUser(cfg Config, user, sshKey string) (Config, bool) {
 	user = strings.TrimSpace(user)
 	if user == "" {
@@ -104,7 +100,6 @@ func AddOffscreenUser(cfg Config, user, sshKey string) (Config, bool) {
 	return cfg, true
 }
 
-// RemoveOffscreenUser removes an entry from offscreen_users.
 func RemoveOffscreenUser(cfg Config, user string) (Config, bool) {
 	user = strings.TrimSpace(user)
 	if user == "" {
@@ -127,7 +122,6 @@ func RemoveOffscreenUser(cfg Config, user string) (Config, bool) {
 	return cfg, true
 }
 
-// hostForTarget resolves a RunnerHost for a mode/user pair.
 func (m *RunnerManager) hostForTarget(mode, user string) (RunnerHost, error) {
 	user = strings.TrimSpace(user)
 	if m.HostFactoryForUser != nil {
@@ -150,7 +144,6 @@ func (m *RunnerManager) hostForTarget(mode, user string) (RunnerHost, error) {
 	}
 }
 
-// rememberOffscreenUser appends a newly used offscreen user to config.json.
 func (m *RunnerManager) rememberOffscreenUser(rec *RunnerReceipt, mode, user string) {
 	if mode != RunnerModeOffscreen || m.HostFactory != nil || m.HostFactoryForUser != nil {
 		return
@@ -177,8 +170,6 @@ func (m *RunnerManager) rememberOffscreenUser(rec *RunnerReceipt, mode, user str
 	}
 }
 
-// runnerIDsAcrossUsers returns every managed runner id visible across the host
-// and all configured offscreen users, so auto-allocated ids never collide.
 func (m *RunnerManager) runnerIDsAcrossUsers(views []RunnerView) map[string]bool {
 	used := map[string]bool{}
 	for _, v := range views {

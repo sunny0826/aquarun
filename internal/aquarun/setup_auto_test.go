@@ -106,8 +106,6 @@ func TestInstallAuthorizedKeyFileLoopbackRestrictedIdempotentAndNoFollow(t *test
 		t.Fatalf("expected idempotent ok, got %q err=%v", st2, err)
 	}
 
-	// Upgrades an existing bare key with a DIFFERENT comment in-place without duplicating,
-	// preserves other keys and custom extra options, and drops trailing bare duplicates.
 	otherKey := "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB other@mac"
 	bareDifferentComment := strings.Replace(testValidEd25519PubKey, "alice@mac", "old-laptop@mac", 1)
 	if err := os.WriteFile(authPath, []byte(otherKey+"\n"+bareDifferentComment+"\n"), 0o600); err != nil {
@@ -123,7 +121,6 @@ func TestInstallAuthorizedKeyFileLoopbackRestrictedIdempotentAndNoFollow(t *test
 		t.Fatalf("unexpected upgraded authorized_keys: %q", string(raw3))
 	}
 
-	// Mixed order (restricted + trailing bare copy) drops bare copy and preserves custom options.
 	customRestricted := `no-port-forwarding,` + loopbackAuthorizedKeyOption + " " + bareDifferentComment
 	if err := os.WriteFile(authPath, []byte(bareDifferentComment+"\n"+customRestricted+"\n"+bareDifferentComment+"\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -136,13 +133,11 @@ func TestInstallAuthorizedKeyFileLoopbackRestrictedIdempotentAndNoFollow(t *test
 	if strings.TrimSpace(string(raw4)) != customRestricted {
 		t.Fatalf("expected custom restricted entry only, got %q", string(raw4))
 	}
-	// Idempotent on second call with custom extra options.
 	st5, err := InstallAuthorizedKeyFile(home, testValidEd25519PubKey, 502, 20, chownRec)
 	if err != nil || st5 != "ok" {
 		t.Fatalf("expected idempotent ok on custom restricted entry, got %q err=%v", st5, err)
 	}
 
-	// Reject symlinked authorized_keys via O_NOFOLLOW.
 	symHome := t.TempDir()
 	if err := os.Mkdir(filepath.Join(symHome, ".ssh"), 0o700); err != nil {
 		t.Fatal(err)
