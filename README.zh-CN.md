@@ -125,11 +125,11 @@ aquarun --extra-path ~/flutter/bin -- flutter test integration_test/
 ```bash
 aquarun runner plan --json                 # 只读盘点：受管 runner、未纳管旧 plist、Aqua/GitHub 鉴权现状
 aquarun runner add --url https://github.com/org/repo --actor agent --json
-aquarun runner adopt /path/to/existing-runner --actor agent --json
+aquarun runner adopt --actor agent --json /path/to/existing-runner
 aquarun runner detach <id>                  # 解除托管，保留 GitHub 注册与本地目录
 aquarun runner list --discover --remote --json
 aquarun runner update --all --check
-aquarun runner clean --work --dry-run
+aquarun runner clean --all --work --dry-run
 aquarun runner doctor --json
 aquarun runner ui                           # 本机回环看板 + 操作审计流
 ```

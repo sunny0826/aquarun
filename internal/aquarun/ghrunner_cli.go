@@ -20,7 +20,7 @@ func printRunnerUsage() {
 	fmt.Fprintln(os.Stderr, "Usage:")
 	fmt.Fprintln(os.Stderr, "  aquarun runner plan [flags] [--url <github-url>]")
 	fmt.Fprintln(os.Stderr, "  aquarun runner add [flags] --url <github-url> [--id <id>]")
-	fmt.Fprintln(os.Stderr, "  aquarun runner adopt [--scan | <dir> | --all-discovered] [flags]")
+	fmt.Fprintln(os.Stderr, "  aquarun runner adopt [flags] [--scan | --all-discovered | <dir>]")
 	fmt.Fprintln(os.Stderr, "  aquarun runner detach [flags] <id>")
 	fmt.Fprintln(os.Stderr, "  aquarun runner list [--discover] [--remote] [--watch] [--interval 3] [flags]")
 	fmt.Fprintln(os.Stderr, "  aquarun runner status [--remote] [flags] <id>")
@@ -147,16 +147,65 @@ func runnerParseError(fs *flag.FlagSet, argv []string, err error) (int, bool) {
 	return 0, true
 }
 
-func runnerPositionalID(fs *flag.FlagSet, flagID string) (string, error) {
-	args := fs.Args()
-	id := strings.TrimSpace(flagID)
-	var positional []string
-	for _, arg := range args {
-		if strings.HasPrefix(arg, "-") {
-			return "", fmt.Errorf("flags must be placed before positional arguments (move %q before the runner id)", arg)
-		}
-		positional = append(positional, arg)
+// parseRunnerFlags parses flags for `aquarun runner <subcommand>` even when
+// flags appear after positional arguments (such as `<dir>` or `<id>`), while
+// honoring `--` as end-of-flags and delegating all flag validation to fs.Parse.
+func parseRunnerFlags(fs *flag.FlagSet, argv []string) ([]string, error) {
+	type boolFlag interface {
+		IsBoolFlag() bool
 	}
+	var (
+		flagsPart  []string
+		positional []string
+	)
+	for i := 0; i < len(argv); i++ {
+		arg := argv[i]
+		if arg == "--" {
+			positional = append(positional, argv[i+1:]...)
+			break
+		}
+		if len(arg) < 2 || arg[0] != '-' {
+			positional = append(positional, arg)
+			continue
+		}
+		numMinuses := 1
+		if arg[1] == '-' {
+			numMinuses = 2
+		}
+		name := arg[numMinuses:]
+		if name == "" || name[0] == '-' || name[0] == '=' {
+			flagsPart = append(flagsPart, arg)
+			continue
+		}
+		hasEq := false
+		if idx := strings.IndexByte(name, '='); idx >= 0 {
+			name = name[:idx]
+			hasEq = true
+		}
+		flagsPart = append(flagsPart, arg)
+		if hasEq || name == "h" || name == "help" {
+			continue
+		}
+		f := fs.Lookup(name)
+		if f == nil {
+			continue
+		}
+		if bf, ok := f.Value.(boolFlag); ok && bf.IsBoolFlag() {
+			continue
+		}
+		if i+1 < len(argv) {
+			i++
+			flagsPart = append(flagsPart, argv[i])
+		}
+	}
+	if err := fs.Parse(flagsPart); err != nil {
+		return nil, err
+	}
+	return append(fs.Args(), positional...), nil
+}
+
+func runnerPositionalID(positional []string, flagID string) (string, error) {
+	id := strings.TrimSpace(flagID)
 	if len(positional) > 1 {
 		return "", fmt.Errorf("unexpected extra arguments: %s", strings.Join(positional, " "))
 	}
@@ -466,13 +515,14 @@ func runRunnerPlan(argv []string) int {
 		labels          stringList
 	)
 	fs.Var(&labels, "labels", "Additional runner labels (comma-separated, repeatable)")
-	if err := fs.Parse(argv); err != nil {
+	positional, err := parseRunnerFlags(fs, argv)
+	if err != nil {
 		rc, ok := runnerParseError(fs, argv, err)
 		if !ok {
 			return rc
 		}
 	}
-	if len(fs.Args()) > 0 {
+	if len(positional) > 0 {
 		fmt.Fprintln(os.Stderr, "[aquarun] ERROR: unexpected positional arguments for plan")
 		return 2
 	}
@@ -518,13 +568,14 @@ func runRunnerAdd(argv []string) int {
 	fs.Var(&labels, "labels", "Additional runner labels (comma-separated, repeatable)")
 	fs.Var(&extraPaths, "extra-path", "Additional PATH entry for the LaunchAgent (repeatable)")
 	fs.Var(&envFlags, "env", "Environment variable KEY=VALUE for the runner (repeatable)")
-	if err := fs.Parse(argv); err != nil {
+	positional, err := parseRunnerFlags(fs, argv)
+	if err != nil {
 		rc, ok := runnerParseError(fs, argv, err)
 		if !ok {
 			return rc
 		}
 	}
-	if len(fs.Args()) > 0 {
+	if len(positional) > 0 {
 		fmt.Fprintln(os.Stderr, "[aquarun] ERROR: unexpected positional arguments for add")
 		return 2
 	}
@@ -574,17 +625,11 @@ func runRunnerAdopt(argv []string) int {
 	)
 	fs.Var(&extraPaths, "extra-path", "Additional PATH entry for the LaunchAgent (repeatable)")
 	fs.Var(&envFlags, "env", "Environment variable KEY=VALUE to merge into .env (repeatable)")
-	if err := fs.Parse(argv); err != nil {
+	positional, err := parseRunnerFlags(fs, argv)
+	if err != nil {
 		rc, ok := runnerParseError(fs, argv, err)
 		if !ok {
 			return rc
-		}
-	}
-	positional := fs.Args()
-	for _, arg := range positional {
-		if strings.HasPrefix(arg, "-") {
-			fmt.Fprintf(os.Stderr, "[aquarun] ERROR: flags must be placed before positional arguments (move %q before the runner directory)\n", arg)
-			return 2
 		}
 	}
 	if len(positional) > 1 {
@@ -644,13 +689,14 @@ func runRunnerDetach(argv []string) int {
 		flagForce   = fs.Bool("force", false, "Detach even if a job is running")
 		flagDryRun  = fs.Bool("dry-run", false, "Preview planned actions without changing host state")
 	)
-	if err := fs.Parse(argv); err != nil {
+	positional, err := parseRunnerFlags(fs, argv)
+	if err != nil {
 		rc, ok := runnerParseError(fs, argv, err)
 		if !ok {
 			return rc
 		}
 	}
-	id, idErr := runnerPositionalID(fs, *flagID)
+	id, idErr := runnerPositionalID(positional, *flagID)
 	if idErr != nil {
 		fmt.Fprintf(os.Stderr, "[aquarun] ERROR: %v\n", idErr)
 		return 2
@@ -676,13 +722,14 @@ func runRunnerList(argv []string) int {
 		flagWatch    = fs.Bool("watch", false, "Refresh the runner list periodically until interrupted")
 		flagInterval = fs.Int("interval", 3, "Watch refresh interval in seconds")
 	)
-	if err := fs.Parse(argv); err != nil {
+	positional, err := parseRunnerFlags(fs, argv)
+	if err != nil {
 		rc, ok := runnerParseError(fs, argv, err)
 		if !ok {
 			return rc
 		}
 	}
-	if len(fs.Args()) > 0 {
+	if len(positional) > 0 {
 		fmt.Fprintln(os.Stderr, "[aquarun] ERROR: unexpected positional arguments for list")
 		return 2
 	}
@@ -722,13 +769,14 @@ func runRunnerStatus(argv []string) int {
 	common := addRunnerCommonFlags(fs, cfgPath)
 	flagID := fs.String("id", "", "Runner id")
 	flagRemote := fs.Bool("remote", false, "Reconcile remote GitHub runner status (read-only)")
-	if err := fs.Parse(argv); err != nil {
+	positional, err := parseRunnerFlags(fs, argv)
+	if err != nil {
 		rc, ok := runnerParseError(fs, argv, err)
 		if !ok {
 			return rc
 		}
 	}
-	id, idErr := runnerPositionalID(fs, *flagID)
+	id, idErr := runnerPositionalID(positional, *flagID)
 	if idErr != nil {
 		fmt.Fprintf(os.Stderr, "[aquarun] ERROR: %v\n", idErr)
 		return 2
@@ -748,7 +796,8 @@ func runRunnerStart(argv []string) int {
 		flagAll    = fs.Bool("all", false, "Start all managed runners")
 		flagDryRun = fs.Bool("dry-run", false, "Preview planned actions")
 	)
-	if err := fs.Parse(argv); err != nil {
+	positional, err := parseRunnerFlags(fs, argv)
+	if err != nil {
 		rc, ok := runnerParseError(fs, argv, err)
 		if !ok {
 			return rc
@@ -757,7 +806,7 @@ func runRunnerStart(argv []string) int {
 	id := ""
 	if !*flagAll {
 		var idErr error
-		id, idErr = runnerPositionalID(fs, *flagID)
+		id, idErr = runnerPositionalID(positional, *flagID)
 		if idErr != nil {
 			fmt.Fprintf(os.Stderr, "[aquarun] ERROR: %v\n", idErr)
 			return 2
@@ -792,7 +841,8 @@ func runRunnerStopOrRestart(argv []string, restart bool) int {
 		flagForce  = fs.Bool("force", false, "Stop even if a job is running")
 		flagDryRun = fs.Bool("dry-run", false, "Preview planned actions")
 	)
-	if err := fs.Parse(argv); err != nil {
+	positional, err := parseRunnerFlags(fs, argv)
+	if err != nil {
 		rc, ok := runnerParseError(fs, argv, err)
 		if !ok {
 			return rc
@@ -801,17 +851,14 @@ func runRunnerStopOrRestart(argv []string, restart bool) int {
 	id := ""
 	if !*flagAll {
 		var idErr error
-		id, idErr = runnerPositionalID(fs, *flagID)
+		id, idErr = runnerPositionalID(positional, *flagID)
 		if idErr != nil {
 			fmt.Fprintf(os.Stderr, "[aquarun] ERROR: %v\n", idErr)
 			return 2
 		}
 	}
 	mgr, _ := common.manager()
-	var (
-		rec RunnerReceipt
-		err error
-	)
+	var rec RunnerReceipt
 	if restart {
 		rec, err = mgr.Restart(id, *flagAll, *flagWait, *flagForce, *flagDryRun)
 	} else {
@@ -831,13 +878,14 @@ func runRunnerLogs(argv []string) int {
 		flagFollow = fs.Bool("follow", false, "Follow the log file")
 		flagDiag   = fs.Bool("diag", false, "Read the launchd stdout/stderr log instead of Runner_*.log")
 	)
-	if err := fs.Parse(argv); err != nil {
+	positional, err := parseRunnerFlags(fs, argv)
+	if err != nil {
 		rc, ok := runnerParseError(fs, argv, err)
 		if !ok {
 			return rc
 		}
 	}
-	id, idErr := runnerPositionalID(fs, *flagID)
+	id, idErr := runnerPositionalID(positional, *flagID)
 	if idErr != nil {
 		fmt.Fprintf(os.Stderr, "[aquarun] ERROR: %v\n", idErr)
 		return 2
@@ -861,13 +909,14 @@ func runRunnerRemove(argv []string) int {
 		flagToken      = fs.String("token", "", "Runner remove token (prefer --token-stdin or AQUARUN_RUNNER_TOKEN)")
 		flagTokenStdin = fs.Bool("token-stdin", false, "Read runner remove token from stdin")
 	)
-	if err := fs.Parse(argv); err != nil {
+	positional, err := parseRunnerFlags(fs, argv)
+	if err != nil {
 		rc, ok := runnerParseError(fs, argv, err)
 		if !ok {
 			return rc
 		}
 	}
-	id, idErr := runnerPositionalID(fs, *flagID)
+	id, idErr := runnerPositionalID(positional, *flagID)
 	if idErr != nil {
 		fmt.Fprintf(os.Stderr, "[aquarun] ERROR: %v\n", idErr)
 		return 2
@@ -889,11 +938,16 @@ func runRunnerHistory(argv []string) int {
 	fs.SetOutput(os.Stderr)
 	common := addRunnerCommonFlags(fs, cfgPath)
 	flagLimit := fs.Int("limit", 20, "Maximum number of recent events to show")
-	if err := fs.Parse(argv); err != nil {
+	positional, err := parseRunnerFlags(fs, argv)
+	if err != nil {
 		rc, ok := runnerParseError(fs, argv, err)
 		if !ok {
 			return rc
 		}
+	}
+	if len(positional) > 0 {
+		fmt.Fprintln(os.Stderr, "[aquarun] ERROR: unexpected positional arguments for history")
+		return 2
 	}
 	mgr, _ := common.manager()
 	rec, err := mgr.History(*flagLimit)
@@ -914,7 +968,8 @@ func runRunnerUpdate(argv []string) int {
 		flagForce   = fs.Bool("force", false, "Update even if a job is running")
 		flagDryRun  = fs.Bool("dry-run", false, "Preview planned actions without changing host state")
 	)
-	if err := fs.Parse(argv); err != nil {
+	positional, err := parseRunnerFlags(fs, argv)
+	if err != nil {
 		rc, ok := runnerParseError(fs, argv, err)
 		if !ok {
 			return rc
@@ -923,12 +978,12 @@ func runRunnerUpdate(argv []string) int {
 	id := ""
 	if !*flagAll {
 		var idErr error
-		id, idErr = runnerPositionalID(fs, *flagID)
+		id, idErr = runnerPositionalID(positional, *flagID)
 		if idErr != nil {
 			fmt.Fprintf(os.Stderr, "[aquarun] ERROR: %v\n", idErr)
 			return 2
 		}
-	} else if len(fs.Args()) > 0 || strings.TrimSpace(*flagID) != "" {
+	} else if len(positional) > 0 || strings.TrimSpace(*flagID) != "" {
 		fmt.Fprintln(os.Stderr, "[aquarun] ERROR: --all cannot be combined with a runner id")
 		return 2
 	}
@@ -959,17 +1014,11 @@ func runRunnerClean(argv []string) int {
 		flagWait   = fs.Int("wait", 0, "Seconds to wait for an active Runner.Worker to finish before cleaning _work")
 		flagForce  = fs.Bool("force", false, "Clean even if a job is running")
 	)
-	if err := fs.Parse(argv); err != nil {
+	positional, err := parseRunnerFlags(fs, argv)
+	if err != nil {
 		rc, ok := runnerParseError(fs, argv, err)
 		if !ok {
 			return rc
-		}
-	}
-	positional := fs.Args()
-	for _, arg := range positional {
-		if strings.HasPrefix(arg, "-") {
-			fmt.Fprintf(os.Stderr, "[aquarun] ERROR: flags must be placed before positional arguments (move %q before the runner id)\n", arg)
-			return 2
 		}
 	}
 	if len(positional) > 1 {
@@ -1011,13 +1060,14 @@ func runRunnerDoctor(argv []string) int {
 	fs := flag.NewFlagSet("aquarun runner doctor", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	common := addRunnerCommonFlags(fs, cfgPath)
-	if err := fs.Parse(argv); err != nil {
+	positional, err := parseRunnerFlags(fs, argv)
+	if err != nil {
 		rc, ok := runnerParseError(fs, argv, err)
 		if !ok {
 			return rc
 		}
 	}
-	if len(fs.Args()) > 0 {
+	if len(positional) > 0 {
 		fmt.Fprintln(os.Stderr, "[aquarun] ERROR: unexpected positional arguments for doctor")
 		return 2
 	}
@@ -1052,13 +1102,14 @@ func runRunnerUI(argv []string) int {
 		flagReadOnly = fs.Bool("read-only", false, "Serve the panel in read-only mode (disable write actions)")
 		flagRefresh  = fs.Int("refresh", runnerUIDefaultRefresh, "Auto-refresh interval in seconds")
 	)
-	if err := fs.Parse(argv); err != nil {
+	positional, err := parseRunnerFlags(fs, argv)
+	if err != nil {
 		rc, ok := runnerParseError(fs, argv, err)
 		if !ok {
 			return rc
 		}
 	}
-	if len(fs.Args()) > 0 {
+	if len(positional) > 0 {
 		fmt.Fprintln(os.Stderr, "[aquarun] ERROR: unexpected positional arguments for ui")
 		return 2
 	}

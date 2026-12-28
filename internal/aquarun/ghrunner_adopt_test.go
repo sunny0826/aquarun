@@ -3,7 +3,9 @@ package aquarun
 import (
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
+	"io"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -263,8 +265,9 @@ func TestDiscoverLegacyRunnersScan(t *testing.T) {
 	if item1.AlreadyManaged || item1.SuggestedID != "mac-mini-2" || !item1.Running || item1.PID != 100 || !item1.Busy || item1.WorkerPID != 777 {
 		t.Fatalf("unexpected item1: %+v", item1)
 	}
-	if !strings.Contains(item1.SuggestedAdoptCommand, "aquarun runner adopt") || !strings.Contains(item1.SuggestedAdoptCommand, dir1) || !strings.Contains(item1.SuggestedAdoptCommand, "--id mac-mini-2") {
-		t.Fatalf("unexpected adopt command: %q", item1.SuggestedAdoptCommand)
+	wantCmd1 := "aquarun runner adopt --id mac-mini-2 " + ShellQuote(dir1)
+	if item1.SuggestedAdoptCommand != wantCmd1 {
+		t.Fatalf("unexpected adopt command:\ngot:  %q\nwant: %q", item1.SuggestedAdoptCommand, wantCmd1)
 	}
 	item2 := byDir[dir2]
 	if item2.AlreadyManaged || item2.SuggestedID != "mac-mini-3" {
@@ -278,8 +281,9 @@ func TestDiscoverLegacyRunnersScan(t *testing.T) {
 	if offItem.Mode != RunnerModeOffscreen || offItem.User != "e2e" || offItem.SuggestedID != "off-run" {
 		t.Fatalf("unexpected offscreen item: %+v", offItem)
 	}
-	if !strings.Contains(offItem.SuggestedAdoptCommand, "--mode offscreen") || !strings.Contains(offItem.SuggestedAdoptCommand, "--user e2e") {
-		t.Fatalf("offscreen adopt command must carry mode/user: %q", offItem.SuggestedAdoptCommand)
+	wantOffCmd := "aquarun runner adopt --id off-run --mode offscreen --user e2e " + ShellQuote(offDir)
+	if offItem.SuggestedAdoptCommand != wantOffCmd {
+		t.Fatalf("offscreen adopt command mismatch:\ngot:  %q\nwant: %q", offItem.SuggestedAdoptCommand, wantOffCmd)
 	}
 
 	scan, err := mgr.ScanLegacyRunners()
@@ -886,8 +890,9 @@ func TestListDiscoverAndPlanSurfaceLegacyRunners(t *testing.T) {
 	if item.Dir != legacyDir || item.LegacyLabel != legacyLabel || item.AlreadyManaged || item.SuggestedID != "legacy-app" {
 		t.Fatalf("unexpected discovered item: %+v", item)
 	}
-	if !strings.Contains(item.SuggestedAdoptCommand, "aquarun runner adopt") || !strings.Contains(item.SuggestedAdoptCommand, legacyDir) || !strings.Contains(item.SuggestedAdoptCommand, "--id legacy-app") {
-		t.Fatalf("unexpected suggested adopt command: %q", item.SuggestedAdoptCommand)
+	wantLegacyCmd := "aquarun runner adopt --id legacy-app " + ShellQuote(legacyDir)
+	if item.SuggestedAdoptCommand != wantLegacyCmd {
+		t.Fatalf("unexpected suggested adopt command:\ngot:  %q\nwant: %q", item.SuggestedAdoptCommand, wantLegacyCmd)
 	}
 	rawJSON, err := json.Marshal(listed)
 	if err != nil || !strings.Contains(string(rawJSON), `"discovered"`) {
@@ -925,4 +930,138 @@ func TestListDiscoverAndPlanSurfaceLegacyRunners(t *testing.T) {
 			t.Fatalf("plan must not suggest adopting already managed dir %s (plist %s)", managedDir, managedLegacyPath)
 		}
 	}
+}
+
+func TestBuildRunnerAdoptCommandPlacesFlagsBeforeDir(t *testing.T) {
+	hostCmd := buildRunnerAdoptCommand("/Users/xd/actions-runner-inferyard", "inferyard-64g-arm64", RunnerModeHost, "xd")
+	wantHost := "aquarun runner adopt --id inferyard-64g-arm64 '/Users/xd/actions-runner-inferyard'"
+	if hostCmd != wantHost {
+		t.Fatalf("host adopt cmd mismatch:\ngot:  %q\nwant: %q", hostCmd, wantHost)
+	}
+
+	offCmd := buildRunnerAdoptCommand("/Users/e2e/actions-runner", "off-1", RunnerModeOffscreen, "e2e")
+	wantOff := "aquarun runner adopt --id off-1 --mode offscreen --user e2e '/Users/e2e/actions-runner'"
+	if offCmd != wantOff {
+		t.Fatalf("offscreen adopt cmd mismatch:\ngot:  %q\nwant: %q", offCmd, wantOff)
+	}
+
+	bareCmd := buildRunnerAdoptCommand("/Users/xd/runner", "", RunnerModeHost, "xd")
+	wantBare := "aquarun runner adopt '/Users/xd/runner'"
+	if bareCmd != wantBare {
+		t.Fatalf("bare adopt cmd mismatch:\ngot:  %q\nwant: %q", bareCmd, wantBare)
+	}
+}
+
+func TestParseRunnerFlagsInterspersedAndEdgeCases(t *testing.T) {
+	newAdoptFS := func() (*flag.FlagSet, *string, *string, *bool, *bool, *stringList) {
+		fs := flag.NewFlagSet("test-adopt", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		id := fs.String("id", "", "")
+		mode := fs.String("mode", "", "")
+		dryRun := fs.Bool("dry-run", false, "")
+		asJSON := fs.Bool("json", false, "")
+		var envs stringList
+		fs.Var(&envs, "env", "")
+		return fs, id, mode, dryRun, asJSON, &envs
+	}
+
+	t.Run("flags after positional dir", func(t *testing.T) {
+		fs, id, mode, dryRun, asJSON, envs := newAdoptFS()
+		pos, err := parseRunnerFlags(fs, []string{
+			"/Users/xd/actions-runner-inferyard",
+			"--id", "inferyard-64g-arm64",
+			"--mode=host",
+			"--env", "A=1",
+			"--env=B=2",
+			"--dry-run",
+			"--json",
+		})
+		if err != nil {
+			t.Fatalf("parseRunnerFlags failed: %v", err)
+		}
+		if len(pos) != 1 || pos[0] != "/Users/xd/actions-runner-inferyard" {
+			t.Fatalf("unexpected positional args: %v", pos)
+		}
+		if *id != "inferyard-64g-arm64" || *mode != "host" || !*dryRun || !*asJSON {
+			t.Fatalf("unexpected flags: id=%q mode=%q dryRun=%t json=%t", *id, *mode, *dryRun, *asJSON)
+		}
+		if len(*envs) != 2 || (*envs)[0] != "A=1" || (*envs)[1] != "B=2" {
+			t.Fatalf("unexpected envs: %v", *envs)
+		}
+	})
+
+	t.Run("interspersed flags before and after positional dir", func(t *testing.T) {
+		fs, id, mode, dryRun, asJSON, _ := newAdoptFS()
+		pos, err := parseRunnerFlags(fs, []string{
+			"--mode", "offscreen",
+			"/Users/e2e/runner",
+			"--id", "r1",
+			"--dry-run",
+		})
+		if err != nil {
+			t.Fatalf("parseRunnerFlags failed: %v", err)
+		}
+		if len(pos) != 1 || pos[0] != "/Users/e2e/runner" || *id != "r1" || *mode != "offscreen" || !*dryRun || *asJSON {
+			t.Fatalf("unexpected result: pos=%v id=%q mode=%q dryRun=%t json=%t", pos, *id, *mode, *dryRun, *asJSON)
+		}
+	})
+
+	t.Run("double dash stops flag parsing", func(t *testing.T) {
+		fs, id, _, dryRun, _, _ := newAdoptFS()
+		pos, err := parseRunnerFlags(fs, []string{"--dry-run", "--", "--id", "literal"})
+		if err != nil {
+			t.Fatalf("parseRunnerFlags failed: %v", err)
+		}
+		if !*dryRun || *id != "" || len(pos) != 2 || pos[0] != "--id" || pos[1] != "literal" {
+			t.Fatalf("unexpected -- handling: pos=%v id=%q dryRun=%t", pos, *id, *dryRun)
+		}
+	})
+
+	t.Run("flag value equal to double dash is not a terminator", func(t *testing.T) {
+		fs, id, _, dryRun, _, _ := newAdoptFS()
+		pos, err := parseRunnerFlags(fs, []string{"--id", "--", "/Users/xd/runner", "--dry-run"})
+		if err != nil {
+			t.Fatalf("parseRunnerFlags failed: %v", err)
+		}
+		if *id != "--" || !*dryRun || len(pos) != 1 || pos[0] != "/Users/xd/runner" {
+			t.Fatalf("unexpected -- value handling: pos=%v id=%q dryRun=%t", pos, *id, *dryRun)
+		}
+	})
+
+	t.Run("unknown flag after positional still fails", func(t *testing.T) {
+		fs, _, _, _, _, _ := newAdoptFS()
+		if _, err := parseRunnerFlags(fs, []string{"/Users/xd/runner", "--no-such-flag"}); err == nil {
+			t.Fatalf("expected unknown flag error")
+		}
+	})
+
+	t.Run("missing flag value after positional still fails", func(t *testing.T) {
+		fs, _, _, _, _, _ := newAdoptFS()
+		if _, err := parseRunnerFlags(fs, []string{"/Users/xd/runner", "--id"}); err == nil {
+			t.Fatalf("expected missing argument error")
+		}
+	})
+
+	t.Run("help after positional returns ErrHelp", func(t *testing.T) {
+		fs, _, _, _, _, _ := newAdoptFS()
+		if _, err := parseRunnerFlags(fs, []string{"/Users/xd/runner", "--help"}); !errors.Is(err, flag.ErrHelp) {
+			t.Fatalf("expected flag.ErrHelp, got %v", err)
+		}
+	})
+
+	t.Run("runnerPositionalID with flags after id", func(t *testing.T) {
+		fs := flag.NewFlagSet("test-detach", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		flagID := fs.String("id", "", "")
+		restore := fs.Bool("restore-legacy", false, "")
+		dryRun := fs.Bool("dry-run", false, "")
+		pos, err := parseRunnerFlags(fs, []string{"inferyard-64g-arm64", "--restore-legacy", "--dry-run"})
+		if err != nil {
+			t.Fatalf("parseRunnerFlags failed: %v", err)
+		}
+		id, err := runnerPositionalID(pos, *flagID)
+		if err != nil || id != "inferyard-64g-arm64" || !*restore || !*dryRun {
+			t.Fatalf("unexpected detach parse: id=%q err=%v restore=%t dryRun=%t", id, err, *restore, *dryRun)
+		}
+	})
 }
