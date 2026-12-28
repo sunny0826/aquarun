@@ -46,7 +46,7 @@ inputs:
     required: false
     default: "false"
   aquarun-version:
-    description: "Optional aquarun release tag to install when auto-install is 'true' (e.g. 'v0.3.0' or 'latest'; defaults to matching semver action ref, else latest release)."
+    description: "Optional aquarun release tag to install when auto-install is 'true' (e.g. 'v0.3.1' or 'latest'; defaults to matching semver action ref, else latest release)."
     required: false
     default: ""
   shell:
