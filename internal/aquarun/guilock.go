@@ -26,7 +26,6 @@ type GUILockMeta struct {
 	User       string `json:"user,omitempty"`
 	UID        int    `json:"uid,omitempty"`
 	AcquiredAt string `json:"acquired_at,omitempty"`
-	Command    string `json:"command,omitempty"`
 }
 
 // GUILockOptions configures AcquireGUILock.
@@ -34,7 +33,6 @@ type GUILockOptions struct {
 	SharedRoot   string
 	User         string
 	UID          int
-	Command      string
 	Timeout      time.Duration
 	PollInterval time.Duration
 	StatusWriter io.Writer
@@ -47,22 +45,33 @@ type GUILock struct {
 	released bool
 }
 
-// GUILockPath returns the lock path under sharedRoot/locks, falling back to
-// os.TempDir() when the shared lock directory cannot be created or written.
+// GUILockPath returns the lock path under sharedRoot/locks, falling back to a
+// fixed /tmp path when the shared lock directory cannot be created or written.
+// It never uses os.TempDir()/TMPDIR because each runner may isolate TMPDIR.
+// It returns "" when neither location is writable.
 func GUILockPath(sharedRoot string, uid int) string {
 	name := fmt.Sprintf("gui-%d.lock", uid)
 	if root := strings.TrimSpace(sharedRoot); root != "" {
 		dir := filepath.Join(root, "locks")
-		if err := os.MkdirAll(dir, 0o755); err == nil {
-			if probe, err := os.CreateTemp(dir, ".aquarun-lock-probe-*"); err == nil {
-				probeName := probe.Name()
-				_ = probe.Close()
-				_ = os.Remove(probeName)
-				return filepath.Join(dir, name)
-			}
+		if err := os.MkdirAll(dir, 0o755); err == nil && dirWritable(dir) {
+			return filepath.Join(dir, name)
 		}
 	}
-	return filepath.Join(os.TempDir(), fmt.Sprintf("aquarun-gui-%d.lock", uid))
+	if dirWritable("/tmp") {
+		return filepath.Join("/tmp", fmt.Sprintf("aquarun-gui-%d.lock", uid))
+	}
+	return ""
+}
+
+func dirWritable(dir string) bool {
+	probe, err := os.CreateTemp(dir, ".aquarun-lock-probe-*")
+	if err != nil {
+		return false
+	}
+	name := probe.Name()
+	_ = probe.Close()
+	_ = os.Remove(name)
+	return true
 }
 
 func readGUILockMeta(f *os.File) GUILockMeta {
@@ -109,6 +118,9 @@ func AcquireGUILock(ctx context.Context, opts GUILockOptions) (*GUILock, error) 
 		writer = os.Stderr
 	}
 	path := GUILockPath(opts.SharedRoot, opts.UID)
+	if path == "" {
+		return nil, errors.New("no writable GUI lock directory: sharedRoot/locks and /tmp are unavailable")
+	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o644)
 	if err != nil {
 		return nil, fmt.Errorf("open GUI lock %s: %w", path, err)
@@ -171,7 +183,6 @@ func AcquireGUILock(ctx context.Context, opts GUILockOptions) (*GUILock, error) 
 		User:       opts.User,
 		UID:        opts.UID,
 		AcquiredAt: time.Now().UTC().Format(time.RFC3339),
-		Command:    opts.Command,
 	}
 	raw, _ := json.Marshal(meta)
 	if err := f.Truncate(0); err != nil {

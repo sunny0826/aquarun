@@ -72,33 +72,34 @@ func ParseGitHubRunnerURL(rawURL string) (GitHubTarget, error) {
 	if trimmed == "" {
 		return GitHubTarget{}, errors.New("GitHub runner URL must not be empty")
 	}
+	redacted := redactURLCredentials(rawURL)
 	u, err := url.Parse(trimmed)
 	if err != nil {
-		return GitHubTarget{}, fmt.Errorf("invalid GitHub URL %q: %w", rawURL, err)
+		return GitHubTarget{}, fmt.Errorf("invalid GitHub URL %q: %w", redacted, err)
 	}
 	scheme := strings.ToLower(u.Scheme)
 	if scheme != "https" && scheme != "http" {
-		return GitHubTarget{}, fmt.Errorf("invalid GitHub URL %q: only https URLs are supported", rawURL)
+		return GitHubTarget{}, fmt.Errorf("invalid GitHub URL %q: only https URLs are supported", redacted)
 	}
 	if u.User != nil {
-		return GitHubTarget{}, fmt.Errorf("invalid GitHub URL %q: credentials in URL are not allowed", rawURL)
+		return GitHubTarget{}, fmt.Errorf("invalid GitHub URL %q: credentials in URL are not allowed", redacted)
 	}
 	if u.RawQuery != "" || u.Fragment != "" {
-		return GitHubTarget{}, fmt.Errorf("invalid GitHub URL %q: query strings and fragments are not allowed", rawURL)
+		return GitHubTarget{}, fmt.Errorf("invalid GitHub URL %q: query strings and fragments are not allowed", redacted)
 	}
 	host := strings.ToLower(strings.TrimSpace(u.Host))
 	if host == "" {
-		return GitHubTarget{}, fmt.Errorf("invalid GitHub URL %q: missing host", rawURL)
+		return GitHubTarget{}, fmt.Errorf("invalid GitHub URL %q: missing host", redacted)
 	}
 	hostname := strings.ToLower(u.Hostname())
 	if hostname == "" {
-		return GitHubTarget{}, fmt.Errorf("invalid GitHub URL %q: missing host", rawURL)
+		return GitHubTarget{}, fmt.Errorf("invalid GitHub URL %q: missing host", redacted)
 	}
 	if hostname != "::1" && !githubHostnamePattern.MatchString(hostname) {
-		return GitHubTarget{}, fmt.Errorf("invalid GitHub URL %q: invalid host %q", rawURL, hostname)
+		return GitHubTarget{}, fmt.Errorf("invalid GitHub URL %q: invalid host %q", redacted, hostname)
 	}
 	if scheme == "http" && hostname != "localhost" && hostname != "127.0.0.1" && hostname != "::1" {
-		return GitHubTarget{}, fmt.Errorf("invalid GitHub URL %q: http is only allowed for loopback test hosts; use https", rawURL)
+		return GitHubTarget{}, fmt.Errorf("invalid GitHub URL %q: http is only allowed for loopback test hosts; use https", redacted)
 	}
 
 	path := strings.TrimSpace(u.Path)
@@ -107,15 +108,15 @@ func ParseGitHubRunnerURL(rawURL string) (GitHubTarget, error) {
 	}
 	path = strings.TrimPrefix(path, "/")
 	if path == "" {
-		return GitHubTarget{}, fmt.Errorf("invalid GitHub URL %q: expected /owner/repo, /org, or /enterprises/<slug>", rawURL)
+		return GitHubTarget{}, fmt.Errorf("invalid GitHub URL %q: expected /owner/repo, /org, or /enterprises/<slug>", redacted)
 	}
 	if strings.Contains(path, "//") {
-		return GitHubTarget{}, fmt.Errorf("invalid GitHub URL %q: empty path segment", rawURL)
+		return GitHubTarget{}, fmt.Errorf("invalid GitHub URL %q: empty path segment", redacted)
 	}
 	segments := strings.Split(path, "/")
 	for _, seg := range segments {
 		if err := validateGitHubSegment(seg); err != nil {
-			return GitHubTarget{}, fmt.Errorf("invalid GitHub URL %q: %w", rawURL, err)
+			return GitHubTarget{}, fmt.Errorf("invalid GitHub URL %q: %w", redacted, err)
 		}
 	}
 
@@ -145,20 +146,20 @@ func ParseGitHubRunnerURL(rawURL string) (GitHubTarget, error) {
 			repo = repo[:len(repo)-4]
 		}
 		if err := validateGitHubSegment(repo); err != nil {
-			return GitHubTarget{}, fmt.Errorf("invalid GitHub URL %q: %w", rawURL, err)
+			return GitHubTarget{}, fmt.Errorf("invalid GitHub URL %q: %w", redacted, err)
 		}
 		target.Repo = repo
 		target.URL = webBase + "/" + target.Owner + "/" + target.Repo
 		target.DefaultID = SanitizeRunnerID(target.Repo)
 	case len(segments) == 1 && strings.EqualFold(segments[0], "enterprises"):
-		return GitHubTarget{}, fmt.Errorf("invalid GitHub URL %q: enterprise URL must be /enterprises/<slug>", rawURL)
+		return GitHubTarget{}, fmt.Errorf("invalid GitHub URL %q: enterprise URL must be /enterprises/<slug>", redacted)
 	case len(segments) == 1:
 		target.Kind = "org"
 		target.Owner = segments[0]
 		target.URL = webBase + "/" + target.Owner
 		target.DefaultID = SanitizeRunnerID(target.Owner)
 	default:
-		return GitHubTarget{}, fmt.Errorf("invalid GitHub URL %q: unsupported path (expected /owner/repo, /org, or /enterprises/<slug>)", rawURL)
+		return GitHubTarget{}, fmt.Errorf("invalid GitHub URL %q: unsupported path (expected /owner/repo, /org, or /enterprises/<slug>)", redacted)
 	}
 	return target, nil
 }

@@ -124,7 +124,7 @@ func (m *RunnerManager) updateAll(opts UpdateOptions) (RunnerReceipt, error) {
 	anyAvailable := false
 	var errs []string
 	for _, view := range views {
-		sub, subErr := m.updateOne(view.ID, opts)
+		sub, subErr := m.updateRunnerOn(view.ID, view.Mode, view.User, opts)
 		rec.Changes = append(rec.Changes, sub.Changes...)
 		rec.PlannedChanges = append(rec.PlannedChanges, sub.PlannedChanges...)
 		rec.NextActions = append(rec.NextActions, sub.NextActions...)
@@ -180,8 +180,12 @@ func (m *RunnerManager) updateAll(opts UpdateOptions) (RunnerReceipt, error) {
 }
 
 func (m *RunnerManager) updateOne(id string, opts UpdateOptions) (RunnerReceipt, error) {
+	return m.updateRunnerOn(id, "", "", opts)
+}
+
+func (m *RunnerManager) updateRunnerOn(id, mode, user string, opts UpdateOptions) (RunnerReceipt, error) {
 	rec := RunnerReceipt{Action: "update", DryRun: opts.DryRun, Actor: m.actor(), RunnerID: id}
-	loc, warnings, err := m.locateRunner(id)
+	loc, warnings, err := m.locateRunnerOn(id, mode, user)
 	if err != nil {
 		rec.Warnings = append(rec.Warnings, warnings...)
 		return failRunnerReceipt(rec, err, 1)
@@ -461,7 +465,7 @@ func (m *RunnerManager) Clean(opts CleanOptions) (RunnerReceipt, error) {
 			return rec, err
 		}
 		for _, view := range views {
-			sub, subErr := m.cleanOne(view.ID, opts)
+			sub, subErr := m.cleanRunnerOn(view.ID, view.Mode, view.User, opts)
 			merge(sub, subErr)
 		}
 		if len(views) == 0 && !opts.Cache {
@@ -506,8 +510,12 @@ func (m *RunnerManager) Clean(opts CleanOptions) (RunnerReceipt, error) {
 }
 
 func (m *RunnerManager) cleanOne(id string, opts CleanOptions) (RunnerReceipt, error) {
+	return m.cleanRunnerOn(id, "", "", opts)
+}
+
+func (m *RunnerManager) cleanRunnerOn(id, mode, user string, opts CleanOptions) (RunnerReceipt, error) {
 	rec := RunnerReceipt{Action: "clean", DryRun: opts.DryRun, Actor: m.actor(), RunnerID: id}
-	loc, warnings, err := m.locateRunner(id)
+	loc, warnings, err := m.locateRunnerOn(id, mode, user)
 	if err != nil {
 		rec.Warnings = append(rec.Warnings, warnings...)
 		return failRunnerReceipt(rec, err, 1)
@@ -622,6 +630,7 @@ func (m *RunnerManager) cleanOne(id string, opts CleanOptions) (RunnerReceipt, e
 	}
 
 	changes := make([]RunnerChange, 0, len(targets))
+	removedIsolatedTmp := false
 	for _, t := range targets {
 		var removeErr error
 		if t.kind == "work" || t.kind == "isolated_tmp" {
@@ -633,7 +642,20 @@ func (m *RunnerManager) cleanOne(id string, opts CleanOptions) (RunnerReceipt, e
 			rec.Changes = changes
 			return m.failWithEvent(rec, fmt.Errorf("remove %s: %w", t.path, removeErr), 1)
 		}
+		if t.kind == "isolated_tmp" {
+			removedIsolatedTmp = true
+		}
 		changes = append(changes, RunnerChange{Kind: t.kind, Action: "delete", Target: t.path, Summary: t.summary})
+	}
+	if opts.Work && !loc.record.NoIsolateDirs {
+		tmpDir := RunnerIsolatedTmpDir(loc.record.Dir)
+		if err := loc.entry.host.MkdirAll(tmpDir, 0o700); err != nil {
+			rec.Changes = changes
+			return m.failWithEvent(rec, fmt.Errorf("recreate isolated tmp directory %s: %w", tmpDir, err), 1)
+		}
+		if removedIsolatedTmp {
+			changes = append(changes, RunnerChange{Kind: "isolated_tmp", Action: "create", Target: tmpDir, Summary: "Recreated empty isolated tmp directory"})
+		}
 	}
 	rec.Changes = changes
 	rec.OK = true

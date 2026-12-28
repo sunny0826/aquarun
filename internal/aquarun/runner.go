@@ -104,7 +104,6 @@ func RunInAquaSession(opts RunOptions) (int, error) {
 			SharedRoot: opts.SharedRoot,
 			User:       opts.User,
 			UID:        opts.UID,
-			Command:    strings.Join(opts.Command, " "),
 			Timeout:    time.Duration(opts.Timeout) * time.Second,
 		})
 		stop()

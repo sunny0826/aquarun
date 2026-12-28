@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -30,8 +31,9 @@ func TestGUILockPathSharedAndFallback(t *testing.T) {
 	if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	t.Setenv("TMPDIR", t.TempDir())
 	got := GUILockPath(blocker, 502)
-	wantFallback := filepath.Join(os.TempDir(), "aquarun-gui-502.lock")
+	wantFallback := filepath.Join("/tmp", "aquarun-gui-502.lock")
 	if got != wantFallback {
 		t.Fatalf("fallback GUILockPath=%q want %q", got, wantFallback)
 	}
@@ -39,7 +41,7 @@ func TestGUILockPathSharedAndFallback(t *testing.T) {
 
 func TestAcquireGUILockExclusiveMetaAndRelease(t *testing.T) {
 	root := t.TempDir()
-	opts := GUILockOptions{SharedRoot: root, User: "e2e", UID: 501, Command: "swift test"}
+	opts := GUILockOptions{SharedRoot: root, User: "e2e", UID: 501}
 	lock, err := AcquireGUILock(context.Background(), opts)
 	if err != nil {
 		t.Fatalf("acquire lock1: %v", err)
@@ -56,15 +58,18 @@ func TestAcquireGUILockExclusiveMetaAndRelease(t *testing.T) {
 	if err := json.Unmarshal(raw, &meta); err != nil {
 		t.Fatalf("parse meta: %v (%s)", err, raw)
 	}
-	if meta.PID != os.Getpid() || meta.User != "e2e" || meta.UID != 501 || meta.Command != "swift test" || meta.AcquiredAt == "" {
+	if meta.PID != os.Getpid() || meta.User != "e2e" || meta.UID != 501 || meta.AcquiredAt == "" {
 		t.Fatalf("unexpected lock meta: %+v", meta)
+	}
+	if strings.Contains(string(raw), "\"command\"") {
+		t.Fatalf("lock meta must not retain command arguments: %s", raw)
 	}
 
 	// A second holder must block, report queue status, and time out.
 	var status bytes.Buffer
 	start := time.Now()
 	second, err := AcquireGUILock(context.Background(), GUILockOptions{
-		SharedRoot: root, User: "e2e", UID: 501, Command: "second",
+		SharedRoot: root, User: "e2e", UID: 501,
 		Timeout: 120 * time.Millisecond, PollInterval: 15 * time.Millisecond, StatusWriter: &status,
 	})
 	if !errors.Is(err, ErrGUILockTimeout) || second != nil {
@@ -105,7 +110,7 @@ func TestAcquireGUILockWaitsThenAcquires(t *testing.T) {
 	done := make(chan result, 1)
 	go func() {
 		lock, err := AcquireGUILock(context.Background(), GUILockOptions{
-			SharedRoot: root, User: "e2e", UID: 501, Command: "queued",
+			SharedRoot: root, User: "e2e", UID: 501,
 			Timeout: 2 * time.Second, PollInterval: 10 * time.Millisecond, StatusWriter: &status,
 		})
 		done <- result{lock: lock, err: err}
@@ -174,7 +179,7 @@ func TestGUILockHelperProcess(t *testing.T) {
 	}
 	user := os.Getenv("AQUARUN_GUILOCK_USER")
 	lock, err := AcquireGUILock(context.Background(), GUILockOptions{
-		SharedRoot: root, User: user, UID: uid, Command: "helper-hold",
+		SharedRoot: root, User: user, UID: uid,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "helper acquire failed: %v\n", err)
@@ -241,7 +246,7 @@ func TestGUILockCrossProcessDifferentUIDConcurrent(t *testing.T) {
 
 	start := time.Now()
 	lock, err := AcquireGUILock(context.Background(), GUILockOptions{
-		SharedRoot: root, User: "e2e2", UID: 503, Command: "parallel-other-user",
+		SharedRoot: root, User: "e2e2", UID: 503,
 		Timeout: 2 * time.Second, PollInterval: 10 * time.Millisecond,
 	})
 	if err != nil {
@@ -265,7 +270,7 @@ func TestGUILockCrossProcessSIGKILLAutoReleases(t *testing.T) {
 	done := make(chan res, 1)
 	go func() {
 		lock, err := AcquireGUILock(context.Background(), GUILockOptions{
-			SharedRoot: root, User: "e2e1", UID: 502, Command: "after-kill",
+			SharedRoot: root, User: "e2e1", UID: 502,
 			Timeout: 5 * time.Second, PollInterval: 15 * time.Millisecond, StatusWriter: &status,
 		})
 		done <- res{lock: lock, err: err}
@@ -301,7 +306,33 @@ func TestGUILockCrossProcessSIGKILLAutoReleases(t *testing.T) {
 	if err := json.Unmarshal(raw, &meta); err != nil {
 		t.Fatal(err)
 	}
-	if meta.PID != os.Getpid() || meta.Command != "after-kill" {
+	if meta.PID != os.Getpid() || meta.UID != 502 {
 		t.Fatalf("lock meta not updated after takeover: %+v", meta)
+	}
+}
+
+func TestAcquireGUILockFallbackIgnoresTMPDIR(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(root, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Remove(filepath.Join("/tmp", "aquarun-gui-12345.lock")) }()
+	opts := GUILockOptions{UID: 12345, SharedRoot: root, Timeout: 80 * time.Millisecond, PollInterval: 10 * time.Millisecond, StatusWriter: io.Discard}
+	t.Setenv("TMPDIR", t.TempDir())
+	first, err := AcquireGUILock(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("first fallback acquire: %v", err)
+	}
+	defer first.Release()
+	if first.Path() != filepath.Join("/tmp", "aquarun-gui-12345.lock") {
+		t.Fatalf("fallback lock path=%q", first.Path())
+	}
+	t.Setenv("TMPDIR", t.TempDir())
+	second, err := AcquireGUILock(context.Background(), opts)
+	if second != nil {
+		defer second.Release()
+	}
+	if !errors.Is(err, ErrGUILockTimeout) {
+		t.Fatalf("same UID with different TMPDIR must share the fallback lock: acquired=%t err=%v", second != nil, err)
 	}
 }

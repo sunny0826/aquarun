@@ -46,6 +46,8 @@ type AdoptOptions struct {
 	AllDiscovered bool
 	ID            string
 	SessionType   string
+	Mode          string
+	User          string
 	ExtraPaths    []string
 	Env           map[string]string
 	NoIsolateDirs bool
@@ -452,8 +454,24 @@ func (m *RunnerManager) Adopt(opts AdoptOptions) (RunnerReceipt, error) {
 	}
 
 	flagMode := strings.TrimSpace(m.FlagMode)
+	targetMode := strings.TrimSpace(opts.Mode)
+	targetUser := strings.TrimSpace(opts.User)
 	var entry runnerHostEntry
-	if flagMode != "" {
+	if targetMode != "" || targetUser != "" {
+		for _, candidate := range entries {
+			if targetMode != "" && candidate.mode != targetMode {
+				continue
+			}
+			if targetUser != "" && strings.TrimSpace(candidate.host.User()) != targetUser {
+				continue
+			}
+			entry = candidate
+			break
+		}
+		if entry.host == nil {
+			return failRunnerReceipt(rec, fmt.Errorf("runner host for mode=%q user=%q is unavailable", targetMode, targetUser), 1)
+		}
+	} else if flagMode != "" {
 		if flagMode != RunnerModeHost && flagMode != RunnerModeOffscreen {
 			return failRunnerReceipt(rec, fmt.Errorf("invalid --mode %q (expected %q or %q)", flagMode, RunnerModeHost, RunnerModeOffscreen), 2)
 		}
@@ -466,8 +484,11 @@ func (m *RunnerManager) Adopt(opts AdoptOptions) (RunnerReceipt, error) {
 		if entry.host == nil {
 			return failRunnerReceipt(rec, fmt.Errorf("%s mode host is unavailable", flagMode), 1)
 		}
-		if owner, ok := detectDirOwner(dir, entries); ok && owner.mode != flagMode {
-			return m.adoptModeConflict(rec, dir, entry, owner)
+		if owner, ok := detectDirOwner(dir, entries); ok {
+			if owner.mode != flagMode {
+				return m.adoptModeConflict(rec, dir, entry, owner)
+			}
+			entry = owner
 		}
 	} else if owner, ok := detectDirOwner(dir, entries); ok {
 		entry = owner
@@ -1144,10 +1165,14 @@ func (m *RunnerManager) adoptAllDiscovered(opts AdoptOptions) (RunnerReceipt, er
 	for _, item := range candidates {
 		var entry runnerHostEntry
 		for _, candidate := range entries {
-			if candidate.mode == item.Mode {
-				entry = candidate
-				break
+			if candidate.mode != item.Mode {
+				continue
 			}
+			if itemUser := strings.TrimSpace(item.User); itemUser != "" && strings.TrimSpace(candidate.host.User()) != itemUser {
+				continue
+			}
+			entry = candidate
+			break
 		}
 		if entry.host == nil {
 			ok = false

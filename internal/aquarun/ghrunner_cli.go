@@ -549,7 +549,7 @@ func parseRunnerUpArgs(argv []string, cfgPath string) (UpOptions, *runnerCLIFlag
 			nu, err1 := NormalizeRunnerTargetInput(rawURL)
 			na, err2 := NormalizeRunnerTargetInput(arg)
 			if err1 != nil || err2 != nil || !strings.EqualFold(nu, na) {
-				return UpOptions{}, nil, fmt.Errorf("runner target specified twice: %q and %q", rawURL, arg)
+				return UpOptions{}, nil, fmt.Errorf("runner target specified twice: %q and %q", redactURLCredentials(rawURL), redactURLCredentials(arg))
 			}
 		} else if rawURL == "" {
 			rawURL = arg

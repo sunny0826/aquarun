@@ -2,8 +2,11 @@ package aquarun
 
 import (
 	"fmt"
+	"io"
+	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -355,5 +358,78 @@ func TestRunnerUpDefaultIDCollisionShiftsUniqueID(t *testing.T) {
 	}
 	if !host.hasFile(RunnerDescriptorPath(home, "demo-2")) || !host.hasFile(RunnerDescriptorPath(home, "demo")) {
 		t.Fatalf("expected original descriptor preserved and demo-2 created: %v", host.files)
+	}
+}
+
+func TestURLCredentialsRedactedInErrors(t *testing.T) {
+	if got := redactURLCredentials("https://user:pass@github.com/acme/demo.git"); got != "https://[REDACTED]@github.com/acme/demo.git" {
+		t.Fatalf("https redaction=%q", got)
+	}
+	if got := redactURLCredentials("git@github.com:acme/demo.git"); got != "git@github.com:acme/demo.git" {
+		t.Fatalf("git@ remote must stay unchanged: %q", got)
+	}
+	if got := redactURLCredentials("user:pass@github.com:acme/demo.git"); strings.Contains(got, "pass") {
+		t.Fatalf("scp credentials leaked: %q", got)
+	}
+	const secret = "https://secret-token@github.com/acme/demo.git"
+	for name, err := range map[string]error{
+		"parse":     func() error { _, err := ParseGitHubRunnerURL(secret); return err }(),
+		"normalize": func() error { _, err := NormalizeRunnerTargetInput(secret); return err }(),
+		"cli twice": func() error {
+			_, _, err := parseRunnerUpArgs([]string{"--url", secret, "acme/other"}, "/tmp/missing-config.json")
+			return err
+		}(),
+	} {
+		if err == nil {
+			t.Fatalf("%s: expected credentials to be rejected", name)
+		}
+		if strings.Contains(err.Error(), "secret-token") || !strings.Contains(err.Error(), "[REDACTED]") {
+			t.Fatalf("%s: error not redacted: %v", name, err)
+		}
+	}
+}
+
+func TestEnsureAquaWritesProgressToStderr(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("aquarun connect requires macOS")
+	}
+	uid, err := LookupUserID("daemon")
+	if err != nil || uid == os.Getuid() {
+		t.Skip("daemon user fixture unavailable")
+	}
+	bin := t.TempDir()
+	t.Setenv("PATH", bin)
+	t.Setenv("HOME", t.TempDir())
+	stub := fmt.Sprintf(`#!/bin/sh
+echo '<plist version="1.0"><dict><key>IOConsoleUsers</key><array><dict><key>kCGSSessionUserIDKey</key><integer>%d</integer><key>kCGSessionLoginDoneKey</key><true/></dict></array></dict></plist>'
+`, uid)
+	if err := os.WriteFile(filepath.Join(bin, "ioreg"), []byte(stub), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	stdoutR, stdoutW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stderrR, stderrW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldOut, oldErr := os.Stdout, os.Stderr
+	os.Stdout, os.Stderr = stdoutW, stderrW
+	mgr := &RunnerManager{}
+	ensureErr := mgr.ensureAqua(RunnerModeOffscreen, "daemon")
+	os.Stdout, os.Stderr = oldOut, oldErr
+	_ = stdoutW.Close()
+	_ = stderrW.Close()
+	stdout, _ := io.ReadAll(stdoutR)
+	stderr, _ := io.ReadAll(stderrR)
+	if ensureErr != nil {
+		t.Fatalf("ensureAqua failed: %v (stderr=%s)", ensureErr, stderr)
+	}
+	if len(stdout) != 0 {
+		t.Fatalf("ensureAqua must not write to stdout: %q", stdout)
+	}
+	if !strings.Contains(string(stderr), "[aquarun] Already connected") {
+		t.Fatalf("ensureAqua progress missing from stderr: %q", stderr)
 	}
 }

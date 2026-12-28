@@ -34,11 +34,10 @@ func (m *RunnerManager) fillUpHost(rec *RunnerReceipt, mode string, host RunnerH
 	return nil
 }
 
-func (m *RunnerManager) fillUpHostForMode(rec *RunnerReceipt, mode string) error {
-	return m.fillUpHostForTarget(rec, mode, "")
-}
-
 func (m *RunnerManager) fillUpHostForTarget(rec *RunnerReceipt, mode, user string) error {
+	if mode == RunnerModeHost {
+		user = ""
+	}
 	host, err := m.hostForTarget(mode, user)
 	if err != nil {
 		return err
@@ -72,7 +71,7 @@ func selectUpManagedRunner(views []RunnerView, target GitHubTarget, explicitID, 
 			if raw := strings.TrimSpace(v.GitHubURL); raw != "" {
 				norm, err := normalizeRunnerGitHubURL(raw)
 				if err != nil {
-					return nil, fmt.Errorf("runner id %q has invalid GitHub URL %q: %w", explicitID, raw, err)
+					return nil, fmt.Errorf("runner id %q has invalid GitHub URL %q: %w", explicitID, redactURLCredentials(raw), err)
 				}
 				if !strings.EqualFold(norm, target.URL) {
 					return nil, fmt.Errorf("runner id %q is registered to %s, not %s; choose another --id or target", explicitID, norm, target.URL)
@@ -120,11 +119,10 @@ func selectUpManagedRunner(views []RunnerView, target GitHubTarget, explicitID, 
 	return &v, nil
 }
 
-func (m *RunnerManager) aquaReadyForMode(mode string) (bool, string) {
-	return m.aquaReadyForTarget(mode, "")
-}
-
 func (m *RunnerManager) aquaReadyForTarget(mode, user string) (bool, string) {
+	if mode == RunnerModeHost {
+		user = ""
+	}
 	host, err := m.hostForTarget(mode, user)
 	if err != nil {
 		return false, err.Error()
@@ -144,22 +142,6 @@ func applyRemoteFields(view *RunnerView, matched *RemoteRunnerInfo) {
 	busy := matched.Busy
 	view.RemoteBusy = &busy
 	view.RemoteLabels = append([]string(nil), matched.Labels...)
-}
-
-func (m *RunnerManager) mergeRemoteOnce(rec *RunnerReceipt, target GitHubTarget, tok TokenOptions) {
-	if rec == nil || rec.Runner == nil {
-		return
-	}
-	gh := m.githubClient()
-	if !gh.ProbeAuthReadiness(target).Ready {
-		return
-	}
-	remote, err := gh.ListRemoteRunners(target, tok)
-	if err != nil {
-		rec.Warnings = append(rec.Warnings, fmt.Sprintf("remote status unavailable for %s: %s", target.URL, firstLine(err.Error())))
-		return
-	}
-	applyRemoteFields(rec.Runner, matchRemoteRunner(*rec.Runner, remote))
 }
 
 func (m *RunnerManager) waitForRemoteOnline(rec *RunnerReceipt, target GitHubTarget, waitSec int, tok TokenOptions) {

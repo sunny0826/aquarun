@@ -9,6 +9,35 @@ import (
 	"strings"
 )
 
+// redactURLCredentials hides userinfo (tokens/passwords) before a URL is
+// echoed in an error or JSON receipt.
+func redactURLCredentials(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return raw
+	}
+	if idx := strings.Index(trimmed, "://"); idx >= 0 {
+		rest := trimmed[idx+3:]
+		if at := strings.Index(rest, "@"); at >= 0 {
+			if slash := strings.Index(rest, "/"); slash < 0 || at < slash {
+				return trimmed[:idx+3] + "[REDACTED]@" + rest[at+1:]
+			}
+		}
+		return trimmed
+	}
+	// SCP-style remote: [userinfo@]host:path. Only git@ is not sensitive.
+	if at := strings.Index(trimmed, "@"); at > 0 {
+		rest := trimmed[at+1:]
+		if colon := strings.Index(rest, ":"); colon > 0 {
+			userinfo := trimmed[:at]
+			if userinfo != "git" || strings.Contains(userinfo, ":") {
+				return "[REDACTED]@" + rest
+			}
+		}
+	}
+	return trimmed
+}
+
 // NormalizeRunnerTargetInput turns user-friendly GitHub runner targets (full
 // URLs, git SSH/SCP remotes, and owner/repo shorthands) into a canonical
 // GitHub web URL validated by ParseGitHubRunnerURL.
@@ -17,6 +46,7 @@ func NormalizeRunnerTargetInput(raw string) (string, error) {
 	if s == "" {
 		return "", errors.New("GitHub runner target must not be empty")
 	}
+	redacted := redactURLCredentials(raw)
 	lower := strings.ToLower(s)
 	var candidate string
 	switch {
@@ -25,45 +55,45 @@ func NormalizeRunnerTargetInput(raw string) (string, error) {
 	case strings.HasPrefix(lower, "ssh://"):
 		u, err := url.Parse(s)
 		if err != nil {
-			return "", fmt.Errorf("invalid SSH GitHub URL %q: %w", raw, err)
+			return "", fmt.Errorf("invalid SSH GitHub URL %q: %w", redacted, err)
 		}
 		if u.User != nil {
 			if name := u.User.Username(); name != "" && !strings.EqualFold(name, "git") {
-				return "", fmt.Errorf("invalid SSH GitHub URL %q: expected user 'git'", raw)
+				return "", fmt.Errorf("invalid SSH GitHub URL %q: expected user 'git'", redacted)
 			}
 		}
 		if u.RawQuery != "" || u.Fragment != "" {
-			return "", fmt.Errorf("invalid SSH GitHub URL %q: query strings and fragments are not allowed", raw)
+			return "", fmt.Errorf("invalid SSH GitHub URL %q: query strings and fragments are not allowed", redacted)
 		}
 		host := strings.ToLower(strings.TrimSpace(u.Hostname()))
 		path := cleanRunnerTargetPath(u.Path)
 		if host == "" || !strings.Contains(path, "/") {
-			return "", fmt.Errorf("invalid SSH GitHub URL %q: expected ssh://git@<host>/owner/repo", raw)
+			return "", fmt.Errorf("invalid SSH GitHub URL %q: expected ssh://git@<host>/owner/repo", redacted)
 		}
 		candidate = "https://" + host + "/" + path
 	case strings.Contains(s, "://"):
-		return "", fmt.Errorf("unsupported GitHub target URL %q: only https URLs are supported", raw)
+		return "", fmt.Errorf("unsupported GitHub target URL %q: only https URLs are supported", redacted)
 	case strings.Contains(s, "@") && strings.Contains(s, ":"):
 		at := strings.Index(s, "@")
 		rest := s[at+1:]
 		colon := strings.Index(rest, ":")
 		if at <= 0 || colon <= 0 {
-			return "", fmt.Errorf("invalid GitHub remote %q: expected git@<host>:owner/repo", raw)
+			return "", fmt.Errorf("invalid GitHub remote %q: expected git@<host>:owner/repo", redacted)
 		}
 		host := rest[:colon]
 		path := cleanRunnerTargetPath(rest[colon+1:])
 		if strings.ContainsAny(host, "/\\@") || !strings.Contains(path, "/") {
-			return "", fmt.Errorf("invalid GitHub remote %q: expected git@<host>:owner/repo", raw)
+			return "", fmt.Errorf("invalid GitHub remote %q: expected git@<host>:owner/repo", redacted)
 		}
 		candidate = "https://" + strings.ToLower(host) + "/" + path
 	default:
 		if strings.Contains(s, ":") {
-			return "", fmt.Errorf("invalid GitHub target %q: expected owner/repo, enterprises/<slug>, or a GitHub URL", raw)
+			return "", fmt.Errorf("invalid GitHub target %q: expected owner/repo, enterprises/<slug>, or a GitHub URL", redacted)
 		}
 		path := cleanRunnerTargetPath(s)
 		segs := strings.Split(path, "/")
 		if len(segs) != 2 || segs[0] == "" || segs[1] == "" {
-			return "", fmt.Errorf("invalid GitHub target %q: expected owner/repo, enterprises/<slug>, or a GitHub URL", raw)
+			return "", fmt.Errorf("invalid GitHub target %q: expected owner/repo, enterprises/<slug>, or a GitHub URL", redacted)
 		}
 		candidate = "https://github.com/" + path
 	}
@@ -176,7 +206,7 @@ func (m *RunnerManager) ensureAqua(mode, user string) error {
 		args = append(args, "--ssh-key", key)
 	}
 	args = append(args, "--wait", "120")
-	if rc := RunConnect(args); rc != 0 {
+	if rc := runConnectWithOutput(args, os.Stderr); rc != 0 {
 		return fmt.Errorf("aquarun connect for user %q failed with exit code %d", user, rc)
 	}
 	return nil
@@ -218,7 +248,7 @@ func (m *RunnerManager) Up(opts UpOptions) (RunnerReceipt, error) {
 		return failRunnerReceipt(rec, err, 1)
 	}
 	if matched != nil {
-		if matched.Mode != "" && matched.Mode != rec.Mode {
+		if matched.Mode != "" {
 			if err := m.fillUpHostForTarget(&rec, matched.Mode, matched.User); err != nil {
 				rec.Warnings = append(rec.Warnings, fmt.Sprintf("refresh %s host context: %s", matched.Mode, firstLine(err.Error())))
 			}
@@ -267,13 +297,13 @@ func (m *RunnerManager) upExistingRunner(rec RunnerReceipt, matched RunnerView, 
 		rec.OK, rec.ExitCode = true, 0
 		rec.Summary = fmt.Sprintf("Runner %q is already running (%s); no action needed", matched.ID, matched.State)
 		if !opts.DryRun && opts.WaitOnlineSec > 0 {
-			m.mergeRemoteOnce(&rec, target, opts.TokenOptions)
+			m.waitForRemoteOnline(&rec, target, opts.WaitOnlineSec, opts.TokenOptions)
 		}
 		m.appendEvent(&rec, RunnerEvent{Action: "up", RunnerID: matched.ID, Mode: rec.Mode, User: rec.User, Status: matched.State, Message: rec.Summary})
 		return rec, nil
 	}
 	if opts.DryRun {
-		sub, err := m.startOne(matched.ID, true)
+		sub, err := m.startRunnerOn(matched.ID, matched.Mode, matched.User, true)
 		mergeUpReceipt(&rec, sub, err)
 		if rec.Summary == "" {
 			rec.Summary = fmt.Sprintf("dry-run: would start runner %q", matched.ID)
@@ -283,11 +313,11 @@ func (m *RunnerManager) upExistingRunner(rec RunnerReceipt, matched RunnerView, 
 	if normalizeRunnerSessionTypeValue(matched.SessionType) == RunnerSessionAqua && !rec.AquaReady && !opts.NoConnect {
 		if err := m.ensureAqua(rec.Mode, rec.User); err != nil {
 			rec.Warnings = append(rec.Warnings, fmt.Sprintf("auto-connect Aqua session for %q failed: %s", rec.User, firstLine(err.Error())))
-		} else if err := m.fillUpHostForMode(&rec, rec.Mode); err != nil {
+		} else if err := m.fillUpHostForTarget(&rec, matched.Mode, matched.User); err != nil {
 			rec.Warnings = append(rec.Warnings, fmt.Sprintf("refresh host context: %s", firstLine(err.Error())))
 		}
 	}
-	sub, err := m.startOne(matched.ID, false)
+	sub, err := m.startRunnerOn(matched.ID, matched.Mode, matched.User, false)
 	mergeUpReceipt(&rec, sub, err)
 	if err != nil {
 		return rec, err
@@ -347,7 +377,7 @@ func (m *RunnerManager) upLegacyRunner(rec RunnerReceipt, target GitHubTarget, o
 		}
 	}
 	sub, err := m.Adopt(AdoptOptions{
-		Dir: item.Dir, ID: opts.ID, SessionType: opts.SessionType,
+		Dir: item.Dir, ID: opts.ID, SessionType: opts.SessionType, Mode: item.Mode, User: item.User,
 		ExtraPaths: opts.ExtraPaths, Env: opts.Env, NoIsolateDirs: opts.NoIsolateDirs, DryRun: opts.DryRun,
 	})
 	mergeUpReceipt(&rec, sub, err)

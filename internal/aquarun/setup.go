@@ -267,6 +267,13 @@ func RunInit(argv []string) int {
 }
 
 func RunConnect(argv []string) int {
+	return runConnectWithOutput(argv, os.Stdout)
+}
+
+func runConnectWithOutput(argv []string, out io.Writer) int {
+	if out == nil {
+		out = os.Stdout
+	}
 	if runtime.GOOS != "darwin" {
 		fmt.Fprintln(os.Stderr, "[aquarun] ERROR: aquarun connect requires macOS")
 		return 2
@@ -290,10 +297,17 @@ func RunConnect(argv []string) int {
 		}
 		return 2
 	}
-	return ConnectVirtualDesktop(strings.TrimSpace(*flagUser), ExpandHome(*flagSSHKey), *flagPort, *flagWait, *flagForce)
+	return connectVirtualDesktopTo(strings.TrimSpace(*flagUser), ExpandHome(*flagSSHKey), *flagPort, *flagWait, *flagForce, out)
 }
 
 func ConnectVirtualDesktop(user, sshKey string, port, waitSeconds int, force bool) int {
+	return connectVirtualDesktopTo(user, sshKey, port, waitSeconds, force, os.Stdout)
+}
+
+func connectVirtualDesktopTo(user, sshKey string, port, waitSeconds int, force bool, out io.Writer) int {
+	if out == nil {
+		out = os.Stdout
+	}
 	uid, err := ResolveTargetUID(user, LookupUserID, os.Getuid())
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[aquarun] ERROR: %v\n", err)
@@ -303,7 +317,7 @@ func ConnectVirtualDesktop(user, sshKey string, port, waitSeconds int, force boo
 	if !force {
 		if raw, err := exec.Command("ioreg", "-n", "Root", "-d1", "-a").Output(); err == nil {
 			if ParseConsoleSession(raw, uid, user, caller) == nil {
-				fmt.Printf("[aquarun] Already connected: user=%s uid=%d Aqua session is active and unlocked.\n", user, uid)
+				fmt.Fprintf(out, "[aquarun] Already connected: user=%s uid=%d Aqua session is active and unlocked.\n", user, uid)
 				return 0
 			}
 		}
@@ -333,10 +347,10 @@ func ConnectVirtualDesktop(user, sshKey string, port, waitSeconds int, force boo
 	}
 
 	vncURL := fmt.Sprintf("vnc://127.0.0.1:%d", port)
-	fmt.Printf("[aquarun] Opening %s ...\n", vncURL)
-	fmt.Printf("          1. Log in as %q\n", user)
-	fmt.Println("          2. Choose 'Log in as yourself' (independent virtual display)")
-	fmt.Println("          3. Minimize the Screen Sharing window (do not log out)")
+	fmt.Fprintf(out, "[aquarun] Opening %s ...\n", vncURL)
+	fmt.Fprintf(out, "          1. Log in as %q\n", user)
+	fmt.Fprintln(out, "          2. Choose 'Log in as yourself' (independent virtual display)")
+	fmt.Fprintln(out, "          3. Minimize the Screen Sharing window (do not log out)")
 	if err := exec.Command("open", vncURL).Run(); err != nil {
 		fmt.Fprintf(os.Stderr, "[aquarun] WARN: failed to open %s automatically: %v\n", vncURL, err)
 	}
@@ -344,13 +358,13 @@ func ConnectVirtualDesktop(user, sshKey string, port, waitSeconds int, force boo
 	if waitSeconds <= 0 {
 		return 0
 	}
-	fmt.Printf("[aquarun] Waiting up to %ds for %s (uid=%d) Aqua session...\n", waitSeconds, user, uid)
+	fmt.Fprintf(out, "[aquarun] Waiting up to %ds for %s (uid=%d) Aqua session...\n", waitSeconds, user, uid)
 	deadline := time.Now().Add(time.Duration(waitSeconds) * time.Second)
 	for time.Now().Before(deadline) {
 		if raw, err := exec.Command("ioreg", "-n", "Root", "-d1", "-a").Output(); err == nil {
 			if ParseConsoleSession(raw, uid, user, caller) == nil {
 				if _, gErr := sshRun(user, sshKey, fmt.Sprintf("launchctl print gui/%d >/dev/null 2>&1", uid), nil); gErr == nil {
-					fmt.Printf("[aquarun] Connected! user=%s uid=%d Aqua session is ready.\n", user, uid)
+					fmt.Fprintf(out, "[aquarun] Connected! user=%s uid=%d Aqua session is ready.\n", user, uid)
 					return 0
 				}
 			}

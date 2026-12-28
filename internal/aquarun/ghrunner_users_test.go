@@ -300,3 +300,109 @@ func containsWarning(warnings []string, sub string) bool {
 	}
 	return false
 }
+
+func newTwoOffscreenManager(t *testing.T) (*RunnerManager, *fakeRunnerHost, *fakeRunnerHost) {
+	t.Helper()
+	a := newFakeHost(RunnerModeOffscreen, "alpha", 501, "/Users/alpha")
+	b := newFakeHost(RunnerModeOffscreen, "beta", 502, "/Users/beta")
+	m, p := newFakeManager(t, nil, nil)
+	m.FlagMode = RunnerModeOffscreen
+	m.Config = Config{User: a.user, OffscreenUsers: []OffscreenUserConfig{{User: b.user}}}
+	if err := SaveConfig(p, m.Config); err != nil {
+		t.Fatal(err)
+	}
+	m.HostFactoryForUser = func(mode, user string) (RunnerHost, error) {
+		if user == a.user {
+			return a, nil
+		}
+		if user == b.user {
+			return b, nil
+		}
+		return nil, os.ErrNotExist
+	}
+	return m, a, b
+}
+
+func TestRunnerUpMatchesAndStartsExactOffscreenUser(t *testing.T) {
+	m, a, b := newTwoOffscreenManager(t)
+	seedFakeRunner(t, a, a.home, RunnerRecord{ID: "demo", Dir: RunnerInstallDir(a.home, "demo")}, seedRunnerOptions{
+		createDir: true, createPlist: true, dotRunner: dotRunnerFixture("demo", "https://github.com/other/demo"),
+	})
+	seedFakeRunner(t, b, b.home, RunnerRecord{ID: "demo", Dir: RunnerInstallDir(b.home, "demo")}, seedRunnerOptions{
+		createDir: true, createPlist: true, dotRunner: dotRunnerFixture("demo", upTestURL),
+	})
+	rec, err := m.Up(UpOptions{URL: upTestURL, WaitOnlineSec: 0})
+	if err != nil || !rec.OK || rec.User != b.user || rec.Mode != RunnerModeOffscreen {
+		t.Fatalf("up failed: err=%v user=%q mode=%q rec=%+v", err, rec.User, rec.Mode, rec)
+	}
+	if len(a.bootstrapped) != 0 || len(b.bootstrapped) != 1 {
+		t.Fatalf("must start only beta's runner: alpha=%v beta=%v", a.bootstrapped, b.bootstrapped)
+	}
+}
+
+func TestCollectHostsEnvUserPriority(t *testing.T) {
+	m, a, b := newTwoOffscreenManager(t)
+	seedFakeRunner(t, a, a.home, RunnerRecord{ID: "demo", Dir: RunnerInstallDir(a.home, "demo")}, seedRunnerOptions{
+		createDir: true, createPlist: true, dotRunner: dotRunnerFixture("demo", "https://github.com/other/demo"),
+	})
+	seedFakeRunner(t, b, b.home, RunnerRecord{ID: "demo", Dir: RunnerInstallDir(b.home, "demo")}, seedRunnerOptions{
+		createDir: true, createPlist: true, dotRunner: dotRunnerFixture("demo", upTestURL),
+	})
+	m.EnvUser = b.user
+	entries, _, err := m.collectHosts()
+	if err != nil || len(entries) == 0 || entries[0].host.User() != b.user {
+		t.Fatalf("AQUARUN_USER must scan first: entries=%+v err=%v", entries, err)
+	}
+	rec, err := m.Status("demo")
+	if err != nil || rec.User != b.user {
+		t.Fatalf("status must resolve AQUARUN_USER first: user=%q err=%v", rec.User, err)
+	}
+	m.FlagUser = a.user
+	entries, _, err = m.collectHosts()
+	if err != nil || len(entries) == 0 || entries[0].host.User() != a.user {
+		t.Fatalf("--user must keep highest priority: entries=%+v err=%v", entries, err)
+	}
+}
+
+func TestAdoptSelectsDirOwnerAcrossOffscreenUsers(t *testing.T) {
+	m, a, b := newTwoOffscreenManager(t)
+	dir := b.home + "/legacy/demo"
+	seedLegacyRunner(t, b, b.home, legacySeedOptions{
+		Dir: dir, Label: "actions.runner.acme-demo.demo", AgentName: "demo", GitHubURL: upTestURL, RunsvcInBin: true,
+	})
+	rec, err := m.Adopt(AdoptOptions{Dir: dir, ID: "demo", NoStart: true})
+	if err != nil || !rec.OK || rec.User != b.user {
+		t.Fatalf("adopt must resolve dir owner beta: user=%q err=%v rec=%+v", rec.User, err, rec)
+	}
+	if !b.hasFile(RunnerDescriptorPath(b.home, "demo")) || a.hasFile(RunnerDescriptorPath(a.home, "demo")) {
+		t.Fatal("adopted descriptor must live on beta only")
+	}
+}
+
+func TestStartAndCleanAllTargetEachOffscreenUser(t *testing.T) {
+	m, a, b := newTwoOffscreenManager(t)
+	logs := map[*fakeRunnerHost]string{}
+	for _, h := range []*fakeRunnerHost{a, b} {
+		dir := RunnerInstallDir(h.home, "demo")
+		seedFakeRunner(t, h, h.home, RunnerRecord{ID: "demo", Dir: dir}, seedRunnerOptions{createDir: true, createPlist: true})
+		log := filepath.Join(dir, "_diag", "Runner_20260101.log")
+		seedRunnerFile(h, log, "log", 0o644)
+		logs[h] = log
+	}
+	started, err := m.Start("", true, false)
+	if err != nil || !started.OK || len(started.Runners) != 2 {
+		t.Fatalf("start --all failed: err=%v rec=%+v", err, started)
+	}
+	if len(a.bootstrapped) != 1 || len(b.bootstrapped) != 1 {
+		t.Fatalf("start --all must start both users' runners: alpha=%v beta=%v", a.bootstrapped, b.bootstrapped)
+	}
+	cleaned, err := m.Clean(CleanOptions{All: true})
+	if err != nil || !cleaned.OK || cleaned.ReleasedBytes != 6 {
+		t.Fatalf("clean --all failed: err=%v rec=%+v", err, cleaned)
+	}
+	for h, log := range logs {
+		if h.hasFile(log) {
+			t.Fatalf("clean --all missed %s runner log %s", h.user, log)
+		}
+	}
+}

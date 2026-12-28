@@ -249,10 +249,61 @@ func TestCleanWorkRemovesOnlyIsolatedTmp(t *testing.T) {
 	if err != nil || !rec.OK {
 		t.Fatalf("clean failed: err=%v rec=%+v", err, rec)
 	}
-	if host.hasDir(tmpDir) {
-		t.Fatal("clean --work did not remove isolated tmp")
+	if !host.hasDir(tmpDir) || host.dirPerms[tmpDir] != 0o700 {
+		t.Fatalf("clean --work must recreate empty isolated tmp 0700: hasDir=%t perm=%o", host.hasDir(tmpDir), host.dirPerms[tmpDir])
+	}
+	for path := range host.files {
+		if strings.HasPrefix(path, tmpDir+"/") {
+			t.Fatalf("recreated isolated tmp must be empty, found %s", path)
+		}
 	}
 	if !host.hasDir(cacheDir) {
 		t.Fatal("clean --work must keep isolated cache")
+	}
+}
+
+func TestStartAndRestartRebuildIsolatedEnv(t *testing.T) {
+	home := "/Users/e2e"
+	host := newFakeHost(RunnerModeHost, "e2e", 501, home)
+	mgr, _ := newOpsManager(t, map[string]*fakeRunnerHost{RunnerModeHost: host}, nil)
+	dir := RunnerInstallDir(home, "iso-restart")
+	seedFakeRunner(t, host, home, RunnerRecord{
+		ID: "iso-restart", Dir: dir, Mode: RunnerModeHost,
+		Env: map[string]string{"FOO": "bar"},
+	}, seedRunnerOptions{createDir: true, createPlist: true})
+	tmpDir, cacheDir := RunnerIsolatedTmpDir(dir), RunnerIsolatedCacheDir(dir)
+	delete(host.dirs, tmpDir)
+	delete(host.dirs, cacheDir)
+
+	dry, err := mgr.Start("iso-restart", false, true)
+	if err != nil || !dry.OK {
+		t.Fatalf("dry-run start failed: err=%v rec=%+v", err, dry)
+	}
+	if host.hasDir(tmpDir) || host.hasDir(cacheDir) {
+		t.Fatal("dry-run start must not create isolated dirs")
+	}
+
+	started, err := mgr.Start("iso-restart", false, false)
+	if err != nil || !started.OK {
+		t.Fatalf("start failed: err=%v rec=%+v", err, started)
+	}
+	if !host.hasDir(tmpDir) || !host.hasDir(cacheDir) {
+		t.Fatal("start did not recreate missing isolated dirs")
+	}
+
+	delete(host.dirs, tmpDir)
+	delete(host.dirs, cacheDir)
+	restarted, err := mgr.Restart("iso-restart", false, 0, true, false)
+	if err != nil || !restarted.OK {
+		t.Fatalf("restart failed: err=%v rec=%+v", err, restarted)
+	}
+	if !host.hasDir(tmpDir) || !host.hasDir(cacheDir) {
+		t.Fatal("restart did not recreate missing isolated dirs")
+	}
+	plist := string(host.files[RunnerPlistPath(home, "iso-restart")])
+	for _, want := range []string{"FOO", "bar", tmpDir, cacheDir} {
+		if !strings.Contains(plist, want) {
+			t.Fatalf("restart plist missing %q: %s", want, plist)
+		}
 	}
 }

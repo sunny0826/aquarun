@@ -357,9 +357,9 @@ func TestRunnerUpCLIParsing(t *testing.T) {
 
 type delayedStopHost struct {
 	*fakeRunnerHost
-	bootedOut    bool
-	printsAfter  int
-	delayPolls   int
+	bootedOut   bool
+	printsAfter int
+	delayPolls  int
 }
 
 func (h *delayedStopHost) LaunchctlBootout(label, plistPath string) error {
