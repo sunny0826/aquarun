@@ -28,8 +28,6 @@ const (
 	releaseChecksumBytes = 64
 )
 
-// GitHubTarget describes the GitHub repository / org / enterprise a runner
-// registers with, plus its API and web endpoints.
 type GitHubTarget struct {
 	Kind       string `json:"kind"`
 	Host       string `json:"host"`
@@ -65,8 +63,6 @@ func validateGitHubSegment(seg string) error {
 	return nil
 }
 
-// ParseGitHubRunnerURL parses repository, organization, enterprise and GHES
-// runner target URLs into a normalized GitHubTarget.
 func ParseGitHubRunnerURL(rawURL string) (GitHubTarget, error) {
 	trimmed := strings.TrimSpace(rawURL)
 	if trimmed == "" {
@@ -186,7 +182,6 @@ func (t GitHubTarget) RemoveTokenEndpoint() string {
 	return t.tokenEndpoint("remove-token")
 }
 
-// RunnersListEndpoint returns the REST endpoint listing runners for the target.
 func (t GitHubTarget) RunnersListEndpoint() string {
 	base := strings.TrimRight(t.APIBase, "/")
 	switch t.Kind {
@@ -215,7 +210,6 @@ func (t GitHubTarget) NewRunnerWebURL() string {
 	}
 }
 
-// RunnerReleaseAsset is a verified actions/runner download candidate.
 type RunnerReleaseAsset struct {
 	Version string `json:"version"`
 	Name    string `json:"name"`
@@ -225,15 +219,12 @@ type RunnerReleaseAsset struct {
 	GOArch  string `json:"goarch,omitempty"`
 }
 
-// GitHubClient wraps GitHub REST calls. Fields are injectable for tests.
 type GitHubClient struct {
 	HTTPClient            *http.Client
 	RunnerReleasesAPIBase string
 	GHTokenFn             func(host string) (string, error)
 }
 
-// AuthReadiness reports whether automatic runner-token minting is possible,
-// without ever exposing the credential itself.
 type AuthReadiness struct {
 	Ready  bool   `json:"ready"`
 	Source string `json:"source,omitempty"`
@@ -241,7 +232,6 @@ type AuthReadiness struct {
 	Detail string `json:"detail,omitempty"`
 }
 
-// TokenOptions controls runner registration/remove token resolution.
 type TokenOptions struct {
 	Token     string
 	FromStdin bool
@@ -386,8 +376,6 @@ func sha256FromReleaseBody(body, filename string) string {
 	return ""
 }
 
-// ResolveRunnerRelease finds the actions/runner asset for goarch and extracts
-// its trusted SHA-256 checksum from the asset digest or release notes body.
 func (c *GitHubClient) ResolveRunnerRelease(version, goarch string) (RunnerReleaseAsset, error) {
 	arch := ""
 	switch goarch {
@@ -494,9 +482,6 @@ func sha256Hex(data []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// DownloadAndVerifyRunner downloads an actions/runner tarball into cacheDir,
-// reusing a verified cache hit, redownloading corrupt cache entries, and
-// failing closed on SHA-256 mismatch.
 func (c *GitHubClient) DownloadAndVerifyRunner(cacheDir string, asset RunnerReleaseAsset) (string, []byte, error) {
 	if strings.TrimSpace(cacheDir) == "" {
 		return "", nil, errors.New("runner cache directory must not be empty")
@@ -517,7 +502,6 @@ func (c *GitHubClient) DownloadAndVerifyRunner(cacheDir string, asset RunnerRele
 		if sha256Hex(raw) == wantSHA {
 			return cachePath, raw, nil
 		}
-		// Corrupt cache entry: drop it and redownload below.
 		_ = os.Remove(cachePath)
 	}
 
@@ -593,8 +577,6 @@ func validateRunnerToken(token string) (string, error) {
 	return trimmed, nil
 }
 
-// ResolveRunnerToken resolves a registration or remove token with priority:
-// --token-stdin > AQUARUN_RUNNER_TOKEN > --token > automatic GitHub API minting.
 func (c *GitHubClient) ResolveRunnerToken(target GitHubTarget, kind string, opts TokenOptions) (string, string, error) {
 	endpoint := ""
 	switch kind {
@@ -674,8 +656,6 @@ func (c *GitHubClient) ResolveRunnerToken(target GitHubTarget, kind string, opts
 	return tok, "github_api", nil
 }
 
-// ProbeAuthReadiness performs a read-only check for automatic runner-token
-// minting capability without making network calls or leaking credentials.
 func (c *GitHubClient) ProbeAuthReadiness(target GitHubTarget) AuthReadiness {
 	probe := AuthReadiness{Host: target.Host}
 	tok, source, err := c.autoToken(target.Host)
@@ -693,8 +673,6 @@ func (c *GitHubClient) ProbeAuthReadiness(target GitHubTarget) AuthReadiness {
 	return probe
 }
 
-// RemoteRunnerInfo is the read-only projection of a GitHub Actions runner
-// returned by the REST API.
 type RemoteRunnerInfo struct {
 	ID     int64    `json:"id"`
 	Name   string   `json:"name"`
@@ -704,8 +682,6 @@ type RemoteRunnerInfo struct {
 	Labels []string `json:"labels,omitempty"`
 }
 
-// ListRemoteRunners lists GitHub Actions runners for a repository, org, or
-// enterprise target using a read-only REST call.
 func (c *GitHubClient) ListRemoteRunners(target GitHubTarget, opts TokenOptions) ([]RemoteRunnerInfo, error) {
 	endpoint := target.RunnersListEndpoint()
 	if endpoint == "" {

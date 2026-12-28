@@ -1,0 +1,323 @@
+{
+  "schema_version": "1.0.0",
+  "trust_zones": [
+    {
+      "id": "host_desktop",
+      "description": "Primary macOS user session invoking CLI, runner control, and local browser",
+      "privilege_boundary": "caller_uid"
+    },
+    {
+      "id": "offscreen_aqua",
+      "description": "Dedicated secondary macOS user offscreen Aqua desktop session",
+      "privilege_boundary": "uid>=500 && uid!=caller_uid"
+    },
+    {
+      "id": "shared_apfs",
+      "description": "APFS shared staging root bridging host and offscreen users via ACL and CoW",
+      "privilege_boundary": "posix_and_macos_acl"
+    },
+    {
+      "id": "loopback",
+      "description": "Host-only loopback network interface (127.0.0.1 and ::1)",
+      "privilege_boundary": "local_loopback_only"
+    },
+    {
+      "id": "external_github",
+      "description": "Remote GitHub or GitHub Enterprise Server HTTPS endpoints",
+      "privilege_boundary": "https_tls_verified"
+    }
+  ],
+  "nodes": [
+    {
+      "id": "aquarun_cli",
+      "zone": "host_desktop",
+      "kind": "binary",
+      "source": "cmd/aquarun/main.go"
+    },
+    {
+      "id": "aquarun_exec_worker",
+      "zone": "offscreen_aqua",
+      "kind": "launch_agent",
+      "label_prefix": "local.aquarun.",
+      "session_type": "Aqua",
+      "source": "internal/aquarun/runner.go"
+    },
+    {
+      "id": "macos_sshd",
+      "zone": "loopback",
+      "kind": "system_service",
+      "bind_host": "127.0.0.1",
+      "port": 22,
+      "authorized_key_restriction": "from=\"127.0.0.1,::1\"",
+      "source": "internal/aquarun/setup_privileged.go"
+    },
+    {
+      "id": "macos_screensharing",
+      "zone": "loopback",
+      "kind": "system_service",
+      "bind_host": "127.0.0.1",
+      "port": 5900,
+      "tunnel_port": 5901,
+      "source": "internal/aquarun/setup.go"
+    },
+    {
+      "id": "runner_ui_server",
+      "zone": "loopback",
+      "kind": "http_server",
+      "bind_host": "127.0.0.1",
+      "source": "internal/aquarun/ghrunner_ui.go"
+    },
+    {
+      "id": "github_runner_host",
+      "zone": "host_desktop",
+      "kind": "launch_agent",
+      "mode": "host",
+      "label_prefix": "local.aquarun.runner.",
+      "session_type": "Aqua",
+      "source": "internal/aquarun/ghrunner_host.go"
+    },
+    {
+      "id": "github_runner_offscreen",
+      "zone": "offscreen_aqua",
+      "kind": "launch_agent",
+      "mode": "offscreen",
+      "label_prefix": "local.aquarun.runner.",
+      "session_type": "Aqua",
+      "source": "internal/aquarun/ghrunner_host.go"
+    },
+    {
+      "id": "github_api",
+      "zone": "external_github",
+      "kind": "external_service",
+      "host": "api.github.com",
+      "scheme": "https",
+      "port": 443,
+      "source": "internal/aquarun/ghrunner_github.go"
+    },
+    {
+      "id": "github_releases",
+      "zone": "external_github",
+      "kind": "external_service",
+      "host": "github.com",
+      "scheme": "https",
+      "port": 443,
+      "source": "internal/aquarun/manage.go"
+    },
+    {
+      "id": "github_raw_install",
+      "zone": "external_github",
+      "kind": "external_service",
+      "host": "raw.githubusercontent.com",
+      "scheme": "https",
+      "port": 443,
+      "source": "skills/aquarun/SKILL.md"
+    }
+  ],
+  "links": [
+    {
+      "id": "loopback_ssh_control",
+      "from": "aquarun_cli",
+      "to": "macos_sshd",
+      "protocol": "ssh",
+      "bind_scope": "loopback",
+      "host": "127.0.0.1",
+      "port": 22,
+      "security_controls": [
+        "BatchMode=yes",
+        "StrictHostKeyChecking=accept-new",
+        "from=\"127.0.0.1,::1\""
+      ]
+    },
+    {
+      "id": "loopback_rsync_workspace",
+      "from": "aquarun_cli",
+      "to": "macos_sshd",
+      "protocol": "rsync+ssh",
+      "bind_scope": "loopback",
+      "host": "127.0.0.1",
+      "port": 22,
+      "security_controls": [
+        "BatchMode=yes",
+        "StrictHostKeyChecking=accept-new"
+      ]
+    },
+    {
+      "id": "loopback_vnc_tunnel",
+      "from": "aquarun_cli",
+      "to": "macos_screensharing",
+      "protocol": "vnc+ssh-tunnel",
+      "bind_scope": "loopback",
+      "host": "127.0.0.1",
+      "port": 5900,
+      "local_forward_port": 5901,
+      "security_controls": [
+        "ExitOnForwardFailure=yes",
+        "127.0.0.1:%d:127.0.0.1:5900"
+      ]
+    },
+    {
+      "id": "aqua_launchd_bootstrap",
+      "from": "aquarun_cli",
+      "to": "aquarun_exec_worker",
+      "protocol": "launchctl-gui-domain",
+      "bind_scope": "local_ipc",
+      "security_controls": [
+        "LimitLoadToSessionType=Aqua",
+        "per-user-flock"
+      ]
+    },
+    {
+      "id": "runner_ui_loopback_http",
+      "from": "aquarun_cli",
+      "to": "runner_ui_server",
+      "protocol": "http",
+      "bind_scope": "loopback",
+      "host": "127.0.0.1",
+      "security_controls": [
+        "Host==listener.Addr",
+        "Origin==server.URL",
+        "X-Aquarun-Token",
+        "aquarun_ui_session",
+        "X-Aquarun-CSRF",
+        "frame-ancestors 'none'"
+      ]
+    },
+    {
+      "id": "runner_host_launchd",
+      "from": "aquarun_cli",
+      "to": "github_runner_host",
+      "protocol": "launchctl-gui-domain",
+      "bind_scope": "local_ipc",
+      "security_controls": [
+        "ProcessType=Interactive",
+        "SuccessfulExit=false"
+      ]
+    },
+    {
+      "id": "runner_offscreen_launchd",
+      "from": "aquarun_cli",
+      "to": "github_runner_offscreen",
+      "protocol": "launchctl-over-loopback-ssh",
+      "bind_scope": "loopback",
+      "host": "127.0.0.1",
+      "port": 22,
+      "security_controls": [
+        "ProcessType=Interactive",
+        "SuccessfulExit=false",
+        "isolated-_aquarun-dirs"
+      ]
+    },
+    {
+      "id": "github_api_https",
+      "from": "aquarun_cli",
+      "to": "github_api",
+      "protocol": "https",
+      "bind_scope": "egress",
+      "host": "api.github.com",
+      "port": 443,
+      "security_controls": [
+        "tls>=1.2",
+        "sha256-required"
+      ]
+    },
+    {
+      "id": "github_releases_https",
+      "from": "aquarun_cli",
+      "to": "github_releases",
+      "protocol": "https",
+      "bind_scope": "egress",
+      "host": "github.com",
+      "port": 443,
+      "security_controls": [
+        "tls>=1.2",
+        "sha256-verified-checksums"
+      ]
+    }
+  ],
+  "storage_contracts": [
+    {
+      "id": "user_config",
+      "zone": "host_desktop",
+      "path": "~/.config/aquarun/config.json",
+      "perm": "0600",
+      "format": "json"
+    },
+    {
+      "id": "shared_root",
+      "zone": "shared_apfs",
+      "path": "/Users/Shared/aquarun",
+      "subdirs": [
+        "bin",
+        "runs",
+        "workspaces",
+        "assets",
+        "locks"
+      ],
+      "format": "directory"
+    },
+    {
+      "id": "gui_lock",
+      "zone": "shared_apfs",
+      "path": "/Users/Shared/aquarun/locks/gui-<uid>.lock",
+      "fallback_path": "/tmp/aquarun-gui-<uid>.lock",
+      "forbid_tmpdir": true,
+      "format": "json"
+    },
+    {
+      "id": "ssh_authorized_keys",
+      "zone": "offscreen_aqua",
+      "path": "<target_home>/.ssh/authorized_keys",
+      "perm": "0600",
+      "dir_perm": "0700",
+      "no_follow_symlink": true,
+      "format": "openssh"
+    },
+    {
+      "id": "runner_descriptors",
+      "zone": "offscreen_aqua",
+      "path": "<target_home>/.local/share/aquarun/runners.d/<id>.json",
+      "perm": "0600",
+      "format": "json"
+    },
+    {
+      "id": "runner_audit_events",
+      "zone": "host_desktop",
+      "path": "~/.local/share/aquarun/runner-events.jsonl",
+      "perm": "0600",
+      "ring_limit": 200,
+      "redacts_secrets": true,
+      "format": "jsonl"
+    },
+    {
+      "id": "runner_isolated_dirs",
+      "zone": "offscreen_aqua",
+      "path": "<runner_dir>/_aquarun",
+      "subdirs": [
+        "tmp",
+        "cache"
+      ],
+      "perm": "0700",
+      "env_keys": [
+        "TMPDIR",
+        "RUNNER_TEMP",
+        "XDG_CACHE_HOME"
+      ],
+      "format": "directory"
+    },
+    {
+      "id": "runner_download_cache",
+      "zone": "host_desktop",
+      "path": "~/.cache/aquarun/actions-runner",
+      "sha256_verified": true,
+      "format": "directory"
+    }
+  ],
+  "allowed_external_hosts": [
+    "github.com",
+    "api.github.com",
+    "raw.githubusercontent.com"
+  ],
+  "allowed_xml_dtd_hosts": [
+    "www.apple.com"
+  ]
+}

@@ -262,7 +262,6 @@ func RunNonInteractiveInit(opts nonInteractiveInitOptions) int {
 		return printInitReport(report, opts.AsJSON, 2)
 	}
 
-	// Validate target user is not the current user BEFORE touching keys or config.
 	uid, uidErr := ResolveTargetUID(opts.User, LookupUserID, os.Getuid())
 	if uidErr != nil && strings.Contains(uidErr.Error(), "cannot be the same") {
 		report.Error = uidErr.Error()
@@ -273,7 +272,6 @@ func RunNonInteractiveInit(opts nonInteractiveInitOptions) int {
 		return printInitReport(report, opts.AsJSON, 2)
 	}
 
-	// 1. Ensure dedicated loopback SSH keypair exists.
 	if !fileExists(opts.SSHKey) {
 		if err := os.MkdirAll(filepath.Dir(opts.SSHKey), 0o700); err != nil {
 			report.Error = "create ssh dir: " + err.Error()
@@ -296,7 +294,6 @@ func RunNonInteractiveInit(opts nonInteractiveInitOptions) int {
 		report.AutoCompleted = append(report.AutoCompleted, InitAutoStep{Step: "ssh_key", Status: "ok", Detail: opts.SSHKey})
 	}
 
-	// 2. Write config file (0600).
 	cfg := opts.Existing
 	cfg.User = opts.User
 	cfg.SSHKey = opts.SSHKey
@@ -308,7 +305,6 @@ func RunNonInteractiveInit(opts nonInteractiveInitOptions) int {
 	}
 	report.AutoCompleted = append(report.AutoCompleted, InitAutoStep{Step: "config", Status: "saved", Detail: opts.ConfigPath})
 
-	// 3. Install embedded agent skill & rules unless skipped.
 	if opts.SkipAgent {
 		report.AutoCompleted = append(report.AutoCompleted, InitAutoStep{Step: "agent_hooks", Status: "skipped", Detail: "--skip-agent"})
 	} else if home, hErr := os.UserHomeDir(); hErr == nil && home != "" {
@@ -329,7 +325,6 @@ func RunNonInteractiveInit(opts nonInteractiveInitOptions) int {
 		}
 	}
 
-	// 4. Probe system prerequisites without blocking.
 	planIn := InitPlanInput{
 		User:            opts.User,
 		ConfigPath:      opts.ConfigPath,

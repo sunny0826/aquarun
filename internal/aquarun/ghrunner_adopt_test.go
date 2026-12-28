@@ -225,7 +225,6 @@ func TestDiscoverLegacyRunnersScan(t *testing.T) {
 	mgr, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeHost: host, RunnerModeOffscreen: off}, nil)
 	mgr.FlagUser = "e2e"
 
-	// Occupied managed ID forces the unmanaged suggestions to append -2 / -3.
 	if err := WriteRunnerRecord(host, home, RunnerRecord{ID: "mac-mini", Dir: "/Users/xd/other-managed", Mode: RunnerModeHost, User: "xd"}); err != nil {
 		t.Fatal(err)
 	}
@@ -578,7 +577,6 @@ func TestAdoptOffscreenPendingAqua(t *testing.T) {
 }
 
 func TestAdoptCrossUserModeConflictRefused(t *testing.T) {
-	// Explicit offscreen mode targeting a directory owned by the host user.
 	home := "/Users/xd"
 	local := newFakeHost(RunnerModeHost, "xd", 501, home)
 	offHome := "/Users/e2e"
@@ -615,7 +613,6 @@ func TestAdoptCrossUserModeConflictRefused(t *testing.T) {
 		t.Fatal("mode conflict must not mutate either host")
 	}
 
-	// Explicit host mode targeting a directory owned by the offscreen user.
 	local2 := newFakeHost(RunnerModeHost, "xd", 501, home)
 	off2 := newFakeHost(RunnerModeOffscreen, "e2e", 502, offHome)
 	mgr2, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeHost: local2, RunnerModeOffscreen: off2}, nil)
@@ -719,7 +716,6 @@ func TestAdoptAllDiscovered(t *testing.T) {
 		t.Fatalf("expected two legacy bootouts and two bootstraps, got bootouts=%+v bootstrapped=%+v", host.bootouts, host.bootstrapped)
 	}
 
-	// Partial failure aggregation: one valid + one missing .credentials.
 	home2 := "/Users/xd"
 	host2 := newFakeHost(RunnerModeHost, "xd", 501, home2)
 	mgr2, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeHost: host2}, nil)
@@ -788,7 +784,6 @@ func TestDetachRetainsRegistrationAndDirectory(t *testing.T) {
 		t.Fatalf("unexpected detach event: events=%+v err=%v", events, err)
 	}
 
-	// Busy protection.
 	busyDir := seedDetached("det-busy", 999)
 	bootBefore := len(host.bootouts)
 	busyRec, err := mgr.Detach("det-busy", DetachOptions{})
@@ -806,7 +801,6 @@ func TestDetachRetainsRegistrationAndDirectory(t *testing.T) {
 		t.Fatal("force detach should retain dir and drop descriptor")
 	}
 
-	// Dry-run is zero side effects.
 	dryDir := seedDetached("det-dry", 0)
 	bootBefore = len(host.bootouts)
 	dry, err := mgr.Detach("det-dry", DetachOptions{DryRun: true})
@@ -873,7 +867,6 @@ func TestListDiscoverAndPlanSurfaceLegacyRunners(t *testing.T) {
 	legacyLabel := "actions.runner.acme-demo.legacy-app"
 	seedLegacyRunner(t, host, home, legacySeedOptions{Dir: legacyDir, Label: legacyLabel, AgentName: "legacy-app", RunsvcInBin: true})
 
-	// Default list does not scan legacy LaunchAgents.
 	plain, err := mgr.List()
 	if err != nil || !plain.OK || len(plain.Discovered) != 0 {
 		t.Fatalf("plain list should not discover legacy runners: err=%v rec=%+v", err, plain)
@@ -917,7 +910,6 @@ func TestListDiscoverAndPlanSurfaceLegacyRunners(t *testing.T) {
 		t.Fatalf("plan must append confirm_user adoption suggestion, got %+v", plan.NextActions)
 	}
 
-	// A managed legacy plist is excluded from Plan.Discovered.
 	managedLegacyPath, _ := seedLegacyRunner(t, host, home, legacySeedOptions{
 		Dir: managedDir, Label: "actions.runner.acme-demo.managed-legacy", AgentName: "managed-legacy", RunsvcInBin: true,
 	})

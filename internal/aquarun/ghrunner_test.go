@@ -594,7 +594,6 @@ func TestRunnerEventsRingCapAndRedaction(t *testing.T) {
 	if !strings.Contains(msg, "[REDACTED]") {
 		t.Fatalf("expected redaction marker in %q", msg)
 	}
-	// Missing audit file yields empty history without error.
 	none, err := ReadRunnerEvents(filepath.Join(t.TempDir(), "missing.jsonl"), 10)
 	if err != nil || len(none) != 0 {
 		t.Fatalf("expected empty events for missing file, got %v err=%v", none, err)
@@ -1210,7 +1209,6 @@ func TestRunnerManagerPlan(t *testing.T) {
 		t.Fatalf("expected auth action before runner_add, got %+v", rec.NextActions)
 	}
 
-	// Existing runner ID conflict is reported with zero writes.
 	if err := WriteRunnerRecord(host, home, RunnerRecord{ID: "demo", Dir: RunnerInstallDir(home, "demo"), Mode: RunnerModeHost, User: "e2e", SessionType: RunnerSessionAqua, Label: RunnerLabelForID("demo")}); err != nil {
 		t.Fatal(err)
 	}
@@ -1222,7 +1220,6 @@ func TestRunnerManagerPlan(t *testing.T) {
 		t.Fatalf("unexpected conflict message: %s", conflict.Error)
 	}
 
-	// Offscreen mode with offline Aqua plans deferral and connect action.
 	hostOff := newFakeHost(RunnerModeOffscreen, "e2e", 502, "/Users/e2e")
 	hostOff.aquaReady = false
 	hostOff.aquaDetail = "user e2e has no active GUI session"
@@ -1475,13 +1472,11 @@ func TestRunnerManagerAddDryRunAndSuccess(t *testing.T) {
 		t.Fatalf("token leaked into audit event: %+v", events[0])
 	}
 
-	// Duplicate ID must fail without mutating host state.
 	dup, err := mgr.Add(AddOptions{URL: "https://github.com/acme/demo", ID: "demo", TokenOptions: tokenOpts})
 	if err == nil || dup.OK {
 		t.Fatalf("expected duplicate id failure, got rec=%+v err=%v", dup, err)
 	}
 
-	// Token via stdin is passed only through stdin.
 	rec2, err := mgr.Add(AddOptions{
 		URL:          "https://github.com/acme/demo",
 		ID:           "demo-stdin",
@@ -1558,7 +1553,6 @@ func TestRunnerManagerAddPendingAquaOffscreen(t *testing.T) {
 		t.Fatalf("expected start_runner follow-up action, got %+v", rec.NextActions)
 	}
 
-	// Simulate e2e connecting to the Aqua desktop, then start succeeds.
 	hostOff.aquaReady = true
 	startRec, err := mgr.Start("demo-off", false, false)
 	if err != nil || !startRec.OK || startRec.Status != RunnerStateRunningIdle {
@@ -1792,7 +1786,6 @@ func TestRunnerManagerListAndStatus(t *testing.T) {
 		t.Fatal("expected error for missing runner status")
 	}
 
-	// A broken offscreen host degrades to warnings instead of failing list.
 	brokenMgr, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeHost: host}, nil)
 	brokenMgr.ConfigPath = cfgPath
 	broken, err := brokenMgr.List()
@@ -1834,7 +1827,6 @@ func TestRunnerManagerStopRestartStartBusyAndForce(t *testing.T) {
 		t.Fatalf("busy stop must not bootout: %+v", host.bootouts)
 	}
 
-	// --wait polls until Runner.Worker exits.
 	host.busy[filepath.Clean(alphaDir)] = 200
 	sleepCalls := 0
 	mgr.Sleep = func(time.Duration) {
@@ -1855,7 +1847,6 @@ func TestRunnerManagerStopRestartStartBusyAndForce(t *testing.T) {
 		t.Fatal("expected alpha to be unloaded after stop")
 	}
 
-	// Already stopped is a successful no-op.
 	before := len(host.bootouts)
 	again, err := mgr.Stop("alpha", false, 0, false, false)
 	if err != nil || !again.OK || again.Status != RunnerStateStopped || !strings.Contains(again.Summary, "already stopped") {
@@ -1865,7 +1856,6 @@ func TestRunnerManagerStopRestartStartBusyAndForce(t *testing.T) {
 		t.Fatal("already-stopped stop must not call bootout")
 	}
 
-	// Dry-run stop plans without side effects.
 	host.launchd[RunnerLabelForID("alpha")] = running
 	dryRun, err := mgr.Stop("alpha", false, 0, false, true)
 	if err != nil || !dryRun.OK || !dryRun.DryRun || len(dryRun.PlannedChanges) == 0 {
@@ -1875,7 +1865,6 @@ func TestRunnerManagerStopRestartStartBusyAndForce(t *testing.T) {
 		t.Fatal("dry-run stop must not bootout")
 	}
 
-	// --force stops a busy runner.
 	forceDir := RunnerInstallDir(home, "force-run")
 	seedFakeRunner(t, host, home, RunnerRecord{ID: "force-run", Dir: forceDir, Mode: RunnerModeHost}, seedRunnerOptions{
 		createDir:   true,
@@ -1891,7 +1880,6 @@ func TestRunnerManagerStopRestartStartBusyAndForce(t *testing.T) {
 		t.Fatalf("expected force warning, got %+v", forced.Warnings)
 	}
 
-	// Restart busy is blocked too.
 	restartRecord := RunnerRecord{
 		ID:         "restart-run",
 		Dir:        RunnerInstallDir(home, "restart-run"),
@@ -1913,7 +1901,6 @@ func TestRunnerManagerStopRestartStartBusyAndForce(t *testing.T) {
 		t.Fatalf("unexpected busy restart receipt: %+v", restartBusy)
 	}
 
-	// Restart --force re-renders plist with fresh env/PATH and restarts.
 	restartRec, err := mgr.Restart("restart-run", false, 0, true, false)
 	if err != nil || !restartRec.OK || restartRec.Status != RunnerStateRunningIdle {
 		t.Fatalf("force restart failed: err=%v rec=%+v", err, restartRec)
@@ -1930,7 +1917,6 @@ func TestRunnerManagerStopRestartStartBusyAndForce(t *testing.T) {
 		t.Fatalf("expected bootstrap of %s after restart, got %+v", plistPath, host.bootstrapped)
 	}
 
-	// Start stopped runner bootstraps it.
 	startDir := RunnerInstallDir(home, "start-run")
 	seedFakeRunner(t, host, home, RunnerRecord{ID: "start-run", Dir: startDir, Mode: RunnerModeHost}, seedRunnerOptions{
 		createDir:   true,
@@ -1943,7 +1929,6 @@ func TestRunnerManagerStopRestartStartBusyAndForce(t *testing.T) {
 	if len(host.bootstrapped) == 0 || host.bootstrapped[len(host.bootstrapped)-1] != RunnerPlistPath(home, "start-run") {
 		t.Fatalf("expected bootstrap on start, got %+v", host.bootstrapped)
 	}
-	// Starting an already-running runner is a no-op.
 	bootBefore := len(host.bootstrapped)
 	already, err := mgr.Start("start-run", false, false)
 	if err != nil || !already.OK || !strings.Contains(already.Summary, "already running") {
@@ -1953,7 +1938,6 @@ func TestRunnerManagerStopRestartStartBusyAndForce(t *testing.T) {
 		t.Fatal("already-running start must not bootstrap again")
 	}
 
-	// Start with Aqua offline reports pending_aqua.
 	host.aquaReady = false
 	host.aquaDetail = "no active GUI session"
 	seedFakeRunner(t, host, home, RunnerRecord{ID: "pending-run", Dir: RunnerInstallDir(home, "pending-run"), Mode: RunnerModeHost}, seedRunnerOptions{
@@ -2001,7 +1985,6 @@ func TestRunnerManagerRemove(t *testing.T) {
 	}
 	delete(host.busy, filepath.Clean(dir))
 
-	// Without --force and without any token, remove fails before mutating state.
 	noToken, err := mgr.Remove("rm-run", RemoveOptions{TokenOptions: TokenOptions{Getenv: envLookupNone}})
 	if err == nil || noToken.OK || noToken.ExitCode != 1 {
 		t.Fatalf("expected token failure, got err=%v rec=%+v", err, noToken)
@@ -2016,7 +1999,6 @@ func TestRunnerManagerRemove(t *testing.T) {
 		t.Fatalf("token failure must happen before bootout: %+v", host.bootouts)
 	}
 
-	// Successful remove with --keep-dir.
 	beforeRuns := len(host.runs)
 	rec, err := mgr.Remove("rm-run", RemoveOptions{
 		KeepDir:      true,
@@ -2056,7 +2038,6 @@ func TestRunnerManagerRemove(t *testing.T) {
 		t.Fatalf("unexpected rollback command %q", rec.RollbackCommand)
 	}
 
-	// --force without any token skips deregistration but removes local state.
 	forceDir := seedRemoveRunner("rm-force", nil, 0)
 	beforeRuns = len(host.runs)
 	forced, err := mgr.Remove("rm-force", RemoveOptions{
@@ -2084,7 +2065,6 @@ func TestRunnerManagerRemove(t *testing.T) {
 		t.Fatal("force remove left local files behind")
 	}
 
-	// Dry-run plans deletions without touching disk.
 	dryDir := seedRemoveRunner("rm-dry", &running, 0)
 	beforeBootouts := len(host.bootouts)
 	dry, err := mgr.Remove("rm-dry", RemoveOptions{DryRun: true, TokenOptions: TokenOptions{Token: "remove-tok-dry", Getenv: envLookupNone}})
@@ -2104,7 +2084,6 @@ func TestRunnerManagerHistoryAndLogs(t *testing.T) {
 	host := newFakeHost(RunnerModeHost, "e2e", 501, home)
 	mgr, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeHost: host}, nil)
 
-	// Missing audit file yields success with zero events.
 	emptyHist, err := mgr.History(5)
 	if err != nil || !emptyHist.OK || len(emptyHist.Events) != 0 {
 		t.Fatalf("unexpected empty history: err=%v rec=%+v", err, emptyHist)
