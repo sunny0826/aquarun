@@ -129,14 +129,12 @@ Override any field via CLI flags (`--user`, `--ssh-key`, `--shared-root`, `--tim
     run: xcodebuild test -scheme MyAppUITests -destination platform=macOS
     preserve-paths: build,DerivedData
     unavailable-exit-code: "75"
-    auto-install: "false"       # optional: set "true" to auto-install on macOS when missing
-    # aquarun-version: "v0.2.2" # optional: pin release tag or "latest" when auto-install is "true"
 ```
 
 - **Cloud runners / dedicated Mac minis** (no `aquarun` installed or no local config): runs transparently in foreground (`outputs.mode == foreground`, zero overhead).
 - **Daily-driver self-hosted Mac** (`aquarun` configured & secondary session online): runs offscreen in `gui/<uid>` (`outputs.mode == offscreen`).
 - **Configured Mac after reboot** (secondary session not reconnected yet): refuses to hijack your desktop and exits with `unavailable-exit-code` (`75` by default, `outputs.mode == unavailable`) so your workflow can cleanly fall back to a cloud runner.
-- **Optional auto-install**: set `auto-install: "true"` to install a SHA-256 verified `aquarun` binary on macOS runners when missing (defaults to matching a semver action ref like `@v0.2.2`, otherwise latest release; override via `aquarun-version`).
+- **Optional auto-install** (on `@main` / releases after `v0.2.2`): set `auto-install: "true"` to install a SHA-256 verified `aquarun` binary on macOS runners when missing (defaults to matching a semver action ref, otherwise latest release; override via `aquarun-version`, e.g. `"v0.2.2"` or `"latest"`).
 
 > For fully unattended reboot-proof CI on a dedicated Mac mini, prefer single-user auto-login + an HDMI dummy plug + running `actions-runner` as a `LaunchAgent` (no second user needed).
 

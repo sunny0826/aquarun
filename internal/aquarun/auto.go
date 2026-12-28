@@ -203,13 +203,11 @@ func RunAuto(argv []string) int {
 				fgEnv[k] = ExpandHome(rawPath)
 			}
 		}
-		extraPaths := cleanExtraPaths(append(append([]string{}, cfg.ExtraPaths...), extraPathFlags...))
-		if len(extraPaths) > 0 {
-			basePath, ok := fgEnv["PATH"]
-			if !ok {
-				basePath = os.Getenv("PATH")
+		if _, explicitPath := fgEnv["PATH"]; !explicitPath {
+			extraPaths := cleanExtraPaths(append(append([]string{}, cfg.ExtraPaths...), extraPathFlags...))
+			if len(extraPaths) > 0 {
+				fgEnv["PATH"] = BuildForegroundPath(os.Getenv("PATH"), extraPaths)
 			}
-			fgEnv["PATH"] = BuildForegroundPath(basePath, extraPaths)
 		}
 		fmt.Printf("[aquarun] mode=foreground (%s)\n", decision.Reason)
 		return runForeground(cmdArgs, fgEnv)

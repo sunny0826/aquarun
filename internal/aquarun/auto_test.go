@@ -107,6 +107,23 @@ func TestRunAutoForegroundAppliesExtraPaths(t *testing.T) {
 	if err != nil || strings.TrimSpace(string(got)) != "from-dir1" {
 		t.Fatalf("expected order-tool output from-dir1, got %q err=%v", string(got), err)
 	}
+
+	// Explicit --env PATH=... takes precedence over --extra-path (matches action.yml shell & offscreen).
+	explicitDir := filepath.Join(tmp, "explicit-bin")
+	writeExecScript(t, explicitDir, "order-tool", "echo from-explicit > "+ShellQuote(outFile))
+	rc = RunAuto([]string{
+		"--config", missingCfg,
+		"--extra-path", dir1,
+		"--env", "PATH=" + explicitDir + ":/usr/bin:/bin",
+		"--", "/bin/sh", "-c", "order-tool",
+	})
+	if rc != 0 {
+		t.Fatalf("expected explicit PATH override rc=0, got %d", rc)
+	}
+	got, err = os.ReadFile(outFile)
+	if err != nil || strings.TrimSpace(string(got)) != "from-explicit" {
+		t.Fatalf("expected explicit PATH precedence from-explicit, got %q err=%v", string(got), err)
+	}
 }
 
 func extractActionRunScript(t *testing.T) string {
@@ -388,5 +405,24 @@ func TestInstallShRejectsInvalidTags(t *testing.T) {
 	badOut, badErr := badTokCmd.CombinedOutput()
 	if badErr == nil || !strings.Contains(string(badOut), "invalid characters in GitHub token") {
 		t.Fatalf("expected invalid token rejection, got err=%v out=%s", badErr, string(badOut))
+	}
+
+	// Unrelated GH_TOKEN / GITHUB_TOKEN (e.g. GHES) must not be forwarded when AQUARUN_GITHUB_TOKEN is empty.
+	_ = os.Remove(stdinLog)
+	ghesCmd := exec.Command("bash", installPath)
+	ghesCmd.Env = []string{
+		"HOME=" + filepath.Join(tmp, "home"),
+		"PATH=" + shimDir + ":/usr/bin:/bin",
+		"AQUARUN_BIN_DIR=" + filepath.Join(tmp, "bin"),
+		"AQUARUN_FORCE_DOWNLOAD=1",
+		"AQUARUN_VERSION=latest",
+		"AQUARUN_GITHUB_TOKEN=",
+		"GH_TOKEN=enterprise_secret",
+		"GITHUB_TOKEN=enterprise_secret",
+	}
+	_, _ = ghesCmd.CombinedOutput()
+	ghesStdin, _ := os.ReadFile(stdinLog)
+	if strings.Contains(string(ghesStdin), "enterprise_secret") || strings.Contains(string(ghesStdin), "Authorization:") {
+		t.Fatalf("enterprise token leaked to public api.github.com: %q", string(ghesStdin))
 	}
 }

@@ -53,7 +53,7 @@ else
   fi
   if [ -z "${TAG}" ]; then
     API_URL="https://api.github.com/repos/${REPO_SLUG}/releases/latest"
-    TOKEN="${AQUARUN_GITHUB_TOKEN:-${GH_TOKEN:-${GITHUB_TOKEN:-}}}"
+    TOKEN="${AQUARUN_GITHUB_TOKEN:-}"
     if [ -n "${TOKEN}" ]; then
       case "${TOKEN}" in
         *$'\n'*|*$'\r'*|*'"'*)
