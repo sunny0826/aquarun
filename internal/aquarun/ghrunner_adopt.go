@@ -205,13 +205,17 @@ func nextUniqueRunnerID(base string, used map[string]bool) string {
 }
 
 func buildRunnerAdoptCommand(dir, id, mode, user string) string {
-	parts := []string{"aquarun", "runner", "adopt", ShellQuote(dir), "--id", FormatShellArg(id)}
+	parts := []string{"aquarun", "runner", "adopt"}
+	if strings.TrimSpace(id) != "" {
+		parts = append(parts, "--id", FormatShellArg(id))
+	}
 	if mode == RunnerModeOffscreen {
 		parts = append(parts, "--mode", RunnerModeOffscreen)
 		if strings.TrimSpace(user) != "" {
 			parts = append(parts, "--user", FormatShellArg(user))
 		}
 	}
+	parts = append(parts, ShellQuote(dir))
 	return strings.Join(parts, " ")
 }
 

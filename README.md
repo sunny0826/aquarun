@@ -145,11 +145,11 @@ Override any field via CLI flags (`--user`, `--ssh-key`, `--shared-root`, `--tim
 ```bash
 aquarun runner plan --json                 # read-only inventory: managed runners, legacy plists, Aqua/auth readiness
 aquarun runner add --url https://github.com/org/repo --actor agent --json
-aquarun runner adopt /path/to/existing-runner --actor agent --json
+aquarun runner adopt --actor agent --json /path/to/existing-runner
 aquarun runner detach <id>                  # stop managing without deleting runner dir or _work
 aquarun runner list --discover --remote --json
 aquarun runner update --all --check
-aquarun runner clean --work --dry-run
+aquarun runner clean --all --work --dry-run
 aquarun runner doctor --json
 aquarun runner ui                           # local loopback dashboard + audit stream
 ```
