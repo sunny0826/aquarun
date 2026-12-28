@@ -798,7 +798,7 @@ func (m *RunnerManager) adoptOne(entry runnerHostEntry, opts AdoptOptions, dir s
 		ref        legacyPlistRef
 		raw        []byte
 		backupPath string
-		wasLoaded  bool
+		wasRunning bool
 	}
 	plans := make([]legacyPlan, 0, len(legacyRefs))
 	ts := m.now().Unix()
@@ -809,7 +809,7 @@ func (m *RunnerManager) adoptOne(entry runnerHostEntry, opts AdoptOptions, dir s
 		}
 		ldStatus, _ := host.LaunchctlPrint(ref.Label)
 		backupPath := filepath.Join(RunnerBackupPlistsDir(home), filepath.Base(ref.Path)+"."+strconv.FormatInt(ts, 10))
-		plans = append(plans, legacyPlan{ref: ref, raw: raw, backupPath: backupPath, wasLoaded: ldStatus.Loaded || ldStatus.Running()})
+		plans = append(plans, legacyPlan{ref: ref, raw: raw, backupPath: backupPath, wasRunning: ldStatus.Running()})
 	}
 	legacyBackupPrimary := ""
 	legacyOrigPrimary := ""
@@ -921,7 +921,7 @@ func (m *RunnerManager) adoptOne(entry runnerHostEntry, opts AdoptOptions, dir s
 			_ = host.WriteFile(removed[i].ref.Path, removed[i].raw, 0o644)
 		}
 		for i := len(stopped) - 1; i >= 0; i-- {
-			if stopped[i].wasLoaded {
+			if stopped[i].wasRunning {
 				_ = host.LaunchctlBootstrap(stopped[i].ref.Path)
 			}
 		}

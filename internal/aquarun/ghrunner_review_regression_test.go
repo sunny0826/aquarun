@@ -141,14 +141,20 @@ func TestAdoptManagesLegacyServiceMarkerAndRestoresOnDetachAndRollback(t *testin
 		t.Fatalf("rollback must re-bootstrap previously running legacy LaunchAgent, got %+v", host.launchd[legacyLabel])
 	}
 
-	// 2. Stopped legacy service must NOT be started on rollback.
-	delete(host.launchd, legacyLabel)
-	host.bootstrapped = nil
-	if _, err := mgr.Adopt(AdoptOptions{Dir: dir, ID: "svc-app"}); err == nil {
-		t.Fatal("expected adopt failure again")
-	}
-	if len(host.bootstrapped) != 0 {
-		t.Fatalf("rollback must not bootstrap originally stopped legacy service, got %v", host.bootstrapped)
+	// 2. Stopped (unloaded OR loaded-but-not-running) legacy service must NOT be started on rollback.
+	for _, stoppedState := range []LaunchdStatus{{}, {Loaded: true, State: "not running"}} {
+		if stoppedState.Loaded {
+			host.launchd[legacyLabel] = stoppedState
+		} else {
+			delete(host.launchd, legacyLabel)
+		}
+		host.bootstrapped = nil
+		if _, err := mgr.Adopt(AdoptOptions{Dir: dir, ID: "svc-app"}); err == nil {
+			t.Fatal("expected adopt failure again")
+		}
+		if len(host.bootstrapped) != 0 {
+			t.Fatalf("rollback must not bootstrap originally stopped legacy service (state=%+v), got %v", stoppedState, host.bootstrapped)
+		}
 	}
 
 	// 3. Successful adopt backs up & removes .service, preserves .path, and detach --restore-legacy restores .service.
