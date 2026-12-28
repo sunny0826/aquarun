@@ -104,7 +104,7 @@ aquarun --extra-path ~/flutter/bin -- flutter test integration_test/
 
 ```yaml
 - id: ui-e2e
-  uses: sunny0826/aquarun@v0.2.0
+  uses: sunny0826/aquarun@v0.2.2
   with:
     run: xcodebuild test -scheme MyAppUITests -destination platform=macOS
     preserve-paths: build,DerivedData
@@ -113,7 +113,8 @@ aquarun --extra-path ~/flutter/bin -- flutter test integration_test/
 
 - **云端 Runner / 专用 Mac mini**（未装 `aquarun` 或未配置）：透明直跑原命令（`outputs.mode == foreground`，零开销）；
 - **主力开发机自托管 Runner**（已配置且 `e2e` 在线）：自动切到离屏 `gui/<uid>` 跑测（`outputs.mode == offscreen`）；
-- **主力机刚重启尚未重连**（已配置但 `e2e` 离线）：绝不抢屏，返回退出码 `75`（`outputs.mode == unavailable`），方便 CI 自动回退云端 Runner。
+- **主力机刚重启尚未重连**（已配置但 `e2e` 离线）：绝不抢屏，返回退出码 `75`（`outputs.mode == unavailable`），方便 CI 自动回退云端 Runner；
+- **按需自动安装**（`@main` / `v0.2.2` 之后版本）：设置 `auto-install: "true"` 后，若 macOS Runner 尚未安装 `aquarun`，会自动下载经 SHA-256 校验的 Release 二进制（默认跟随 `@vX.Y.Z` Action tag，否则拉取最新版，可用 `aquarun-version` 指定如 `"v0.2.2"` 或 `"latest"`）。
 
 > 无人值守专用 Mac mini 仍推荐「关闭 FileVault + 单用户自动登录 + HDMI 欺骗器 + `LaunchAgent` 跑 Runner」，可实现重启 100% 自动恢复。
 

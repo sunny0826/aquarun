@@ -46,11 +46,33 @@ else
   esac
 
   TAG="${AQUARUN_VERSION:-}"
+  if [ "${TAG}" = "latest" ]; then
+    TAG=""
+  elif [ -n "${TAG}" ] && [ "${TAG#v}" = "${TAG}" ]; then
+    TAG="v${TAG}"
+  fi
   if [ -z "${TAG}" ]; then
-    TAG="$(curl -fsSL "https://api.github.com/repos/${REPO_SLUG}/releases/latest" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+    API_URL="https://api.github.com/repos/${REPO_SLUG}/releases/latest"
+    TOKEN="${AQUARUN_GITHUB_TOKEN:-}"
+    if [ -n "${TOKEN}" ]; then
+      case "${TOKEN}" in
+        *$'\n'*|*$'\r'*|*'"'*)
+          echo "ERROR: invalid characters in GitHub token" >&2
+          exit 1
+          ;;
+      esac
+      API_JSON="$(printf 'header = "Authorization: Bearer %s"\n' "${TOKEN}" | curl --proto '=https' --tlsv1.2 -fsSL -K - -H "Accept: application/vnd.github+json" "${API_URL}")"
+    else
+      API_JSON="$(curl --proto '=https' --tlsv1.2 -fsSL -H "Accept: application/vnd.github+json" "${API_URL}")"
+    fi
+    TAG="$(printf '%s\n' "${API_JSON}" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
   fi
   if [ -z "${TAG}" ]; then
     echo "ERROR: failed to resolve latest release tag from GitHub (set AQUARUN_VERSION=v0.1.0 to override)." >&2
+    exit 1
+  fi
+  if ! [[ "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$ ]]; then
+    echo "ERROR: invalid release tag: ${TAG}" >&2
     exit 1
   fi
   VER="${TAG#v}"
@@ -61,8 +83,8 @@ else
   trap 'rm -rf "${TMP_DIR}"' EXIT
 
   echo "Downloading ${ARCHIVE} (${TAG})..."
-  curl -fsSL "${BASE_URL}/${ARCHIVE}" -o "${TMP_DIR}/${ARCHIVE}"
-  curl -fsSL "${BASE_URL}/checksums.txt" -o "${TMP_DIR}/checksums.txt"
+  curl --proto '=https' --tlsv1.2 -fsSL "${BASE_URL}/${ARCHIVE}" -o "${TMP_DIR}/${ARCHIVE}"
+  curl --proto '=https' --tlsv1.2 -fsSL "${BASE_URL}/checksums.txt" -o "${TMP_DIR}/checksums.txt"
 
   EXPECTED_SHA="$(awk -v f="${ARCHIVE}" '$2 == f { print $1 }' "${TMP_DIR}/checksums.txt")"
   if [ -z "${EXPECTED_SHA}" ]; then

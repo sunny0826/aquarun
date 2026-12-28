@@ -41,6 +41,14 @@ inputs:
     description: "Set to 'true' to run in foreground if the configured offscreen session is offline (default: false)."
     required: false
     default: "false"
+  auto-install:
+    description: "Set to 'true' to automatically install aquarun on macOS runners when not already in PATH (default: false)."
+    required: false
+    default: "false"
+  aquarun-version:
+    description: "Optional aquarun release tag to install when auto-install is 'true' (e.g. 'v0.2.2' or 'latest'; defaults to matching semver action ref, else latest release)."
+    required: false
+    default: ""
   shell:
     description: "Shell binary used to run the command (default: bash)."
     required: false
@@ -68,19 +76,56 @@ runs:
         AQUARUN_ACTION_STAGE_ASSETS: ${{ inputs.stage-assets }}
         AQUARUN_ACTION_TIMEOUT: ${{ inputs.timeout }}
         AQUARUN_ACTION_FALLBACK_FG: ${{ inputs.fallback-foreground }}
+        AQUARUN_ACTION_AUTO_INSTALL: ${{ inputs.auto-install }}
+        AQUARUN_ACTION_VERSION: ${{ inputs.aquarun-version }}
+        AQUARUN_GITHUB_TOKEN: ${{ inputs.auto-install == 'true' && github.server_url == 'https://github.com' && github.token || '' }}
       run: |
         set -euo pipefail
+        _expand_home() {
+          case "$1" in
+            "~") printf '%s' "${HOME}" ;;
+            "~/"*) printf '%s/%s' "${HOME}" "${1:2}" ;;
+            *) printf '%s' "$1" ;;
+          esac
+        }
+
+        _bin_dir="${AQUARUN_BIN_DIR:-${HOME}/.local/bin}"
         export PATH="${HOME}/.local/bin:/opt/homebrew/bin:/usr/local/bin:${PATH}"
+        [ "${_bin_dir}" = "${HOME}/.local/bin" ] || export PATH="${_bin_dir}:${PATH}"
+
+        if [ "${AQUARUN_ACTION_AUTO_INSTALL:-false}" = "true" ] && [ "$(uname -s)" = "Darwin" ] && ! command -v aquarun >/dev/null 2>&1; then
+          _install_ver="${AQUARUN_ACTION_VERSION:-}"
+          _install_ver="${_install_ver#"${_install_ver%%[![:space:]]*}"}"
+          _install_ver="${_install_ver%"${_install_ver##*[![:space:]]}"}"
+          if [ -z "${_install_ver}" ] && [[ "${GITHUB_ACTION_REF:-}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$ ]]; then
+            _install_ver="${GITHUB_ACTION_REF}"
+          fi
+          echo "[aquarun-action] aquarun not found on macOS runner; auto-installing${_install_ver:+ (${_install_ver})}..."
+          AQUARUN_FORCE_DOWNLOAD=1 \
+          AQUARUN_VERSION="${_install_ver}" \
+          AQUARUN_BIN_DIR="${_bin_dir}" \
+          bash "${GITHUB_ACTION_PATH}/install.sh"
+          if [ -n "${GITHUB_PATH:-}" ]; then
+            echo "${_bin_dir}" >> "${GITHUB_PATH}"
+          fi
+        fi
+        unset AQUARUN_GITHUB_TOKEN
+
         if [ "$(uname -s)" != "Darwin" ] || ! command -v aquarun >/dev/null 2>&1; then
           echo "[aquarun-action] mode=foreground (aquarun not installed on runner)"
-          echo "mode=foreground" >> "${GITHUB_OUTPUT}"
+          [ -n "${GITHUB_OUTPUT:-}" ] && echo "mode=foreground" >> "${GITHUB_OUTPUT}"
           if [ -n "${AQUARUN_ACTION_EXTRA_PATHS}" ]; then
+            _prefix_path=""
             IFS=',' read -ra _ep <<< "${AQUARUN_ACTION_EXTRA_PATHS}"
             for p in "${_ep[@]}"; do
               p="${p#"${p%%[![:space:]]*}"}"
               p="${p%"${p##*[![:space:]]}"}"
-              [ -n "$p" ] && export PATH="${p}:${PATH}"
+              p="$(_expand_home "$p")"
+              if [ -n "$p" ]; then
+                _prefix_path="${_prefix_path:+${_prefix_path}:}${p}"
+              fi
             done
+            [ -n "${_prefix_path}" ] && export PATH="${_prefix_path}:${PATH}"
           fi
           if [ -n "${AQUARUN_ACTION_ENV_VARS}" ]; then
             IFS=',' read -ra _ev <<< "${AQUARUN_ACTION_ENV_VARS}"
@@ -91,7 +136,7 @@ runs:
                 *=*)
                   k="${item%%=*}"
                   v="${item#*=}"
-                  [ -n "$k" ] && export "${k}=${v}"
+                  [ -n "$k" ] && export -- "${k}=${v}"
                   ;;
               esac
             done
@@ -103,8 +148,8 @@ runs:
               case "$line" in
                 *=*)
                   k="${line%%=*}"
-                  v="${line#*=}"
-                  [ -n "$k" ] && [ -n "$v" ] && export "${k}=${v}"
+                  v="$(_expand_home "${line#*=}")"
+                  [ -n "$k" ] && [ -n "$v" ] && export -- "${k}=${v}"
                   ;;
               esac
             done <<< "${AQUARUN_ACTION_STAGE_ASSETS}"
@@ -158,7 +203,7 @@ runs:
             case "$line" in
               *=*)
                 k="${line%%=*}"
-                v="${line#*=}"
+                v="$(_expand_home "${line#*=}")"
                 [ -n "$k" ] && [ -n "$v" ] && [ -e "$v" ] && args+=(--stage-asset "${k}=${v}")
                 ;;
             esac
