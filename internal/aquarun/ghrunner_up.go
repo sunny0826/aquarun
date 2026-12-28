@@ -38,6 +38,14 @@ func redactURLCredentials(raw string) string {
 	return trimmed
 }
 
+func urlParseReason(err error) error {
+	var ue *url.Error
+	if errors.As(err, &ue) && ue.Err != nil {
+		return ue.Err
+	}
+	return err
+}
+
 // NormalizeRunnerTargetInput turns user-friendly GitHub runner targets (full
 // URLs, git SSH/SCP remotes, and owner/repo shorthands) into a canonical
 // GitHub web URL validated by ParseGitHubRunnerURL.
@@ -55,7 +63,7 @@ func NormalizeRunnerTargetInput(raw string) (string, error) {
 	case strings.HasPrefix(lower, "ssh://"):
 		u, err := url.Parse(s)
 		if err != nil {
-			return "", fmt.Errorf("invalid SSH GitHub URL %q: %w", redacted, err)
+			return "", fmt.Errorf("invalid SSH GitHub URL %q: %w", redacted, urlParseReason(err))
 		}
 		if u.User != nil {
 			if name := u.User.Username(); name != "" && !strings.EqualFold(name, "git") {
@@ -243,7 +251,7 @@ func (m *RunnerManager) Up(opts UpOptions) (RunnerReceipt, error) {
 	if err != nil {
 		return failRunnerReceipt(rec, err, 1)
 	}
-	matched, err := selectUpManagedRunner(views, target, explicitID, rec.Mode, strings.TrimSpace(m.FlagUser), &rec)
+	matched, err := selectUpManagedRunner(views, target, explicitID, rec.Mode, strings.TrimSpace(m.FlagUser), strings.TrimSpace(m.EnvUser), &rec)
 	if err != nil {
 		return failRunnerReceipt(rec, err, 1)
 	}
@@ -336,15 +344,28 @@ func (m *RunnerManager) upLegacyRunner(rec RunnerReceipt, target GitHubTarget, o
 		return rec, false, nil
 	}
 	var legacy []DiscoveredRunner
+	flagUser := strings.TrimSpace(m.FlagUser)
+	envUser := strings.TrimSpace(m.EnvUser)
 	for _, item := range discovered {
 		if item.AlreadyManaged || (strings.TrimSpace(m.FlagMode) != "" && item.Mode != m.FlagMode) {
 			continue
 		}
-		if flagUser := strings.TrimSpace(m.FlagUser); flagUser != "" && item.User != flagUser {
+		if flagUser != "" && item.User != flagUser {
 			continue
 		}
 		if norm, err := normalizeRunnerGitHubURL(item.GitHubURL); err == nil && strings.EqualFold(norm, target.URL) {
 			legacy = append(legacy, item)
+		}
+	}
+	if len(legacy) > 1 && flagUser == "" && envUser != "" {
+		var envMatched []DiscoveredRunner
+		for _, item := range legacy {
+			if strings.TrimSpace(item.User) == envUser {
+				envMatched = append(envMatched, item)
+			}
+		}
+		if len(envMatched) > 0 {
+			legacy = envMatched
 		}
 	}
 	if len(legacy) == 0 {

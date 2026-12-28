@@ -75,7 +75,7 @@ func ParseGitHubRunnerURL(rawURL string) (GitHubTarget, error) {
 	redacted := redactURLCredentials(rawURL)
 	u, err := url.Parse(trimmed)
 	if err != nil {
-		return GitHubTarget{}, fmt.Errorf("invalid GitHub URL %q: %w", redacted, err)
+		return GitHubTarget{}, fmt.Errorf("invalid GitHub URL %q: %w", redacted, urlParseReason(err))
 	}
 	scheme := strings.ToLower(u.Scheme)
 	if scheme != "https" && scheme != "http" {

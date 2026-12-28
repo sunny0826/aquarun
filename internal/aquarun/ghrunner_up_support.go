@@ -57,29 +57,40 @@ func normalizeRunnerGitHubURL(raw string) (string, error) {
 	return target.URL, nil
 }
 
-func selectUpManagedRunner(views []RunnerView, target GitHubTarget, explicitID, primaryMode, flagUser string, rec *RunnerReceipt) (*RunnerView, error) {
+func selectUpManagedRunner(views []RunnerView, target GitHubTarget, explicitID, primaryMode, flagUser, envUser string, rec *RunnerReceipt) (*RunnerView, error) {
 	flagUser = strings.TrimSpace(flagUser)
+	envUser = strings.TrimSpace(envUser)
 	matchesUser := func(v RunnerView) bool {
 		return flagUser == "" || strings.TrimSpace(v.User) == flagUser
 	}
 	if explicitID != "" {
+		var matched *RunnerView
 		for i := range views {
 			if views[i].ID != explicitID || !matchesUser(views[i]) {
 				continue
 			}
 			v := views[i]
-			if raw := strings.TrimSpace(v.GitHubURL); raw != "" {
-				norm, err := normalizeRunnerGitHubURL(raw)
-				if err != nil {
-					return nil, fmt.Errorf("runner id %q has invalid GitHub URL %q: %w", explicitID, redactURLCredentials(raw), err)
-				}
-				if !strings.EqualFold(norm, target.URL) {
-					return nil, fmt.Errorf("runner id %q is registered to %s, not %s; choose another --id or target", explicitID, norm, target.URL)
+			if matched == nil || (flagUser == "" && envUser != "" && strings.TrimSpace(v.User) == envUser) {
+				copyV := v
+				matched = &copyV
+				if flagUser == "" && envUser != "" && strings.TrimSpace(v.User) == envUser {
+					break
 				}
 			}
-			return &v, nil
 		}
-		return nil, nil
+		if matched == nil {
+			return nil, nil
+		}
+		if raw := strings.TrimSpace(matched.GitHubURL); raw != "" {
+			norm, err := normalizeRunnerGitHubURL(raw)
+			if err != nil {
+				return nil, fmt.Errorf("runner id %q has invalid GitHub URL %q: %w", explicitID, redactURLCredentials(raw), err)
+			}
+			if !strings.EqualFold(norm, target.URL) {
+				return nil, fmt.Errorf("runner id %q is registered to %s, not %s; choose another --id or target", explicitID, norm, target.URL)
+			}
+		}
+		return matched, nil
 	}
 	var candidates []RunnerView
 	for _, v := range views {
@@ -98,6 +109,9 @@ func selectUpManagedRunner(views []RunnerView, target GitHubTarget, explicitID, 
 	best, bestScore := 0, -1
 	for i, v := range candidates {
 		score := 0
+		if flagUser == "" && envUser != "" && strings.TrimSpace(v.User) == envUser {
+			score += 4
+		}
 		if v.Mode == primaryMode {
 			score += 2
 		}

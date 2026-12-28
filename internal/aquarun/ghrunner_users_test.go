@@ -406,3 +406,21 @@ func TestStartAndCleanAllTargetEachOffscreenUser(t *testing.T) {
 		}
 	}
 }
+
+func TestRunnerUpPrefersEnvUserAmongSameTargetRunners(t *testing.T) {
+	m, a, b := newTwoOffscreenManager(t)
+	seedFakeRunner(t, a, a.home, RunnerRecord{ID: "demo", Dir: RunnerInstallDir(a.home, "demo")}, seedRunnerOptions{
+		createDir: true, createPlist: true, dotRunner: dotRunnerFixture("demo", upTestURL),
+	})
+	seedFakeRunner(t, b, b.home, RunnerRecord{ID: "demo-2", Dir: RunnerInstallDir(b.home, "demo-2")}, seedRunnerOptions{
+		createDir: true, createPlist: true, dotRunner: dotRunnerFixture("demo-2", upTestURL),
+	})
+	m.EnvUser = b.user
+	rec, err := m.Up(UpOptions{URL: upTestURL})
+	if err != nil || !rec.OK {
+		t.Fatalf("up with EnvUser failed: err=%v rec=%+v", err, rec)
+	}
+	if rec.User != b.user || len(a.bootstrapped) != 0 || len(b.bootstrapped) != 1 {
+		t.Fatalf("expected EnvUser %s selected, got user=%s alpha=%v beta=%v", b.user, rec.User, a.bootstrapped, b.bootstrapped)
+	}
+}

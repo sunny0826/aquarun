@@ -433,3 +433,21 @@ echo '<plist version="1.0"><dict><key>IOConsoleUsers</key><array><dict><key>kCGS
 		t.Fatalf("ensureAqua progress missing from stderr: %q", stderr)
 	}
 }
+
+func TestNormalizeRunnerTargetInputRedactsParseErrorCredentials(t *testing.T) {
+	for _, raw := range []string{
+		"https://secret-token@github.com:acme/demo.git",
+		"ssh://secret-token@github.com:acme/demo.git",
+	} {
+		_, err := NormalizeRunnerTargetInput(raw)
+		if err == nil {
+			t.Fatalf("expected parse error for %q", raw)
+		}
+		if strings.Contains(err.Error(), "secret-token") {
+			t.Fatalf("parse error leaked credentials: %v", err)
+		}
+		if !strings.Contains(err.Error(), "[REDACTED]") {
+			t.Fatalf("parse error missing redaction marker: %v", err)
+		}
+	}
+}
