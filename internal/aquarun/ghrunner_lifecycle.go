@@ -33,14 +33,18 @@ type RunnerManager struct {
 	CacheDir   string
 
 	// Injectable hooks for deterministic tests.
-	HostFactory func(mode string) (RunnerHost, error)
-	Now         func() time.Time
-	Sleep       func(time.Duration)
-	Stdout      io.Writer
-	GOARCH      string
-	GOOS        string
-	PMSetFn     func() (string, error)
-	DiskFreeFn  func(path string) (uint64, error)
+	HostFactory        func(mode string) (RunnerHost, error)
+	HostFactoryForUser func(mode, user string) (RunnerHost, error)
+	Now                func() time.Time
+	Sleep              func(time.Duration)
+	Stdout             io.Writer
+	GOARCH             string
+	GOOS               string
+	PMSetFn            func() (string, error)
+	DiskFreeFn         func(path string) (uint64, error)
+	CwdFn              func() (string, error)
+	GitRemoteURLFn     func(dir, remote string) (string, error)
+	EnsureAquaFn       func(mode, user string) error
 }
 
 // NewRunnerManager builds a manager wired to real host/GitHub implementations.
@@ -80,6 +84,7 @@ type AddOptions struct {
 	Dir           string
 	SessionType   string
 	Ephemeral     bool
+	NoIsolateDirs bool
 	Replace       bool
 	DisableUpdate bool
 	ExtraPaths    []string
@@ -180,17 +185,11 @@ func (m *RunnerManager) goos() string {
 }
 
 func (m *RunnerManager) hostForMode(mode string) (RunnerHost, error) {
-	if m.HostFactory != nil {
-		return m.HostFactory(mode)
+	user := ""
+	if mode == RunnerModeOffscreen {
+		user = m.offscreenUser()
 	}
-	switch mode {
-	case RunnerModeHost:
-		return NewLocalRunnerHost(), nil
-	case RunnerModeOffscreen:
-		return NewSSHRunnerHost(m.offscreenUser(), m.sshKey())
-	default:
-		return nil, fmt.Errorf("unknown runner mode %q", mode)
-	}
+	return m.hostForTarget(mode, user)
 }
 
 func (m *RunnerManager) resolveMode() (string, error) {
@@ -211,6 +210,7 @@ func (m *RunnerManager) selectedHost() (string, RunnerHost, error) {
 
 type runnerHostEntry struct {
 	mode string
+	user string
 	host RunnerHost
 }
 
@@ -219,28 +219,69 @@ func (m *RunnerManager) collectHosts() ([]runnerHostEntry, []string, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	var modes []string
-	if strings.TrimSpace(m.FlagMode) != "" {
-		// Honor an explicit --mode strictly; never silently fall back to the other user.
-		modes = []string{primary}
-	} else {
-		modes = []string{primary}
-		offscreenWanted := HasExplicitConfig(m.ConfigPath, m.EnvUser, m.FlagUser) || primary == RunnerModeOffscreen
-		if offscreenWanted && primary != RunnerModeOffscreen {
-			modes = append(modes, RunnerModeOffscreen)
-		} else if primary == RunnerModeOffscreen {
-			modes = append(modes, RunnerModeHost)
+	type hostTarget struct{ mode, user string }
+	var targets []hostTarget
+	add := func(mode, user string) {
+		user = strings.TrimSpace(user)
+		for _, t := range targets {
+			if t.mode == mode && t.user == user {
+				return
+			}
 		}
+		targets = append(targets, hostTarget{mode: mode, user: user})
 	}
-	entries := make([]runnerHostEntry, 0, len(modes))
+	flagMode := strings.TrimSpace(m.FlagMode)
+	flagUser := strings.TrimSpace(m.FlagUser)
+	envUser := strings.TrimSpace(m.EnvUser)
+	offscreenUsers := func() []string {
+		if flagUser != "" {
+			return []string{flagUser}
+		}
+		var out []string
+		if envUser != "" {
+			out = append(out, envUser)
+		}
+		for _, u := range m.Config.AllOffscreenUsers() {
+			if u.User != "" && u.User != envUser {
+				out = append(out, u.User)
+			}
+		}
+		if len(out) == 0 {
+			if u := strings.TrimSpace(m.offscreenUser()); u != "" {
+				out = []string{u}
+			}
+		}
+		return out
+	}
+	switch {
+	case flagMode == RunnerModeHost:
+		add(RunnerModeHost, "")
+	case flagMode != "":
+		for _, u := range offscreenUsers() {
+			add(RunnerModeOffscreen, u)
+		}
+	case primary == RunnerModeHost:
+		add(RunnerModeHost, "")
+		if HasExplicitConfig(m.ConfigPath, m.EnvUser, m.FlagUser) {
+			for _, u := range offscreenUsers() {
+				add(RunnerModeOffscreen, u)
+			}
+		}
+	default:
+		for _, u := range offscreenUsers() {
+			add(RunnerModeOffscreen, u)
+		}
+		add(RunnerModeHost, "")
+	}
+	entries := make([]runnerHostEntry, 0, len(targets))
 	var warnings []string
-	for _, mode := range modes {
-		host, err := m.hostForMode(mode)
+	for _, t := range targets {
+		host, err := m.hostForTarget(t.mode, t.user)
 		if err != nil {
-			warnings = append(warnings, fmt.Sprintf("%s mode unavailable: %s", mode, firstLine(err.Error())))
+			warnings = append(warnings, fmt.Sprintf("%s mode unavailable: %s", t.mode, firstLine(err.Error())))
 			continue
 		}
-		entries = append(entries, runnerHostEntry{mode: mode, host: host})
+		entries = append(entries, runnerHostEntry{mode: t.mode, user: t.user, host: host})
 	}
 	if len(entries) == 0 {
 		return nil, warnings, fmt.Errorf("no reachable runner host: %s", strings.Join(warnings, "; "))
@@ -440,15 +481,16 @@ func (m *RunnerManager) inspectRunner(entry runnerHostEntry, record RunnerRecord
 	}
 	sessionType := normalizeRunnerSessionTypeValue(record.SessionType)
 	view := RunnerView{
-		ID:          record.ID,
-		Dir:         record.Dir,
-		Mode:        entry.mode,
-		User:        entry.host.User(),
-		SessionType: sessionType,
-		Label:       label,
-		Managed:     true,
-		Adopted:     record.Adopted,
-		Ephemeral:   record.Ephemeral,
+		ID:           record.ID,
+		Dir:          record.Dir,
+		Mode:         entry.mode,
+		User:         entry.host.User(),
+		SessionType:  sessionType,
+		Label:        label,
+		Managed:      true,
+		Adopted:      record.Adopted,
+		Ephemeral:    record.Ephemeral,
+		IsolatedDirs: !record.NoIsolateDirs,
 	}
 	dirExists, isDir, dirErr := entry.host.PathExists(record.Dir)
 	if dirErr != nil {
@@ -572,6 +614,12 @@ type locatedRunner struct {
 }
 
 func (m *RunnerManager) locateRunner(id string) (locatedRunner, []string, error) {
+	return m.locateRunnerOn(id, "", "")
+}
+
+// locateRunnerOn locates a runner by id, optionally restricted to an exact
+// (mode, host user) pair so same-named runners across users never collide.
+func (m *RunnerManager) locateRunnerOn(id, mode, user string) (locatedRunner, []string, error) {
 	if err := ValidateRunnerID(id); err != nil {
 		return locatedRunner{}, nil, err
 	}
@@ -579,7 +627,15 @@ func (m *RunnerManager) locateRunner(id string) (locatedRunner, []string, error)
 	if err != nil {
 		return locatedRunner{}, warnings, err
 	}
+	mode = strings.TrimSpace(mode)
+	user = strings.TrimSpace(user)
 	for _, entry := range entries {
+		if mode != "" && entry.mode != mode {
+			continue
+		}
+		if user != "" && strings.TrimSpace(entry.host.User()) != user {
+			continue
+		}
 		home, err := entry.host.HomeDir()
 		if err != nil {
 			warnings = append(warnings, fmt.Sprintf("%s: home directory: %s", entry.mode, firstLine(err.Error())))
@@ -902,6 +958,13 @@ func (m *RunnerManager) Add(opts AddOptions) (RunnerReceipt, error) {
 	if err := host.MkdirAll(filepath.Join(dir, "_diag"), 0o755); err != nil {
 		return abort(fmt.Errorf("create diagnostics directory: %w", err))
 	}
+	if !opts.NoIsolateDirs {
+		if err := EnsureRunnerIsolatedDirs(host, dir); err != nil {
+			return abort(fmt.Errorf("create isolated runner directories: %w", err))
+		}
+		changes = append(changes, RunnerChange{Kind: "dir", Action: "create", Target: RunnerIsolatedRootDir(dir), Summary: "Created isolated tmp/cache directories (0700)"})
+	}
+	effectiveEnv := BuildRunnerIsolatedEnv(dir, opts.Env, opts.NoIsolateDirs)
 	if err := host.ExtractTarGz(tarBytes, dir); err != nil {
 		return abort(fmt.Errorf("extract actions/runner archive: %w", err))
 	}
@@ -940,7 +1003,7 @@ func (m *RunnerManager) Add(opts AddOptions) (RunnerReceipt, error) {
 	if raw, err := host.ReadFile(filepath.Join(dir, ".env")); err == nil {
 		existingEnv = string(raw)
 	}
-	mergedEnv := MergeDotEnv(existingEnv, opts.Env)
+	mergedEnv := MergeDotEnv(existingEnv, effectiveEnv)
 	if err := host.WriteFile(filepath.Join(dir, ".env"), []byte(mergedEnv), 0o600); err != nil {
 		return abort(fmt.Errorf("write .env: %w", err))
 	}
@@ -959,7 +1022,7 @@ func (m *RunnerManager) Add(opts AddOptions) (RunnerReceipt, error) {
 		HomeDir:     home,
 		SessionType: sessionType,
 		ExtraPaths:  opts.ExtraPaths,
-		Env:         opts.Env,
+		Env:         effectiveEnv,
 		LogPath:     filepath.Join(dir, "_diag", "aquarun-launchd.log"),
 	})
 	if err := host.WriteFile(plistPath, plistBytes, 0o644); err != nil {
@@ -968,16 +1031,17 @@ func (m *RunnerManager) Add(opts AddOptions) (RunnerReceipt, error) {
 	changes = append(changes, RunnerChange{Kind: "plist", Action: "write", Target: plistPath, Summary: fmt.Sprintf("Wrote LaunchAgent plist (%s, Interactive)", sessionType)})
 
 	record := RunnerRecord{
-		ID:          id,
-		Dir:         dir,
-		Mode:        mode,
-		User:        host.User(),
-		SessionType: sessionType,
-		Label:       label,
-		ExtraPaths:  cleanExtraPaths(opts.ExtraPaths),
-		Env:         opts.Env,
-		Ephemeral:   opts.Ephemeral,
-		CreatedAt:   m.now().UTC().Format(time.RFC3339),
+		ID:            id,
+		Dir:           dir,
+		Mode:          mode,
+		User:          host.User(),
+		SessionType:   sessionType,
+		Label:         label,
+		ExtraPaths:    cleanExtraPaths(opts.ExtraPaths),
+		Env:           opts.Env,
+		Ephemeral:     opts.Ephemeral,
+		NoIsolateDirs: opts.NoIsolateDirs,
+		CreatedAt:     m.now().UTC().Format(time.RFC3339),
 	}
 	if err := WriteRunnerRecord(host, home, record); err != nil {
 		return abort(fmt.Errorf("write runner descriptor: %w", err))
@@ -1020,6 +1084,7 @@ func (m *RunnerManager) Add(opts AddOptions) (RunnerReceipt, error) {
 		Status:   rec.Status,
 		Message:  rec.Summary,
 	})
+	m.rememberOffscreenUser(&rec, mode, host.User())
 	return rec, nil
 }
 
@@ -1168,7 +1233,7 @@ func (m *RunnerManager) fillLocatedReceipt(rec *RunnerReceipt, loc locatedRunner
 	rec.Warnings = append(rec.Warnings, warnings...)
 }
 
-func (m *RunnerManager) forEachRunner(rec RunnerReceipt, fn func(id string) (RunnerReceipt, error)) (RunnerReceipt, error) {
+func (m *RunnerManager) forEachRunner(rec RunnerReceipt, fn func(mode, user, id string) (RunnerReceipt, error)) (RunnerReceipt, error) {
 	views, warnings, err := m.scanRunners(false)
 	rec.Warnings = append(rec.Warnings, warnings...)
 	if err != nil {
@@ -1184,7 +1249,7 @@ func (m *RunnerManager) forEachRunner(rec RunnerReceipt, fn func(id string) (Run
 	exitCode := 0
 	var errs []string
 	for _, view := range views {
-		sub, subErr := fn(view.ID)
+		sub, subErr := fn(view.Mode, view.User, view.ID)
 		rec.Changes = append(rec.Changes, sub.Changes...)
 		rec.PlannedChanges = append(rec.PlannedChanges, sub.PlannedChanges...)
 		rec.NextActions = append(rec.NextActions, sub.NextActions...)
@@ -1224,8 +1289,8 @@ func (m *RunnerManager) forEachRunner(rec RunnerReceipt, fn func(id string) (Run
 // Start bootstraps or kickstarts one runner, or all managed runners when all is true.
 func (m *RunnerManager) Start(id string, all bool, dryRun bool) (RunnerReceipt, error) {
 	if all {
-		return m.forEachRunner(RunnerReceipt{Action: "start", DryRun: dryRun, Actor: m.actor()}, func(rid string) (RunnerReceipt, error) {
-			return m.startOne(rid, dryRun)
+		return m.forEachRunner(RunnerReceipt{Action: "start", DryRun: dryRun, Actor: m.actor()}, func(mode, user, rid string) (RunnerReceipt, error) {
+			return m.startRunnerOn(rid, mode, user, dryRun)
 		})
 	}
 	id = strings.TrimSpace(id)
@@ -1236,8 +1301,12 @@ func (m *RunnerManager) Start(id string, all bool, dryRun bool) (RunnerReceipt, 
 }
 
 func (m *RunnerManager) startOne(id string, dryRun bool) (RunnerReceipt, error) {
+	return m.startRunnerOn(id, "", "", dryRun)
+}
+
+func (m *RunnerManager) startRunnerOn(id, mode, user string, dryRun bool) (RunnerReceipt, error) {
 	rec := RunnerReceipt{Action: "start", DryRun: dryRun, Actor: m.actor(), RunnerID: id}
-	loc, warnings, err := m.locateRunner(id)
+	loc, warnings, err := m.locateRunnerOn(id, mode, user)
 	if err != nil {
 		rec.Warnings = append(rec.Warnings, warnings...)
 		return failRunnerReceipt(rec, err, 1)
@@ -1304,6 +1373,11 @@ func (m *RunnerManager) startOne(id string, dryRun bool) (RunnerReceipt, error) 
 		rec.Summary = fmt.Sprintf("dry-run: would %s runner %q", action, id)
 		return rec, nil
 	}
+	if !loc.record.NoIsolateDirs {
+		if err := EnsureRunnerIsolatedDirs(loc.entry.host, loc.record.Dir); err != nil {
+			return m.failWithEvent(rec, err, 1)
+		}
+	}
 	var change RunnerChange
 	if status.Loaded {
 		if err := loc.entry.host.LaunchctlKickstart(label); err != nil {
@@ -1332,8 +1406,8 @@ func (m *RunnerManager) startOne(id string, dryRun bool) (RunnerReceipt, error) 
 // are protected by exit code 3 unless --wait or --force is used.
 func (m *RunnerManager) Stop(id string, all bool, waitSec int, force bool, dryRun bool) (RunnerReceipt, error) {
 	if all {
-		return m.forEachRunner(RunnerReceipt{Action: "stop", DryRun: dryRun, Actor: m.actor()}, func(rid string) (RunnerReceipt, error) {
-			return m.stopOne(rid, waitSec, force, dryRun)
+		return m.forEachRunner(RunnerReceipt{Action: "stop", DryRun: dryRun, Actor: m.actor()}, func(mode, user, rid string) (RunnerReceipt, error) {
+			return m.stopRunnerOn(rid, mode, user, waitSec, force, dryRun)
 		})
 	}
 	id = strings.TrimSpace(id)
@@ -1344,8 +1418,12 @@ func (m *RunnerManager) Stop(id string, all bool, waitSec int, force bool, dryRu
 }
 
 func (m *RunnerManager) stopOne(id string, waitSec int, force, dryRun bool) (RunnerReceipt, error) {
+	return m.stopRunnerOn(id, "", "", waitSec, force, dryRun)
+}
+
+func (m *RunnerManager) stopRunnerOn(id, mode, user string, waitSec int, force, dryRun bool) (RunnerReceipt, error) {
 	rec := RunnerReceipt{Action: "stop", DryRun: dryRun, Actor: m.actor(), RunnerID: id}
-	loc, warnings, err := m.locateRunner(id)
+	loc, warnings, err := m.locateRunnerOn(id, mode, user)
 	if err != nil {
 		rec.Warnings = append(rec.Warnings, warnings...)
 		return failRunnerReceipt(rec, err, 1)
@@ -1409,7 +1487,20 @@ func (m *RunnerManager) stopOne(id string, waitSec int, force, dryRun bool) (Run
 		Summary: "Booted out LaunchAgent",
 	}}
 	rec.RollbackCommand = "aquarun runner start --id " + FormatShellArg(id)
-	after, afterErr := loc.entry.host.LaunchctlPrint(label)
+	var (
+		after    LaunchdStatus
+		afterErr error
+	)
+	const stopWaitAttempts = 25
+	for attempt := 0; attempt < stopWaitAttempts; attempt++ {
+		after, afterErr = loc.entry.host.LaunchctlPrint(label)
+		if !after.Running() {
+			break
+		}
+		if attempt < stopWaitAttempts-1 {
+			m.sleep(200 * time.Millisecond)
+		}
+	}
 	if afterErr != nil {
 		rec.Warnings = append(rec.Warnings, fmt.Sprintf("launchctl print after stop: %s", firstLine(afterErr.Error())))
 	}
@@ -1429,8 +1520,8 @@ func (m *RunnerManager) stopOne(id string, waitSec int, force, dryRun bool) (Run
 // Restart re-renders the LaunchAgent plist (refreshing PATH/env) and restarts the runner.
 func (m *RunnerManager) Restart(id string, all bool, waitSec int, force bool, dryRun bool) (RunnerReceipt, error) {
 	if all {
-		return m.forEachRunner(RunnerReceipt{Action: "restart", DryRun: dryRun, Actor: m.actor()}, func(rid string) (RunnerReceipt, error) {
-			return m.restartOne(rid, waitSec, force, dryRun)
+		return m.forEachRunner(RunnerReceipt{Action: "restart", DryRun: dryRun, Actor: m.actor()}, func(mode, user, rid string) (RunnerReceipt, error) {
+			return m.restartRunnerOn(rid, mode, user, waitSec, force, dryRun)
 		})
 	}
 	id = strings.TrimSpace(id)
@@ -1441,8 +1532,12 @@ func (m *RunnerManager) Restart(id string, all bool, waitSec int, force bool, dr
 }
 
 func (m *RunnerManager) restartOne(id string, waitSec int, force, dryRun bool) (RunnerReceipt, error) {
+	return m.restartRunnerOn(id, "", "", waitSec, force, dryRun)
+}
+
+func (m *RunnerManager) restartRunnerOn(id, mode, user string, waitSec int, force, dryRun bool) (RunnerReceipt, error) {
 	rec := RunnerReceipt{Action: "restart", DryRun: dryRun, Actor: m.actor(), RunnerID: id}
-	loc, warnings, err := m.locateRunner(id)
+	loc, warnings, err := m.locateRunnerOn(id, mode, user)
 	if err != nil {
 		rec.Warnings = append(rec.Warnings, warnings...)
 		return failRunnerReceipt(rec, err, 1)
@@ -1479,6 +1574,7 @@ func (m *RunnerManager) restartOne(id string, waitSec int, force, dryRun bool) (
 		rec.Warnings = append(rec.Warnings, fmt.Sprintf("forcing restart while Runner.Worker pid=%d is active", workerPID))
 	}
 	sessionType := normalizeRunnerSessionTypeValue(loc.record.SessionType)
+	effectiveEnv := BuildRunnerIsolatedEnv(loc.record.Dir, loc.record.Env, loc.record.NoIsolateDirs)
 	plistBytes := BuildRunnerLaunchAgentPlist(RunnerPlistSpec{
 		ID:          id,
 		Label:       label,
@@ -1486,7 +1582,7 @@ func (m *RunnerManager) restartOne(id string, waitSec int, force, dryRun bool) (
 		HomeDir:     loc.home,
 		SessionType: sessionType,
 		ExtraPaths:  loc.record.ExtraPaths,
-		Env:         loc.record.Env,
+		Env:         effectiveEnv,
 		LogPath:     filepath.Join(loc.record.Dir, "_diag", "aquarun-launchd.log"),
 	})
 	bootstrap := sessionType == RunnerSessionBackground || loc.aquaReady
@@ -1511,6 +1607,11 @@ func (m *RunnerManager) restartOne(id string, waitSec int, force, dryRun bool) (
 	}
 
 	changes := make([]RunnerChange, 0, 4)
+	if !loc.record.NoIsolateDirs {
+		if err := EnsureRunnerIsolatedDirs(loc.entry.host, loc.record.Dir); err != nil {
+			return m.failWithEvent(rec, err, 1)
+		}
+	}
 	if err := loc.entry.host.MkdirAll(filepath.Dir(plistPath), 0o755); err != nil {
 		return m.failWithEvent(rec, fmt.Errorf("create LaunchAgents directory: %w", err), 1)
 	}

@@ -1431,8 +1431,11 @@ func TestRunnerManagerAddDryRunAndSuccess(t *testing.T) {
 			t.Fatalf("unexpected .path content %q: missing %q", dotPath, want)
 		}
 	}
-	if string(host.files[filepath.Join(dir, ".env")]) != "FOO=bar\n" {
-		t.Fatalf("unexpected .env content: %q", string(host.files[filepath.Join(dir, ".env")]))
+	envContent := string(host.files[filepath.Join(dir, ".env")])
+	for _, want := range []string{"FOO=bar", "TMPDIR=" + RunnerIsolatedTmpDir(dir), "RUNNER_TEMP=" + RunnerIsolatedTmpDir(dir), "XDG_CACHE_HOME=" + RunnerIsolatedCacheDir(dir)} {
+		if !strings.Contains(envContent, want) {
+			t.Fatalf("unexpected .env content %q: missing %q", envContent, want)
+		}
 	}
 	if host.perms[filepath.Join(dir, ".env")] != 0o600 {
 		t.Fatalf(".env perm=%o, want 0600", host.perms[filepath.Join(dir, ".env")])

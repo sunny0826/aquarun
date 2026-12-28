@@ -141,6 +141,7 @@ func RunAuto(argv []string) int {
 		flagFallbackFG      = fs.Bool("fallback-foreground", false, "Allow running in foreground when offscreen session is offline")
 		flagNoSync          = fs.Bool("no-sync", false, "Skip workspace rsync and run inside /tmp")
 		flagNoMise          = fs.Bool("no-mise", false, "Skip automatic mise trust/install")
+		flagNoGUILock       = fs.Bool("no-gui-lock", envBool("AQUARUN_NO_GUI_LOCK"), "Skip the per-user GUI session lock")
 		preserveFlags       stringList
 		syncBackFlags       stringList
 		excludeFlags        stringList
@@ -230,6 +231,7 @@ func RunAuto(argv []string) int {
 		if *flagNoMise {
 			forward = append(forward, "--no-mise")
 		}
+		forward = append(forward, fmt.Sprintf("--no-gui-lock=%t", *flagNoGUILock))
 		for _, p := range preserveFlags {
 			forward = append(forward, "--preserve-path", p)
 		}

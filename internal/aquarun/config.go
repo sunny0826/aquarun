@@ -30,14 +30,20 @@ var standardHomeToolDirs = []string{
 	"bin",
 }
 
+type OffscreenUserConfig struct {
+	User   string `json:"user"`
+	SSHKey string `json:"ssh_key,omitempty"`
+}
+
 type Config struct {
-	User          string   `json:"user"`
-	SSHKey        string   `json:"ssh_key,omitempty"`
-	SharedRoot    string   `json:"shared_root"`
-	Timeout       int      `json:"timeout"`
-	PreservePaths []string `json:"preserve_paths,omitempty"`
-	Excludes      []string `json:"excludes,omitempty"`
-	ExtraPaths    []string `json:"extra_paths,omitempty"`
+	User           string                `json:"user"`
+	SSHKey         string                `json:"ssh_key,omitempty"`
+	SharedRoot     string                `json:"shared_root"`
+	Timeout        int                   `json:"timeout"`
+	OffscreenUsers []OffscreenUserConfig `json:"offscreen_users,omitempty"`
+	PreservePaths  []string              `json:"preserve_paths,omitempty"`
+	Excludes       []string              `json:"excludes,omitempty"`
+	ExtraPaths     []string              `json:"extra_paths,omitempty"`
 }
 
 func DefaultConfigPath() string {
@@ -114,6 +120,7 @@ func LoadConfig(path string) Config {
 	cfg.PreservePaths = cleanRelPaths(parsed.PreservePaths)
 	cfg.Excludes = cleanRelPaths(parsed.Excludes)
 	cfg.ExtraPaths = cleanExtraPaths(parsed.ExtraPaths)
+	cfg.OffscreenUsers = cleanOffscreenUsers(parsed.OffscreenUsers)
 	return cfg
 }
 

@@ -124,7 +124,7 @@ func (m *RunnerManager) updateAll(opts UpdateOptions) (RunnerReceipt, error) {
 	anyAvailable := false
 	var errs []string
 	for _, view := range views {
-		sub, subErr := m.updateOne(view.ID, opts)
+		sub, subErr := m.updateRunnerOn(view.ID, view.Mode, view.User, opts)
 		rec.Changes = append(rec.Changes, sub.Changes...)
 		rec.PlannedChanges = append(rec.PlannedChanges, sub.PlannedChanges...)
 		rec.NextActions = append(rec.NextActions, sub.NextActions...)
@@ -180,8 +180,12 @@ func (m *RunnerManager) updateAll(opts UpdateOptions) (RunnerReceipt, error) {
 }
 
 func (m *RunnerManager) updateOne(id string, opts UpdateOptions) (RunnerReceipt, error) {
+	return m.updateRunnerOn(id, "", "", opts)
+}
+
+func (m *RunnerManager) updateRunnerOn(id, mode, user string, opts UpdateOptions) (RunnerReceipt, error) {
 	rec := RunnerReceipt{Action: "update", DryRun: opts.DryRun, Actor: m.actor(), RunnerID: id}
-	loc, warnings, err := m.locateRunner(id)
+	loc, warnings, err := m.locateRunnerOn(id, mode, user)
 	if err != nil {
 		rec.Warnings = append(rec.Warnings, warnings...)
 		return failRunnerReceipt(rec, err, 1)
@@ -297,6 +301,12 @@ func (m *RunnerManager) updateOne(id string, opts UpdateOptions) (RunnerReceipt,
 	}
 
 	changes := make([]RunnerChange, 0, 8)
+	if !loc.record.NoIsolateDirs {
+		if err := EnsureRunnerIsolatedDirs(loc.entry.host, loc.record.Dir); err != nil {
+			return m.failWithEvent(rec, fmt.Errorf("create isolated runner directories: %w", err), 1)
+		}
+		changes = append(changes, RunnerChange{Kind: "dir", Action: "create", Target: RunnerIsolatedRootDir(loc.record.Dir), Summary: "Ensured isolated tmp/cache directories (0700)"})
+	}
 	if err := loc.entry.host.LaunchctlBootout(label, plistPath); err != nil {
 		return m.failWithEvent(rec, err, 1)
 	}
@@ -331,7 +341,7 @@ func (m *RunnerManager) updateOne(id string, opts UpdateOptions) (RunnerReceipt,
 		HomeDir:     loc.home,
 		SessionType: sessionType,
 		ExtraPaths:  loc.record.ExtraPaths,
-		Env:         loc.record.Env,
+		Env:         BuildRunnerIsolatedEnv(loc.record.Dir, loc.record.Env, loc.record.NoIsolateDirs),
 		LogPath:     filepath.Join(loc.record.Dir, "_diag", "aquarun-launchd.log"),
 	})
 	if err := loc.entry.host.WriteFile(plistPath, plistBytes, 0o644); err != nil {
@@ -455,7 +465,7 @@ func (m *RunnerManager) Clean(opts CleanOptions) (RunnerReceipt, error) {
 			return rec, err
 		}
 		for _, view := range views {
-			sub, subErr := m.cleanOne(view.ID, opts)
+			sub, subErr := m.cleanRunnerOn(view.ID, view.Mode, view.User, opts)
 			merge(sub, subErr)
 		}
 		if len(views) == 0 && !opts.Cache {
@@ -500,8 +510,12 @@ func (m *RunnerManager) Clean(opts CleanOptions) (RunnerReceipt, error) {
 }
 
 func (m *RunnerManager) cleanOne(id string, opts CleanOptions) (RunnerReceipt, error) {
+	return m.cleanRunnerOn(id, "", "", opts)
+}
+
+func (m *RunnerManager) cleanRunnerOn(id, mode, user string, opts CleanOptions) (RunnerReceipt, error) {
 	rec := RunnerReceipt{Action: "clean", DryRun: opts.DryRun, Actor: m.actor(), RunnerID: id}
-	loc, warnings, err := m.locateRunner(id)
+	loc, warnings, err := m.locateRunnerOn(id, mode, user)
 	if err != nil {
 		rec.Warnings = append(rec.Warnings, warnings...)
 		return failRunnerReceipt(rec, err, 1)
@@ -582,6 +596,16 @@ func (m *RunnerManager) cleanOne(id string, opts CleanOptions) (RunnerReceipt, e
 				summary: fmt.Sprintf("Delete _work directory (%d bytes)", size),
 			})
 		}
+		isoTmp := RunnerIsolatedTmpDir(loc.record.Dir)
+		if exists, isDir, statErr := loc.entry.host.PathExists(isoTmp); statErr == nil && exists && isDir {
+			size := loc.entry.host.DirSizeBytes(isoTmp)
+			targets = append(targets, cleanTarget{
+				kind:    "isolated_tmp",
+				path:    isoTmp,
+				size:    size,
+				summary: fmt.Sprintf("Delete isolated tmp directory (%d bytes)", size),
+			})
+		}
 	}
 	var total int64
 	for _, t := range targets {
@@ -606,9 +630,10 @@ func (m *RunnerManager) cleanOne(id string, opts CleanOptions) (RunnerReceipt, e
 	}
 
 	changes := make([]RunnerChange, 0, len(targets))
+	removedIsolatedTmp := false
 	for _, t := range targets {
 		var removeErr error
-		if t.kind == "work" {
+		if t.kind == "work" || t.kind == "isolated_tmp" {
 			removeErr = loc.entry.host.RemoveAll(t.path)
 		} else {
 			removeErr = loc.entry.host.Remove(t.path)
@@ -617,7 +642,20 @@ func (m *RunnerManager) cleanOne(id string, opts CleanOptions) (RunnerReceipt, e
 			rec.Changes = changes
 			return m.failWithEvent(rec, fmt.Errorf("remove %s: %w", t.path, removeErr), 1)
 		}
+		if t.kind == "isolated_tmp" {
+			removedIsolatedTmp = true
+		}
 		changes = append(changes, RunnerChange{Kind: t.kind, Action: "delete", Target: t.path, Summary: t.summary})
+	}
+	if opts.Work && !loc.record.NoIsolateDirs {
+		tmpDir := RunnerIsolatedTmpDir(loc.record.Dir)
+		if err := loc.entry.host.MkdirAll(tmpDir, 0o700); err != nil {
+			rec.Changes = changes
+			return m.failWithEvent(rec, fmt.Errorf("recreate isolated tmp directory %s: %w", tmpDir, err), 1)
+		}
+		if removedIsolatedTmp {
+			changes = append(changes, RunnerChange{Kind: "isolated_tmp", Action: "create", Target: tmpDir, Summary: "Recreated empty isolated tmp directory"})
+		}
 	}
 	rec.Changes = changes
 	rec.OK = true

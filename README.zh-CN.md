@@ -123,6 +123,9 @@ aquarun --extra-path ~/flutter/bin -- flutter test integration_test/
 `aquarun` 同样提供单二进制管理本机自托管 GitHub Actions Runner：
 
 ```bash
+aquarun runner up                            # 在项目目录一键幂等拉起（自动从 git origin 推导仓库）
+aquarun runner up owner/repo --actor agent --json
+aquarun runner up https://github.com/org/repo --wait-online 30
 aquarun runner plan --json                 # 只读盘点：受管 runner、未纳管旧 plist、Aqua/GitHub 鉴权现状
 aquarun runner add --url https://github.com/org/repo --actor agent --json
 aquarun runner adopt --actor agent --json /path/to/existing-runner
@@ -130,11 +133,17 @@ aquarun runner detach <id>                  # 解除托管，保留 GitHub 注�
 aquarun runner list --discover --remote --json
 aquarun runner update --all --check
 aquarun runner clean --all --work --dry-run
+aquarun config add-user e2e2 --ssh-key ~/.ssh/id_e2e2   # 绑定多个离屏用户
+aquarun runner up --mode offscreen --user e2e2           # 在指定离屏用户上拉起 runner
 aquarun runner doctor --json
 aquarun runner ui                           # 本机回环看板 + 操作审计流
 ```
 
+- **一键幂等拉起**：`aquarun runner up` 在项目目录零参数即可从 git `origin` 推导目标仓库，也可传 `owner/repo` 或完整 URL；已运行受管 runner 直接复用，已停止则自动启动，发现唯一同仓库旧 runner 原地无损接管，否则自动下载校验并注册。支持 `--dry-run`、`--no-adopt`、`--no-connect`、`--wait-online <sec>`。
 - **自动 `offscreen` / `host` 模式**：配置了离屏第二用户时默认托管到该用户，否则默认当前用户；可用 `--mode host|offscreen` 显式覆盖。
+- **自动目录隔离**：每个 runner 默认使用 `<runnerDir>/_aquarun/{tmp,cache}` 隔离 `TMPDIR` / `RUNNER_TEMP` / `XDG_CACHE_HOME`，不覆盖用户已显式设置的非空值；`--no-isolate-dirs` 可关闭，`clean --work` 仅清理隔离 `tmp`。
+- **GUI 串行锁**：`aquarun` 在离屏 Aqua 会话执行命令前按用户加跨进程锁（`<shared_root>/locks/gui-<uid>.lock`，进程崩溃自动释放）；可用 `--no-gui-lock` 或 `AQUARUN_NO_GUI_LOCK=1` 跳过。
+- **多离屏用户绑定**：`aquarun config add-user <user> [--ssh-key <path>]` / `remove-user <user>` 维护 `offscreen_users`；`runner up --mode offscreen --user <user>` 只匹配该用户的受管 runner，并在 runner ID 冲突时自动顺延（如 `repo-2`）。
 - **Agent 友好**：`plan --json` 全程只读；写操作支持 `--actor agent`，回执包含变更、警告、下一步建议与回滚命令，并写入本地审计流（`history` 可查）。
 - **已有 Runner 无损接管**：`discover`/`adopt` 原地接管旧 `actions.runner.*` LaunchAgent，不重新注册、不跨用户 `chown`；`detach` 不执行 `config.sh remove`、不删除 `_work`。
 - **轻量可视化看板**：`aquarun runner ui` 仅监听 `127.0.0.1` 并带会话令牌，实时展示状态、日志、旧 plist 冲突、体检建议与 Agent/CLI/UI 审计记录（支持 `--read-only --no-open`）。

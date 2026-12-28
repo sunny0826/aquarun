@@ -269,6 +269,7 @@ type RunnerRecord struct {
 	ExtraPaths          []string          `json:"extra_paths,omitempty"`
 	Env                 map[string]string `json:"env,omitempty"`
 	Ephemeral           bool              `json:"ephemeral,omitempty"`
+	NoIsolateDirs       bool              `json:"no_isolate_dirs,omitempty"`
 	CreatedAt           string            `json:"created_at"`
 }
 
@@ -527,6 +528,7 @@ type RunnerView struct {
 	Managed          bool     `json:"managed"`
 	Adopted          bool     `json:"adopted,omitempty"`
 	Ephemeral        bool     `json:"ephemeral,omitempty"`
+	IsolatedDirs     bool     `json:"isolated_dirs,omitempty"`
 	DirExists        bool     `json:"dir_exists"`
 	PlistExists      bool     `json:"plist_exists"`
 	AgentName        string   `json:"agent_name,omitempty"`
@@ -582,12 +584,15 @@ type RunnerReceipt struct {
 	WorkerPID        int                `json:"worker_pid,omitempty"`
 }
 
-// sortRunnerViews orders runner views deterministically by id then mode.
+// sortRunnerViews orders runner views deterministically by id, mode, then user.
 func sortRunnerViews(views []RunnerView) {
 	sort.Slice(views, func(i, j int) bool {
 		if views[i].ID != views[j].ID {
 			return views[i].ID < views[j].ID
 		}
-		return views[i].Mode < views[j].Mode
+		if views[i].Mode != views[j].Mode {
+			return views[i].Mode < views[j].Mode
+		}
+		return views[i].User < views[j].User
 	})
 }
