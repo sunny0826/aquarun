@@ -268,3 +268,46 @@ func MergeDotEnv(existing string, additions map[string]string) string {
 	}
 	return strings.Join(lines, "\n") + "\n"
 }
+
+// MergeRunnerDotPath builds the colon-separated PATH written to `<runnerDir>/.path`
+// (which actions/runner's runsvc.sh exports directly as PATH). It puts explicit
+// extraPaths first, preserves existing .path entries, and ensures standard
+// toolchain and system PATH directories remain present.
+func MergeRunnerDotPath(existing, home string, extraPaths []string) string {
+	var dirs []string
+	seen := map[string]struct{}{}
+	add := func(raw string) {
+		p := strings.TrimSpace(raw)
+		if p == "" {
+			return
+		}
+		if p == "~" && home != "" {
+			p = home
+		} else if strings.HasPrefix(p, "~/") && home != "" {
+			p = filepath.Join(home, p[2:])
+		}
+		if _, ok := seen[p]; ok {
+			return
+		}
+		seen[p] = struct{}{}
+		dirs = append(dirs, p)
+	}
+	for _, extra := range extraPaths {
+		add(extra)
+	}
+	cleanExisting := strings.TrimPrefix(existing, "\ufeff")
+	cleanExisting = strings.ReplaceAll(cleanExisting, "\r", "")
+	for _, line := range strings.Split(cleanExisting, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		for _, entry := range filepath.SplitList(line) {
+			add(entry)
+		}
+	}
+	for _, entry := range filepath.SplitList(BuildExecPath(home, extraPaths)) {
+		add(entry)
+	}
+	return strings.Join(dirs, string(os.PathListSeparator))
+}

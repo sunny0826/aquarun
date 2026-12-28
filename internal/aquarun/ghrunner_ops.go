@@ -289,6 +289,13 @@ func (m *RunnerManager) updateOne(id string, opts UpdateOptions) (RunnerReceipt,
 		return m.failWithEvent(rec, fmt.Errorf("download actions/runner: %w", err), 1)
 	}
 
+	// Re-check busy status right before bootout in case a job started while downloading.
+	if !opts.Force {
+		if workerPID, busy := m.waitForWorkerIdle(loc.entry.host, loc.record.Dir, opts.WaitSec); busy {
+			return m.busyFailure(rec, id, loc, workerPID)
+		}
+	}
+
 	changes := make([]RunnerChange, 0, 8)
 	if err := loc.entry.host.LaunchctlBootout(label, plistPath); err != nil {
 		return m.failWithEvent(rec, err, 1)

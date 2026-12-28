@@ -1375,14 +1375,15 @@ func TestRunnerManagerAddDryRunAndSuccess(t *testing.T) {
 		"--work _work",
 		"--replace",
 		"--disableupdate",
-		`--token "$tok"`,
+		"ACTIONS_RUNNER_INPUT_TOKEN",
+		"./config.sh",
 	} {
 		if !strings.Contains(cmd, want) {
 			t.Fatalf("config.sh command missing %q: %s", want, cmd)
 		}
 	}
-	if !strings.Contains(cmd, "IFS= read -r tok") {
-		t.Fatalf("config.sh command must read token from stdin: %s", cmd)
+	if !strings.Contains(cmd, "IFS= read -r ACTIONS_RUNNER_INPUT_TOKEN") || strings.Contains(cmd, "--token") {
+		t.Fatalf("config.sh command must pass token via ACTIONS_RUNNER_INPUT_TOKEN env: %s", cmd)
 	}
 	if strings.Contains(cmd, "reg-token-xyz") {
 		t.Fatalf("token leaked into outer shell command: %s", cmd)
@@ -1424,8 +1425,11 @@ func TestRunnerManagerAddDryRunAndSuccess(t *testing.T) {
 	if record.CreatedAt != "2026-01-02T03:04:05Z" {
 		t.Fatalf("unexpected CreatedAt %q", record.CreatedAt)
 	}
-	if string(host.files[filepath.Join(dir, ".path")]) != dir+"\n" {
-		t.Fatalf("unexpected .path content: %q", string(host.files[filepath.Join(dir, ".path")]))
+	dotPath := string(host.files[filepath.Join(dir, ".path")])
+	for _, want := range []string{"/opt/custom/bin", "/usr/bin", "/bin"} {
+		if !strings.Contains(dotPath, want) {
+			t.Fatalf("unexpected .path content %q: missing %q", dotPath, want)
+		}
 	}
 	if string(host.files[filepath.Join(dir, ".env")]) != "FOO=bar\n" {
 		t.Fatalf("unexpected .env content: %q", string(host.files[filepath.Join(dir, ".env")]))
@@ -1743,7 +1747,6 @@ func TestRunnerManagerListAndStatus(t *testing.T) {
 	}
 	mgr, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeHost: host, RunnerModeOffscreen: off}, nil)
 	mgr.ConfigPath = cfgPath
-	mgr.FlagMode = RunnerModeHost
 
 	rec, err := mgr.List(ListOptions{})
 	if err != nil || !rec.OK || rec.ExitCode != 0 {
@@ -1789,7 +1792,6 @@ func TestRunnerManagerListAndStatus(t *testing.T) {
 	// A broken offscreen host degrades to warnings instead of failing list.
 	brokenMgr, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeHost: host}, nil)
 	brokenMgr.ConfigPath = cfgPath
-	brokenMgr.FlagMode = RunnerModeHost
 	broken, err := brokenMgr.List()
 	if err != nil || !broken.OK || len(broken.Runners) != 2 {
 		t.Fatalf("expected degraded list from host only: err=%v rec=%+v", err, broken)
@@ -2035,8 +2037,8 @@ func TestRunnerManagerRemove(t *testing.T) {
 	if strings.Contains(removeCall.Cmd, "remove-tok-123") {
 		t.Fatalf("remove token leaked into shell command: %s", removeCall.Cmd)
 	}
-	if !strings.Contains(removeCall.Cmd, `--token "$tok"`) || !strings.Contains(removeCall.Cmd, "IFS= read -r tok") {
-		t.Fatalf("remove command must read token from stdin: %s", removeCall.Cmd)
+	if !strings.Contains(removeCall.Cmd, "ACTIONS_RUNNER_INPUT_TOKEN") || !strings.Contains(removeCall.Cmd, "./config.sh remove") || strings.Contains(removeCall.Cmd, "--token") {
+		t.Fatalf("remove command must pass token via ACTIONS_RUNNER_INPUT_TOKEN env: %s", removeCall.Cmd)
 	}
 	if string(removeCall.Stdin) != "remove-tok-123\n" {
 		t.Fatalf("unexpected remove stdin %q", string(removeCall.Stdin))

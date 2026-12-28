@@ -798,6 +798,7 @@ func (m *RunnerManager) adoptOne(entry runnerHostEntry, opts AdoptOptions, dir s
 		ref        legacyPlistRef
 		raw        []byte
 		backupPath string
+		wasLoaded  bool
 	}
 	plans := make([]legacyPlan, 0, len(legacyRefs))
 	ts := m.now().Unix()
@@ -806,8 +807,9 @@ func (m *RunnerManager) adoptOne(entry runnerHostEntry, opts AdoptOptions, dir s
 		if err != nil {
 			return failRunnerReceipt(rec, fmt.Errorf("read legacy plist %s: %w", ref.Path, err), 1)
 		}
+		ldStatus, _ := host.LaunchctlPrint(ref.Label)
 		backupPath := filepath.Join(RunnerBackupPlistsDir(home), filepath.Base(ref.Path)+"."+strconv.FormatInt(ts, 10))
-		plans = append(plans, legacyPlan{ref: ref, raw: raw, backupPath: backupPath})
+		plans = append(plans, legacyPlan{ref: ref, raw: raw, backupPath: backupPath, wasLoaded: ldStatus.Loaded || ldStatus.Running()})
 	}
 	legacyBackupPrimary := ""
 	legacyOrigPrimary := ""
@@ -815,8 +817,27 @@ func (m *RunnerManager) adoptOne(entry runnerHostEntry, opts AdoptOptions, dir s
 		legacyBackupPrimary = plans[0].backupPath
 		legacyOrigPrimary = plans[0].ref.Path
 	}
+
+	// Legacy ./svc.sh writes a `.service` marker inside the runner directory;
+	// upstream `config.sh remove` refuses to deregister while `.service` exists.
+	serviceMarkerPath := filepath.Join(dir, ".service")
+	serviceMarkerExists, serviceMarkerIsDir, err := host.PathExists(serviceMarkerPath)
+	if err != nil {
+		return failRunnerReceipt(rec, fmt.Errorf("stat .service: %w", err), 1)
+	}
+	hasServiceMarker := serviceMarkerExists && !serviceMarkerIsDir
+	var serviceMarkerRaw []byte
+	serviceBackupPath := ""
+	if hasServiceMarker {
+		serviceMarkerRaw, err = host.ReadFile(serviceMarkerPath)
+		if err != nil {
+			return failRunnerReceipt(rec, fmt.Errorf("read .service: %w", err), 1)
+		}
+		serviceBackupPath = filepath.Join(RunnerBackupPlistsDir(home), "service."+id+"."+strconv.FormatInt(ts, 10))
+	}
+
 	rollbackCmd := "aquarun runner detach --id " + FormatShellArg(id)
-	if legacyBackupPrimary != "" {
+	if legacyBackupPrimary != "" || serviceBackupPath != "" {
 		rollbackCmd += " --restore-legacy"
 	}
 	rec.RollbackCommand = rollbackCmd
@@ -835,6 +856,12 @@ func (m *RunnerManager) adoptOne(entry runnerHostEntry, opts AdoptOptions, dir s
 				RunnerChange{Kind: "launchd", Action: "stop", Target: plan.ref.Label, Summary: fmt.Sprintf("Would boot out legacy LaunchAgent %s (%s)", plan.ref.Label, plan.ref.Path)},
 				RunnerChange{Kind: "plist", Action: "backup", Target: plan.backupPath, Summary: fmt.Sprintf("Would back up legacy plist %s", plan.ref.Path)},
 				RunnerChange{Kind: "plist", Action: "delete", Target: plan.ref.Path, Summary: "Would remove legacy plist from LaunchAgents to avoid duplicate locks"},
+			)
+		}
+		if hasServiceMarker {
+			planned = append(planned,
+				RunnerChange{Kind: "file", Action: "backup", Target: serviceBackupPath, Summary: "Would back up legacy .service marker"},
+				RunnerChange{Kind: "file", Action: "delete", Target: serviceMarkerPath, Summary: "Would remove legacy .service marker so config.sh remove can succeed"},
 			)
 		}
 		if needRunsvcCopy {
@@ -871,18 +898,13 @@ func (m *RunnerManager) adoptOne(entry runnerHostEntry, opts AdoptOptions, dir s
 	changes := make([]RunnerChange, 0, 14)
 	changes = append(changes, RunnerChange{Kind: "dir", Action: "adopt", Target: dir, Summary: "Adopted existing runner directory in place (no chown)"})
 
-	type removedLegacy struct {
-		ref legacyPlistRef
-		raw []byte
-	}
-	var removed []removedLegacy
+	var stopped []legacyPlan
+	var removed []legacyPlan
+	serviceRemoved := false
 	newPlistWritten := false
 	descriptorWritten := false
 	bootstrapAttempted := false
 	restoreLegacy := func() {
-		for i := len(removed) - 1; i >= 0; i-- {
-			_ = host.WriteFile(removed[i].ref.Path, removed[i].raw, 0o644)
-		}
 		if bootstrapAttempted {
 			_ = host.LaunchctlBootout(label, plistPath)
 		}
@@ -891,6 +913,17 @@ func (m *RunnerManager) adoptOne(entry runnerHostEntry, opts AdoptOptions, dir s
 		}
 		if descriptorWritten {
 			_ = host.Remove(descriptorPath)
+		}
+		if serviceRemoved {
+			_ = host.WriteFile(serviceMarkerPath, serviceMarkerRaw, 0o644)
+		}
+		for i := len(removed) - 1; i >= 0; i-- {
+			_ = host.WriteFile(removed[i].ref.Path, removed[i].raw, 0o644)
+		}
+		for i := len(stopped) - 1; i >= 0; i-- {
+			if stopped[i].wasLoaded {
+				_ = host.LaunchctlBootstrap(stopped[i].ref.Path)
+			}
 		}
 	}
 	abort := func(cause error) (RunnerReceipt, error) {
@@ -901,29 +934,39 @@ func (m *RunnerManager) adoptOne(entry runnerHostEntry, opts AdoptOptions, dir s
 
 	for _, plan := range plans {
 		if err := host.LaunchctlBootout(plan.ref.Label, plan.ref.Path); err != nil {
-			return m.failWithEvent(rec, fmt.Errorf("stop legacy LaunchAgent %s: %w", plan.ref.Label, err), 1)
+			return abort(fmt.Errorf("stop legacy LaunchAgent %s: %w", plan.ref.Label, err))
 		}
+		stopped = append(stopped, plan)
 		changes = append(changes, RunnerChange{Kind: "launchd", Action: "stop", Target: plan.ref.Label, Summary: fmt.Sprintf("Booted out legacy LaunchAgent (%s)", plan.ref.Path)})
 	}
-	if len(plans) > 0 {
+	if len(plans) > 0 || hasServiceMarker {
 		if err := host.MkdirAll(RunnerBackupPlistsDir(home), 0o700); err != nil {
-			return m.failWithEvent(rec, fmt.Errorf("create legacy plist backup directory: %w", err), 1)
+			return abort(fmt.Errorf("create legacy plist backup directory: %w", err))
 		}
 	}
 	for _, plan := range plans {
 		if err := host.WriteFile(plan.backupPath, plan.raw, 0o600); err != nil {
-			return m.failWithEvent(rec, fmt.Errorf("back up legacy plist %s: %w", plan.ref.Path, err), 1)
+			return abort(fmt.Errorf("back up legacy plist %s: %w", plan.ref.Path, err))
 		}
 		changes = append(changes, RunnerChange{Kind: "plist", Action: "backup", Target: plan.backupPath, Summary: fmt.Sprintf("Backed up legacy plist %s", plan.ref.Path)})
 	}
 	for _, plan := range plans {
 		if err := host.Remove(plan.ref.Path); err != nil {
-			restoreLegacy()
-			rec.Changes = changes
-			return m.failWithEvent(rec, fmt.Errorf("remove legacy plist %s: %w", plan.ref.Path, err), 1)
+			return abort(fmt.Errorf("remove legacy plist %s: %w", plan.ref.Path, err))
 		}
-		removed = append(removed, removedLegacy{ref: plan.ref, raw: plan.raw})
+		removed = append(removed, plan)
 		changes = append(changes, RunnerChange{Kind: "plist", Action: "delete", Target: plan.ref.Path, Summary: "Removed legacy plist from LaunchAgents to avoid duplicate locks"})
+	}
+	if hasServiceMarker {
+		if err := host.WriteFile(serviceBackupPath, serviceMarkerRaw, 0o600); err != nil {
+			return abort(fmt.Errorf("back up .service marker: %w", err))
+		}
+		changes = append(changes, RunnerChange{Kind: "file", Action: "backup", Target: serviceBackupPath, Summary: "Backed up legacy .service marker"})
+		if err := host.Remove(serviceMarkerPath); err != nil {
+			return abort(fmt.Errorf("remove .service marker: %w", err))
+		}
+		serviceRemoved = true
+		changes = append(changes, RunnerChange{Kind: "file", Action: "delete", Target: serviceMarkerPath, Summary: "Removed legacy .service marker"})
 	}
 
 	if needRunsvcCopy {
@@ -960,10 +1003,15 @@ func (m *RunnerManager) adoptOne(entry runnerHostEntry, opts AdoptOptions, dir s
 		changes = append(changes, RunnerChange{Kind: "file", Action: "write", Target: envPath, Summary: "Preserved existing .env and merged --env overrides (0600)"})
 	}
 	pathFile := filepath.Join(dir, ".path")
-	if writeErr := host.WriteFile(pathFile, []byte(dir+"\n"), 0o644); writeErr != nil {
+	existingDotPath := ""
+	if raw, readErr := host.ReadFile(pathFile); readErr == nil {
+		existingDotPath = string(raw)
+	}
+	mergedDotPath := MergeRunnerDotPath(existingDotPath, home, opts.ExtraPaths)
+	if writeErr := host.WriteFile(pathFile, []byte(mergedDotPath+"\n"), 0o644); writeErr != nil {
 		return abort(fmt.Errorf("write .path: %w", writeErr))
 	}
-	changes = append(changes, RunnerChange{Kind: "file", Action: "write", Target: pathFile, Summary: "Wrote .path"})
+	changes = append(changes, RunnerChange{Kind: "file", Action: "write", Target: pathFile, Summary: "Preserved and updated .path"})
 
 	if mkErr := host.MkdirAll(filepath.Dir(plistPath), 0o755); mkErr != nil {
 		return abort(fmt.Errorf("create LaunchAgents directory: %w", mkErr))
@@ -994,6 +1042,7 @@ func (m *RunnerManager) adoptOne(entry runnerHostEntry, opts AdoptOptions, dir s
 		Adopted:             true,
 		LegacyPlistBackup:   legacyBackupPrimary,
 		LegacyPlistOrigPath: legacyOrigPrimary,
+		LegacyServiceBackup: serviceBackupPath,
 		ExtraPaths:          cleanExtraPaths(opts.ExtraPaths),
 		Env:                 opts.Env,
 		CreatedAt:           m.now().UTC().Format(time.RFC3339),
@@ -1235,6 +1284,15 @@ func (m *RunnerManager) Detach(id string, opts DetachOptions) (RunnerReceipt, er
 	}
 
 	restoreRequested := opts.RestoreLegacy && strings.TrimSpace(loc.record.LegacyPlistBackup) != ""
+	restoreServiceRequested := opts.RestoreLegacy && dirExists && strings.TrimSpace(loc.record.LegacyServiceBackup) != ""
+	var restoreServiceRaw []byte
+	if restoreServiceRequested {
+		raw, readErr := loc.entry.host.ReadFile(loc.record.LegacyServiceBackup)
+		if readErr != nil {
+			return m.failWithEvent(rec, fmt.Errorf("read legacy .service backup %s: %w", loc.record.LegacyServiceBackup, readErr), 1)
+		}
+		restoreServiceRaw = raw
+	}
 	restorePath := ""
 	var restoreRaw []byte
 	restoreLabel := ""
@@ -1254,7 +1312,7 @@ func (m *RunnerManager) Detach(id string, opts DetachOptions) (RunnerReceipt, er
 		if restoreLabel == "" {
 			restoreLabel = strings.TrimSuffix(filepath.Base(restorePath), ".plist")
 		}
-	} else if opts.RestoreLegacy {
+	} else if opts.RestoreLegacy && !restoreServiceRequested {
 		rec.Warnings = append(rec.Warnings, "no legacy plist backup recorded for runner; --restore-legacy skipped")
 	}
 
@@ -1269,6 +1327,9 @@ func (m *RunnerManager) Detach(id string, opts DetachOptions) (RunnerReceipt, er
 			planned = append(planned, RunnerChange{Kind: "plist", Action: "delete", Target: plistPath, Summary: "Would delete aquarun LaunchAgent plist"})
 		}
 		planned = append(planned, RunnerChange{Kind: "descriptor", Action: "delete", Target: descriptorPath, Summary: "Would delete runner descriptor (runner directory and .runner retained)"})
+		if restoreServiceRequested {
+			planned = append(planned, RunnerChange{Kind: "file", Action: "restore", Target: filepath.Join(loc.record.Dir, ".service"), Summary: fmt.Sprintf("Would restore legacy .service marker from %s", loc.record.LegacyServiceBackup)})
+		}
 		if restoreRequested {
 			planned = append(planned, RunnerChange{Kind: "plist", Action: "restore", Target: restorePath, Summary: fmt.Sprintf("Would restore legacy plist from %s", loc.record.LegacyPlistBackup)})
 			if loc.aquaReady {
@@ -1306,6 +1367,14 @@ func (m *RunnerManager) Detach(id string, opts DetachOptions) (RunnerReceipt, er
 	changes = append(changes, RunnerChange{Kind: "descriptor", Action: "delete", Target: descriptorPath, Summary: "Deleted runner descriptor (runner directory and .runner retained)"})
 
 	pendingAqua := false
+	if restoreServiceRequested {
+		svcPath := filepath.Join(loc.record.Dir, ".service")
+		if err := loc.entry.host.WriteFile(svcPath, restoreServiceRaw, 0o644); err != nil {
+			rec.Changes = changes
+			return m.failWithEvent(rec, fmt.Errorf("restore legacy .service marker %s: %w", svcPath, err), 1)
+		}
+		changes = append(changes, RunnerChange{Kind: "file", Action: "restore", Target: svcPath, Summary: fmt.Sprintf("Restored legacy .service marker from %s", loc.record.LegacyServiceBackup)})
+	}
 	if restoreRequested {
 		if err := loc.entry.host.WriteFile(restorePath, restoreRaw, 0o644); err != nil {
 			rec.Changes = changes

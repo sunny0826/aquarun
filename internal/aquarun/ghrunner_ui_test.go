@@ -451,7 +451,6 @@ func TestRunnerUIOverviewAggregates(t *testing.T) {
 	}
 	mgr, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeHost: host, RunnerModeOffscreen: off}, nil)
 	mgr.ConfigPath = cfgPath
-	mgr.FlagMode = RunnerModeHost
 	for i, actor := range []string{"agent", "cli", "ui"} {
 		if err := AppendRunnerEvent(mgr.EventsPath, RunnerEvent{
 			Time:     []string{"2026-01-02T03:04:01Z", "2026-01-02T03:04:02Z", "2026-01-02T03:04:03Z"}[i],
@@ -474,10 +473,10 @@ func TestRunnerUIOverviewAggregates(t *testing.T) {
 	if !ov.OK || ov.ReadOnly || ov.Version == "" || !strings.Contains(ov.Platform, "/") || ov.GeneratedAt == "" {
 		t.Fatalf("unexpected overview envelope: %+v", ov)
 	}
-	if ov.DefaultMode != RunnerModeHost {
-		t.Fatalf("default_mode=%q want host", ov.DefaultMode)
+	if ov.DefaultMode != RunnerModeOffscreen {
+		t.Fatalf("default_mode=%q want offscreen", ov.DefaultMode)
 	}
-	if !ov.Aqua.Configured || ov.Aqua.User != "e2e" || !ov.Aqua.Ready || ov.Aqua.Detail == "" {
+	if !ov.Aqua.Configured || ov.Aqua.User != "e2e" || ov.Aqua.Ready || ov.Aqua.ConnectCommand == "" {
 		t.Fatalf("unexpected aqua state: %+v", ov.Aqua)
 	}
 	wantSummary := runnerUISummary{Total: 5, RunningIdle: 1, RunningBusy: 1, PendingAqua: 1, Stopped: 1, Degraded: 1, DiscoveredUnmanaged: 1}

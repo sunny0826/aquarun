@@ -265,6 +265,7 @@ type RunnerRecord struct {
 	Adopted             bool              `json:"adopted,omitempty"`
 	LegacyPlistBackup   string            `json:"legacy_plist_backup,omitempty"`
 	LegacyPlistOrigPath string            `json:"legacy_plist_orig_path,omitempty"`
+	LegacyServiceBackup string            `json:"legacy_service_backup,omitempty"`
 	ExtraPaths          []string          `json:"extra_paths,omitempty"`
 	Env                 map[string]string `json:"env,omitempty"`
 	Ephemeral           bool              `json:"ephemeral,omitempty"`

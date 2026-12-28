@@ -219,14 +219,18 @@ func (m *RunnerManager) collectHosts() ([]runnerHostEntry, []string, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	modes := []string{primary}
-	offscreenWanted := HasExplicitConfig(m.ConfigPath, m.EnvUser, m.FlagUser) ||
-		strings.TrimSpace(m.FlagMode) == RunnerModeOffscreen ||
-		primary == RunnerModeOffscreen
-	if offscreenWanted && primary != RunnerModeOffscreen {
-		modes = append(modes, RunnerModeOffscreen)
-	} else if primary == RunnerModeOffscreen {
-		modes = append(modes, RunnerModeHost)
+	var modes []string
+	if strings.TrimSpace(m.FlagMode) != "" {
+		// Honor an explicit --mode strictly; never silently fall back to the other user.
+		modes = []string{primary}
+	} else {
+		modes = []string{primary}
+		offscreenWanted := HasExplicitConfig(m.ConfigPath, m.EnvUser, m.FlagUser) || primary == RunnerModeOffscreen
+		if offscreenWanted && primary != RunnerModeOffscreen {
+			modes = append(modes, RunnerModeOffscreen)
+		} else if primary == RunnerModeOffscreen {
+			modes = append(modes, RunnerModeHost)
+		}
 	}
 	entries := make([]runnerHostEntry, 0, len(modes))
 	var warnings []string
@@ -767,7 +771,7 @@ func buildRunnerConfigCommand(dir string, target GitHubTarget, name string, labe
 	for i, arg := range args {
 		quoted[i] = FormatShellArg(arg)
 	}
-	return fmt.Sprintf("cd %s && IFS= read -r tok && ./config.sh %s --token \"$tok\"", ShellQuote(dir), strings.Join(quoted, " "))
+	return fmt.Sprintf("cd %s && IFS= read -r ACTIONS_RUNNER_INPUT_TOKEN && export ACTIONS_RUNNER_INPUT_TOKEN && ./config.sh %s", ShellQuote(dir), strings.Join(quoted, " "))
 }
 
 // Add installs and registers a runner. It rolls back partial host state on failure.
@@ -924,7 +928,12 @@ func (m *RunnerManager) Add(opts AddOptions) (RunnerReceipt, error) {
 	}
 	changes = append(changes, RunnerChange{Kind: "github_registration", Action: "register", Target: target.URL, Summary: "Registered runner with GitHub"})
 
-	if err := host.WriteFile(filepath.Join(dir, ".path"), []byte(dir+"\n"), 0o644); err != nil {
+	existingDotPath := ""
+	if raw, err := host.ReadFile(filepath.Join(dir, ".path")); err == nil {
+		existingDotPath = string(raw)
+	}
+	dotPathVal := MergeRunnerDotPath(existingDotPath, home, opts.ExtraPaths)
+	if err := host.WriteFile(filepath.Join(dir, ".path"), []byte(dotPathVal+"\n"), 0o644); err != nil {
 		return abort(fmt.Errorf("write .path: %w", err))
 	}
 	existingEnv := ""
@@ -1821,6 +1830,13 @@ func (m *RunnerManager) Remove(id string, opts RemoveOptions) (RunnerReceipt, er
 		return rec, nil
 	}
 
+	// Re-check busy status right before bootout in case a job started while minting the remove token.
+	if dirExists && !opts.Force {
+		if workerPID, busy := m.waitForWorkerIdle(loc.entry.host, loc.record.Dir, opts.WaitSec); busy {
+			return m.busyFailure(rec, id, loc, workerPID)
+		}
+	}
+
 	changes := make([]RunnerChange, 0, 5)
 	if status.Loaded || status.Running() || plistExists {
 		if err := loc.entry.host.LaunchctlBootout(label, plistPath); err != nil {
@@ -1830,7 +1846,7 @@ func (m *RunnerManager) Remove(id string, opts RemoveOptions) (RunnerReceipt, er
 	}
 
 	if !skipDeregister && target != nil && token != "" {
-		removeCmd := fmt.Sprintf("cd %s && IFS= read -r tok && ./config.sh remove --token \"$tok\"", ShellQuote(loc.record.Dir))
+		removeCmd := fmt.Sprintf("cd %s && IFS= read -r ACTIONS_RUNNER_INPUT_TOKEN && export ACTIONS_RUNNER_INPUT_TOKEN && ./config.sh remove", ShellQuote(loc.record.Dir))
 		out, err := loc.entry.host.Run(removeCmd, []byte(token+"\n"))
 		if err != nil {
 			safeOut := firstLine(strings.ReplaceAll(strings.ReplaceAll(string(out), token, "[REDACTED]"), "\n", " "))

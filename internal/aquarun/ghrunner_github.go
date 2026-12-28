@@ -284,6 +284,13 @@ func ghCLIToken(host string) (string, error) {
 }
 
 func (c *GitHubClient) autoToken(host string) (token, source string, err error) {
+	return c.autoTokenWithEnv(host, os.Getenv)
+}
+
+func (c *GitHubClient) autoTokenWithEnv(host string, getenv func(string) string) (token, source string, err error) {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
 	if c != nil && c.GHTokenFn != nil {
 		tok, err := c.GHTokenFn(host)
 		if err != nil {
@@ -295,16 +302,28 @@ func (c *GitHubClient) autoToken(host string) (token, source string, err error) 
 		}
 		return tok, "token_provider", nil
 	}
-	if v := strings.TrimSpace(os.Getenv("GITHUB_TOKEN")); v != "" {
-		return v, "env:GITHUB_TOKEN", nil
-	}
-	if v := strings.TrimSpace(os.Getenv("GH_TOKEN")); v != "" {
-		return v, "env:GH_TOKEN", nil
+	if strings.EqualFold(strings.TrimSpace(host), "github.com") {
+		if v := strings.TrimSpace(getenv("GITHUB_TOKEN")); v != "" {
+			return v, "env:GITHUB_TOKEN", nil
+		}
+		if v := strings.TrimSpace(getenv("GH_TOKEN")); v != "" {
+			return v, "env:GH_TOKEN", nil
+		}
+	} else {
+		if v := strings.TrimSpace(getenv("GH_ENTERPRISE_TOKEN")); v != "" {
+			return v, "env:GH_ENTERPRISE_TOKEN", nil
+		}
+		if v := strings.TrimSpace(getenv("GITHUB_ENTERPRISE_TOKEN")); v != "" {
+			return v, "env:GITHUB_ENTERPRISE_TOKEN", nil
+		}
 	}
 	if tok, err := ghCLIToken(host); err == nil && tok != "" {
 		return tok, "gh-cli", nil
 	}
-	return "", "", fmt.Errorf("no GitHub token available for %s (set GITHUB_TOKEN/GH_TOKEN or run 'gh auth login --hostname %s')", host, host)
+	if strings.EqualFold(strings.TrimSpace(host), "github.com") {
+		return "", "", fmt.Errorf("no GitHub token available for %s (set GITHUB_TOKEN/GH_TOKEN or run 'gh auth login --hostname %s')", host, host)
+	}
+	return "", "", fmt.Errorf("no GitHub token available for %s (set GH_ENTERPRISE_TOKEN or run 'gh auth login --hostname %s')", host, host)
 }
 
 func setGitHubHeaders(req *http.Request, token string) {
@@ -619,7 +638,7 @@ func (c *GitHubClient) ResolveRunnerToken(target GitHubTarget, kind string, opts
 		return clean, "flag:--token", nil
 	}
 
-	ghToken, _, err := c.autoToken(target.Host)
+	ghToken, _, err := c.autoTokenWithEnv(target.Host, opts.getenv)
 	if err != nil {
 		return "", "", fmt.Errorf("mint runner %s token via GitHub API: %w", kind, err)
 	}
@@ -693,22 +712,10 @@ func (c *GitHubClient) ListRemoteRunners(target GitHubTarget, opts TokenOptions)
 	}
 	token := strings.TrimSpace(opts.Token)
 	if token == "" {
-		if c != nil && c.GHTokenFn != nil {
-			var err error
-			token, _, err = c.autoToken(target.Host)
-			if err != nil {
-				return nil, err
-			}
-		} else if envTok := strings.TrimSpace(opts.getenv("GITHUB_TOKEN")); envTok != "" {
-			token = envTok
-		} else if envTok := strings.TrimSpace(opts.getenv("GH_TOKEN")); envTok != "" {
-			token = envTok
-		} else {
-			var err error
-			token, _, err = c.autoToken(target.Host)
-			if err != nil {
-				return nil, err
-			}
+		var err error
+		token, _, err = c.autoTokenWithEnv(target.Host, opts.getenv)
+		if err != nil {
+			return nil, err
 		}
 	}
 	req, err := http.NewRequest(http.MethodGet, endpoint, nil)
