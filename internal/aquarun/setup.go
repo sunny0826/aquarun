@@ -124,7 +124,7 @@ func RunInit(argv []string) int {
 	}
 	sharedRoot := ExpandHome(rawSharedRoot)
 
-	if *flagJSON || *flagNonInteractive || !isTTY(os.Stdin) {
+	if *flagJSON || *flagNonInteractive || !isTerminal(os.Stdin) {
 		return RunNonInteractiveInit(nonInteractiveInitOptions{
 			ConfigPath:    *flagConfig,
 			Existing:      existing,

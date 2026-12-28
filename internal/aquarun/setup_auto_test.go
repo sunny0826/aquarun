@@ -106,17 +106,40 @@ func TestInstallAuthorizedKeyFileLoopbackRestrictedIdempotentAndNoFollow(t *test
 		t.Fatalf("expected idempotent ok, got %q err=%v", st2, err)
 	}
 
-	// Upgrades an existing bare key in-place to loopback-restricted without duplicating.
-	if err := os.WriteFile(authPath, []byte(testValidEd25519PubKey+"\n"), 0o600); err != nil {
+	// Upgrades an existing bare key with a DIFFERENT comment in-place without duplicating,
+	// preserves other keys and custom extra options, and drops trailing bare duplicates.
+	otherKey := "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB other@mac"
+	bareDifferentComment := strings.Replace(testValidEd25519PubKey, "alice@mac", "old-laptop@mac", 1)
+	if err := os.WriteFile(authPath, []byte(otherKey+"\n"+bareDifferentComment+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	st3, err := InstallAuthorizedKeyFile(home, testValidEd25519PubKey, 502, 20, chownRec)
 	if err != nil || st3 != "restricted" {
-		t.Fatalf("expected restricted upgrade, got %q err=%v", st3, err)
+		t.Fatalf("expected restricted upgrade for different comment, got %q err=%v", st3, err)
 	}
 	raw3, _ := os.ReadFile(authPath)
-	if strings.TrimSpace(string(raw3)) != wantLine || strings.Count(string(raw3), testValidEd25519PubKey) != 1 {
+	blob := strings.Fields(testValidEd25519PubKey)[1]
+	if !strings.Contains(string(raw3), otherKey) || strings.Count(string(raw3), blob) != 1 || !strings.Contains(string(raw3), loopbackAuthorizedKeyOption+" "+bareDifferentComment) {
 		t.Fatalf("unexpected upgraded authorized_keys: %q", string(raw3))
+	}
+
+	// Mixed order (restricted + trailing bare copy) drops bare copy and preserves custom options.
+	customRestricted := `no-port-forwarding,` + loopbackAuthorizedKeyOption + " " + bareDifferentComment
+	if err := os.WriteFile(authPath, []byte(bareDifferentComment+"\n"+customRestricted+"\n"+bareDifferentComment+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st4, err := InstallAuthorizedKeyFile(home, testValidEd25519PubKey, 502, 20, chownRec)
+	if err != nil || st4 != "restricted" {
+		t.Fatalf("expected restricted cleanup for mixed copies, got %q err=%v", st4, err)
+	}
+	raw4, _ := os.ReadFile(authPath)
+	if strings.TrimSpace(string(raw4)) != customRestricted {
+		t.Fatalf("expected custom restricted entry only, got %q", string(raw4))
+	}
+	// Idempotent on second call with custom extra options.
+	st5, err := InstallAuthorizedKeyFile(home, testValidEd25519PubKey, 502, 20, chownRec)
+	if err != nil || st5 != "ok" {
+		t.Fatalf("expected idempotent ok on custom restricted entry, got %q err=%v", st5, err)
 	}
 
 	// Reject symlinked authorized_keys via O_NOFOLLOW.
@@ -293,5 +316,26 @@ func TestEmbeddedSkillAndRuleContract(t *testing.T) {
 		if !strings.Contains(rule, want) {
 			t.Fatalf("embedded rules/aquarun.md missing %q", want)
 		}
+	}
+}
+
+func TestIsTerminalRejectsDevNullAndPipe(t *testing.T) {
+	devNull, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer devNull.Close()
+	if isTerminal(devNull) {
+		t.Fatal("/dev/null must not be treated as a terminal")
+	}
+
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+	if isTerminal(r) {
+		t.Fatal("pipe must not be treated as a terminal")
 	}
 }

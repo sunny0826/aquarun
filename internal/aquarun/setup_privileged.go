@@ -155,11 +155,61 @@ func readRegularFileNoFollow(path string) (string, bool, error) {
 	return string(raw), true, nil
 }
 
+func isOpenSSHKeyType(token string) bool {
+	return strings.HasPrefix(token, "ssh-") || strings.HasPrefix(token, "ecdsa-sha2-") || strings.HasPrefix(token, "sk-")
+}
+
+// parseAuthorizedKeyLine extracts any leading options string plus the key type and base64 blob.
+func parseAuthorizedKeyLine(line string) (options, keyType, keyBlob string, ok bool) {
+	s := strings.TrimSpace(line)
+	if s == "" || strings.HasPrefix(s, "#") {
+		return "", "", "", false
+	}
+	fields := strings.Fields(s)
+	if len(fields) >= 2 && isOpenSSHKeyType(fields[0]) {
+		return "", fields[0], fields[1], true
+	}
+	// OpenSSH options end at the first unquoted whitespace (respecting \" escapes).
+	inQuotes := false
+	escaped := false
+	splitIdx := -1
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if c == '\\' && inQuotes {
+			escaped = true
+			continue
+		}
+		if c == '"' {
+			inQuotes = !inQuotes
+			continue
+		}
+		if !inQuotes && (c == ' ' || c == '\t') {
+			splitIdx = i
+			break
+		}
+	}
+	if splitIdx <= 0 {
+		return "", "", "", false
+	}
+	restFields := strings.Fields(s[splitIdx:])
+	if len(restFields) < 2 || !isOpenSSHKeyType(restFields[0]) {
+		return "", "", "", false
+	}
+	return s[:splitIdx], restFields[0], restFields[1], true
+}
+
 func InstallAuthorizedKeyFile(homeDir, rawPubKey string, uid, gid int, chownFn func(string, int, int) error) (string, error) {
 	pubKey, err := ValidateOpenSSHPublicKey(rawPubKey)
 	if err != nil {
 		return "", err
 	}
+	pubFields := strings.Fields(pubKey)
+	wantType, wantBlob := pubFields[0], pubFields[1]
+
 	homeInfo, err := os.Lstat(homeDir)
 	if err != nil || homeInfo.Mode()&os.ModeSymlink != 0 || !homeInfo.IsDir() {
 		return "", fmt.Errorf("target home directory not ready: %s", homeDir)
@@ -193,38 +243,64 @@ func InstallAuthorizedKeyFile(homeDir, rawPubKey string, uid, gid int, chownFn f
 	}
 
 	entry := loopbackAuthorizedKeyOption + " " + pubKey
-	lines := strings.Split(strings.TrimRight(existing, "\r\n"), "\n")
-	status := "added"
+	var outLines []string
+	hasRestricted := false
+	upgradedBare := false
+	changed := false
+
 	if exists && strings.TrimSpace(existing) != "" {
-		upgraded := false
-		for i, line := range lines {
-			trimmed := strings.TrimSpace(line)
-			if trimmed == entry {
-				if err := os.Chmod(authPath, 0o600); err != nil {
-					return "", err
-				}
-				if chownFn != nil {
-					if err := chownFn(authPath, uid, gid); err != nil {
-						return "", err
-					}
-				}
-				return "ok", nil
-			}
-			if trimmed == pubKey {
-				lines[i] = entry
-				upgraded = true
+		rawLines := strings.Split(strings.TrimRight(existing, "\r\n"), "\n")
+		for _, line := range rawLines {
+			opts, kt, kb, parsed := parseAuthorizedKeyLine(line)
+			if parsed && kt == wantType && kb == wantBlob && strings.Contains(opts, loopbackAuthorizedKeyOption) {
+				hasRestricted = true
+				break
 			}
 		}
-		if upgraded {
-			status = "restricted"
-		} else {
-			lines = append(lines, entry)
+		for _, line := range rawLines {
+			opts, kt, kb, parsed := parseAuthorizedKeyLine(line)
+			if !parsed || kt != wantType || kb != wantBlob {
+				outLines = append(outLines, line)
+				continue
+			}
+			if opts == "" {
+				// Bare unrestricted entry for this exact key: restrict first copy or drop if already covered.
+				upgradedBare = true
+				changed = true
+				if !hasRestricted {
+					outLines = append(outLines, loopbackAuthorizedKeyOption+" "+strings.TrimSpace(line))
+					hasRestricted = true
+				}
+				continue
+			}
+			// Preserve lines that already carry explicit options (including extra user restrictions).
+			outLines = append(outLines, line)
 		}
-	} else {
-		lines = []string{entry}
 	}
 
-	next := strings.Join(lines, "\n") + "\n"
+	if !hasRestricted {
+		outLines = append(outLines, entry)
+		changed = true
+	}
+
+	if !changed {
+		if err := os.Chmod(authPath, 0o600); err != nil {
+			return "", err
+		}
+		if chownFn != nil {
+			if err := chownFn(authPath, uid, gid); err != nil {
+				return "", err
+			}
+		}
+		return "ok", nil
+	}
+
+	status := "added"
+	if upgradedBare {
+		status = "restricted"
+	}
+
+	next := strings.Join(outLines, "\n") + "\n"
 	tmp, err := os.CreateTemp(sshDir, ".authorized_keys.tmp.*")
 	if err != nil {
 		return "", err
@@ -297,7 +373,7 @@ func RunPrivilegedInit(opts privilegedInitOptions) int {
 
 	uid, err := LookupUserID(opts.User)
 	if err != nil {
-		if !isTTY(os.Stdin) {
+		if !isTerminal(os.Stdin) {
 			fmt.Fprintf(os.Stderr, "[1/3] ERROR: user %q does not exist and stdin is not a TTY; run in an interactive terminal or create %q in System Settings -> Users & Groups.\n", opts.User, opts.User)
 			return 1
 		}

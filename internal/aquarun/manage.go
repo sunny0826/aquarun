@@ -25,8 +25,7 @@ func isTTY(f *os.File) bool {
 	if os.Getenv("NO_COLOR") != "" || os.Getenv("TERM") == "dumb" {
 		return false
 	}
-	info, err := f.Stat()
-	return err == nil && (info.Mode()&os.ModeCharDevice) != 0
+	return isTerminal(f)
 }
 
 func colorBadge(status string, tty bool) string {
