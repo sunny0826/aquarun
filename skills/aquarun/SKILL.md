@@ -1,23 +1,42 @@
 ---
 name: aquarun
-description: "Run macOS native GUI, XCUITest, or Metal GPU E2E tests in a secondary local macOS user's offscreen Aqua desktop via aquarun without stealing the primary desktop's mouse, keyboard focus, or windows."
+description: "Run macOS native GUI, XCUITest, or Metal GPU E2E tests in a secondary local macOS user's offscreen Aqua desktop via aquarun without stealing primary desktop focus, and guide semi-automated aquarun installation, first-time init setup, post-reboot reconnect, and diagnostics."
 ---
 
-# macOS Offscreen UI E2E (`aquarun`)
+# macOS Offscreen UI E2E & Setup (`aquarun`)
 
-Use `aquarun` when running macOS native GUI, XCUITest, or Metal GPU E2E tests on a daily-driver Mac so the primary desktop stays uninterrupted and zero offscreen plumbing is committed to project repositories.
+Use `aquarun` on macOS when running native GUI, XCUITest, or Metal GPU E2E tests without hijacking the primary desktop, or when installing, initializing, reconnecting, or troubleshooting `aquarun`.
 
-## Workflow
+## Workflow 1: Assisted Setup & Init (`aquarun init`)
+
+Use when the user asks to set up/init `aquarun`, `aquarun` is missing, or `aquarun check` fails on an unconfigured Mac.
+
+1. Verify macOS (`uname -s == Darwin`). If `command -v aquarun` is missing, install the verified binary:
+   ```bash
+   curl -fsSL https://raw.githubusercontent.com/sunny0826/aquarun/main/install.sh | bash
+   ```
+2. Run non-interactive setup and planning (never run blocking interactive `aquarun init` in a non-TTY shell; pass `--user <name>` or `--skip-xcuitest` if requested):
+   ```bash
+   aquarun init --non-interactive --json
+   ```
+   This automatically generates the loopback SSH key, writes `~/.config/aquarun/config.json` (`0600`), installs agent hooks, and returns ordered `next_actions`. If an older binary does not support `--non-interactive`, run `aquarun upgrade` first or fall back to `aquarun doctor --json`.
+3. Handle `next_actions` **one user touch at a time**, re-running `aquarun init --non-interactive --json` after each confirmation:
+   - `kind == "user_sudo"`: give the user the exact single `command` to run in their terminal (one `sudo` creates the admin user via interactive `sysadminctl`, writes a loopback-restricted `from="127.0.0.1,::1"` entry into `authorized_keys` without `ssh-copy-id`, updates existing SSH/Screen Sharing allowlists, and enables XCUITest switches). **Do not run `sudo` yourself or ask for passwords in chat.**
+   - `kind == "system_settings"`: run `open "<pane_url>"` to pop the Sharing pane, and tell the user which toggles (`missing`) to turn on and allow `<user>`.
+   - `kind == "connect_gui"`: run `aquarun connect --wait 0` (adding `--user` / `--config` if non-default) to open the loopback tunnel and Screen Sharing window without blocking; ask the user to log in as `<user>`, choose **Log in as yourself**, and minimize the window (do not log out).
+4. Once `ready` is `true`, verify end-to-end with `aquarun check` (Aqua session + SSH + Metal GPU).
+
+## Workflow 2: Run Offscreen UI / Metal E2E
 
 1. Run a preflight check before launching native UI tests:
    ```bash
    aquarun check
    ```
    - Exit `0`: wrap the test command with `aquarun <original-command>`.
-   - Non-zero: run `aquarun doctor` and ask the user to run `aquarun connect` (after reboot) or `aquarun init` (first-time setup). **Do not silently fall back to foreground execution** unless the user explicitly asks.
-2. Run UI E2E from the project root (syncs uncommitted edits via incremental `rsync`, preserves configured build/cache paths, and grants caller ACLs back on preserved artifact directories):
+   - Non-zero: run `aquarun status --json` or `aquarun doctor --json`. If only the GUI session is offline after reboot, run `aquarun connect --wait 0` and ask the user to unlock/log in; if unconfigured, run Workflow 1. **Do not silently fall back to foreground execution** unless the user explicitly approves.
+2. Run UI E2E from the project root (syncs uncommitted edits via incremental `rsync`, preserves configured build/cache paths, grants caller ACLs, and optionally syncs failure artifacts back):
    ```bash
-   aquarun --preserve-path build -- xcodebuild test -scheme MyAppUITests -destination platform=macOS
+   aquarun --preserve-path build --sync-back test-results -- xcodebuild test -scheme MyAppUITests -destination platform=macOS
    ```
 3. Stage large local models or fixtures via APFS copy-on-write (zero extra disk):
    ```bash
@@ -27,5 +46,6 @@ Use `aquarun` when running macOS native GUI, XCUITest, or Metal GPU E2E tests on
 
 ## Boundaries
 
+- macOS blocks fully silent automation of Screen Sharing toggles, `sudo` privilege prompts, and initial Aqua GUI login—keep those as explicit user touches.
 - XCUITest triggers macOS's system-wide `AutomationModeUI` banner while active (SIP-protected); mouse cursor, keyboard focus, IME, clipboard, and app windows remain isolated to the secondary desktop.
 - Heavy Metal GPU workloads still share Apple Silicon unified memory and GPU compute bandwidth with the primary desktop.

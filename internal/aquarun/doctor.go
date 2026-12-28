@@ -160,16 +160,13 @@ func RunDoctorWithOptions(user, sshKey, sharedRoot string, asJSON bool) int {
 		}
 	}
 
-	devOut, _ := exec.Command("/usr/sbin/DevToolsSecurity", "-status").CombinedOutput()
-	if strings.Contains(strings.ToLower(string(devOut)), "enabled") {
+	if isDevToolsSecurityEnabled() {
 		checks = append(checks, DoctorCheck{Name: "DevToolsSecurity", Status: "PASS", Detail: "enabled"})
 	} else {
 		checks = append(checks, DoctorCheck{Name: "DevToolsSecurity", Status: "WARN", Detail: "disabled (needed for XCUITest)", Fix: "sudo DevToolsSecurity -enable"})
 	}
 
-	autoOut, _ := exec.Command("/usr/bin/automationmodetool").CombinedOutput()
-	autoLower := strings.ToLower(string(autoOut))
-	if strings.Contains(autoLower, "does not require user authentication") || strings.Contains(autoLower, "automation mode is enabled") {
+	if isAutomationModeEnabled() {
 		checks = append(checks, DoctorCheck{Name: "Automation Mode", Status: "PASS", Detail: "non-interactive enabled"})
 	} else {
 		checks = append(checks, DoctorCheck{

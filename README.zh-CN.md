@@ -126,7 +126,7 @@ aquarun install-agent
 aquarun install-agent --dry-run
 ```
 
-`aquarun init` 默认会自动执行这一步；接入后 Agent 会在检测到 `aquarun` 时自动离屏跑测，且在重启未重连时只提示执行 `aquarun connect`，绝不静默退回主屏抢鼠标。
+`aquarun init` 默认会自动执行这一步；接入后 Agent 会在检测到 `aquarun` 时自动离屏跑测，首次初始化可通过 `aquarun init --non-interactive --json` 配合单次 `sudo aquarun init --privileged` 半自动分步完成，重启未重连时通过 `aquarun connect --wait 0` 引导恢复，绝不卡在交互提示或静默退回主屏抢鼠标。
 
 ## 安全与使用边界
 

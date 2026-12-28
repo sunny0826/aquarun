@@ -146,7 +146,7 @@ aquarun install-agent          # auto-detects Antigravity, Codex, and Claude Cod
 aquarun install-agent --dry-run
 ```
 
-`aquarun init` runs this automatically. Installed hooks tell coding agents to auto-detect `aquarun`, run `aquarun check` first, and ask you to run `aquarun connect` instead of silently hijacking your screen after a reboot.
+`aquarun init` runs this automatically. Installed hooks tell coding agents to auto-detect `aquarun`, run `aquarun check` first, and guide first-time setup (`aquarun init --non-interactive --json` + one-shot `sudo aquarun init --privileged`) or post-reboot reconnect (`aquarun connect --wait 0`) instead of blocking on TTY prompts or silently hijacking your screen.
 
 ## Security & Scope Notes
 
