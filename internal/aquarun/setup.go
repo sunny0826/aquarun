@@ -67,19 +67,22 @@ func RunInit(argv []string) int {
 	}
 
 	cfgPath := preScanConfigFlag(argv)
-	existing := LoadConfig(cfgPath)
 
 	fs := flag.NewFlagSet("aquarun init", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	var (
-		flagConfig     = fs.String("config", cfgPath, "Config file path")
-		flagUser       = fs.String("user", envOr("AQUARUN_USER", existing.User), "Secondary macOS username")
-		flagSSHKey     = fs.String("ssh-key", envOr("AQUARUN_SSH_KEY", existing.SSHKey), "Dedicated loopback SSH key path")
-		flagSharedRoot = fs.String("shared-root", envOr("AQUARUN_SHARED_ROOT", existing.SharedRoot), "Shared APFS root directory")
-		flagSkipXCUI   = fs.Bool("skip-xcuitest", false, "Skip DevToolsSecurity / automationmodetool prompts")
-		flagSkipAgent  = fs.Bool("skip-agent", false, "Skip AI coding agent skill/rule installation")
-		flagNoConnect  = fs.Bool("no-connect", false, "Do not open Screen Sharing automatically at the end")
-		preserveFlags  stringList
+		flagConfig         = fs.String("config", cfgPath, "Config file path")
+		flagUser           = fs.String("user", "", "Secondary macOS username (default from config/env or 'e2e')")
+		flagSSHKey         = fs.String("ssh-key", "", "Dedicated loopback SSH key path")
+		flagSSHPubKey      = fs.String("ssh-pubkey", "", "SSH public key path for --privileged")
+		flagSharedRoot     = fs.String("shared-root", "", "Shared APFS root directory")
+		flagSkipXCUI       = fs.Bool("skip-xcuitest", false, "Skip DevToolsSecurity / automationmodetool prompts")
+		flagSkipAgent      = fs.Bool("skip-agent", false, "Skip AI coding agent skill/rule installation")
+		flagNoConnect      = fs.Bool("no-connect", false, "Do not open Screen Sharing automatically at the end")
+		flagNonInteractive = fs.Bool("non-interactive", false, "Run all non-privileged setup automatically without prompts and print next actions")
+		flagJSON           = fs.Bool("json", false, "Output machine-readable JSON init report (implies --non-interactive)")
+		flagPrivileged     = fs.Bool("privileged", false, "Apply privileged setup in one shot (run via sudo; uses explicit flags only)")
+		preserveFlags      stringList
 	)
 	fs.Var(&preserveFlags, "preserve-path", "Relative path kept across syncs (repeatable)")
 	if err := fs.Parse(argv); err != nil {
@@ -89,16 +92,51 @@ func RunInit(argv []string) int {
 		return 2
 	}
 
+	// Privileged mode only honors explicit CLI flags (never config files or caller env vars).
+	if *flagPrivileged {
+		return RunPrivilegedInit(privilegedInitOptions{
+			User:         strings.TrimSpace(*flagUser),
+			SSHPubKey:    ExpandHome(*flagSSHPubKey),
+			SkipXCUITest: *flagSkipXCUI,
+		})
+	}
+
+	existing := LoadConfig(*flagConfig)
 	user := strings.TrimSpace(*flagUser)
+	if user == "" {
+		user = envOr("AQUARUN_USER", existing.User)
+	}
 	if user == "" {
 		user = "e2e"
 	}
 	home, _ := os.UserHomeDir()
-	sshKey := ExpandHome(*flagSSHKey)
+	rawSSHKey := strings.TrimSpace(*flagSSHKey)
+	if rawSSHKey == "" {
+		rawSSHKey = envOr("AQUARUN_SSH_KEY", existing.SSHKey)
+	}
+	sshKey := ExpandHome(rawSSHKey)
 	if sshKey == "" {
 		sshKey = filepath.Join(home, ".ssh", fmt.Sprintf("id_%s_local", user))
 	}
-	sharedRoot := ExpandHome(*flagSharedRoot)
+	rawSharedRoot := strings.TrimSpace(*flagSharedRoot)
+	if rawSharedRoot == "" {
+		rawSharedRoot = envOr("AQUARUN_SHARED_ROOT", existing.SharedRoot)
+	}
+	sharedRoot := ExpandHome(rawSharedRoot)
+
+	if *flagJSON || *flagNonInteractive || !isTTY(os.Stdin) {
+		return RunNonInteractiveInit(nonInteractiveInitOptions{
+			ConfigPath:    *flagConfig,
+			Existing:      existing,
+			User:          user,
+			SSHKey:        sshKey,
+			SharedRoot:    sharedRoot,
+			PreservePaths: preserveFlags,
+			SkipXCUITest:  *flagSkipXCUI,
+			SkipAgent:     *flagSkipAgent,
+			AsJSON:        *flagJSON,
+		})
+	}
 
 	fmt.Printf("== aquarun init (target user: %s) ==\n", user)
 
@@ -107,7 +145,7 @@ func RunInit(argv []string) int {
 		fmt.Fprintf(os.Stderr, "\n[1/6] Missing macOS user %q: %v\n", user, err)
 		fmt.Fprintf(os.Stderr, "      In System Settings -> Users & Groups -> Add User... -> Administrator -> Account Name: %s\n", user)
 		fmt.Fprintln(os.Stderr, "      Then re-run 'aquarun init'.")
-		openSystemSettingsPane("x-apple.systempreferences:com.apple.Users-Groups-Settings.extension")
+		openSystemSettingsPane(paneUsersGroups)
 		return 1
 	}
 	fmt.Printf("[1/6] Found macOS user %s (uid=%d)\n", user, uid)
@@ -122,7 +160,7 @@ func RunInit(argv []string) int {
 	if len(missingSharing) > 0 {
 		fmt.Fprintf(os.Stderr, "\n[2/6] Please enable in System Settings -> General -> Sharing: %s\n", strings.Join(missingSharing, " + "))
 		fmt.Fprintf(os.Stderr, "      Allow user %q access, then re-run 'aquarun init'.\n", user)
-		openSystemSettingsPane("x-apple.systempreferences:com.apple.Sharing-Settings.extension")
+		openSystemSettingsPane(paneSharing)
 		return 1
 	}
 	fmt.Println("[2/6] Remote Login (:22) and Screen Sharing (:5900) are active")
@@ -167,11 +205,8 @@ func RunInit(argv []string) int {
 	fmt.Printf("[4/6] Saved config (0600): %s\n", *flagConfig)
 
 	if !*flagSkipXCUI {
-		devOut, _ := exec.Command("/usr/sbin/DevToolsSecurity", "-status").CombinedOutput()
-		autoOut, _ := exec.Command("/usr/bin/automationmodetool").CombinedOutput()
-		needDev := !strings.Contains(strings.ToLower(string(devOut)), "enabled")
-		autoLower := strings.ToLower(string(autoOut))
-		needAuto := !strings.Contains(autoLower, "does not require user authentication") && !strings.Contains(autoLower, "automation mode is enabled")
+		needDev := !isDevToolsSecurityEnabled()
+		needAuto := !isAutomationModeEnabled()
 		if needDev || needAuto {
 			fmt.Println("[5/6] XCUITest requires enabling DevToolsSecurity and non-interactive Automation Mode (uses sudo once).")
 			if promptYesNo(os.Stdin, os.Stdout, "      Enable them now?", true) {

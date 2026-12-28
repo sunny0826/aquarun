@@ -17,9 +17,72 @@ jobs:
         with:
           go-version: "1.24"
           cache: false
+      - name: Format and script syntax
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "${unformatted}" ]; then
+            echo "Unformatted Go files:"
+            echo "${unformatted}"
+            exit 1
+          fi
+          bash -n install.sh
       - name: Vet
         run: go vet ./...
       - name: Unit tests
         run: go test -race -count=1 -v ./...
-      - name: Cross-compile static darwin/arm64 binary
-        run: CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist/aquarun ./cmd/aquarun
+      - name: Cross-compile static darwin binaries
+        run: |
+          mkdir -p dist
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist/aquarun-arm64 ./cmd/aquarun
+          CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/aquarun-amd64 ./cmd/aquarun
+      - name: macOS CLI init and agent smoke check
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          CGO_ENABLED=0 go build -trimpath -o dist/aquarun ./cmd/aquarun
+          TMP="$(mktemp -d)"
+          trap 'rm -rf "$TMP"' EXIT
+
+          set +e
+          ./dist/aquarun init --non-interactive --json \
+            --user aquarun_ci_smoke \
+            --config "$TMP/config.json" \
+            --ssh-key "$TMP/id_ci" \
+            --skip-agent > "$TMP/init.json"
+          RC=$?
+          set -e
+          if [ "$RC" -ne 1 ]; then
+            echo "Expected exit code 1 for missing user, got $RC"
+            cat "$TMP/init.json"
+            exit 1
+          fi
+
+          python3 - "$TMP/init.json" "$TMP/config.json" "$TMP/id_ci" <<'PY'
+          import json, os, stat, sys
+          report_path, cfg_path, key_path = sys.argv[1:4]
+          with open(report_path, "r", encoding="utf-8") as f:
+              data = json.load(f)
+          assert data["ready"] is False, data
+          assert data["user"] == "aquarun_ci_smoke", data
+          actions = {a["id"]: a for a in data["next_actions"]}
+          assert "privileged_setup" in actions, actions
+          assert "--privileged --user aquarun_ci_smoke --ssh-pubkey" in actions["privileged_setup"]["command"], actions
+          assert stat.S_IMODE(os.stat(cfg_path).st_mode) == 0o600, oct(os.stat(cfg_path).st_mode)
+          assert stat.S_IMODE(os.stat(key_path).st_mode) == 0o600, oct(os.stat(key_path).st_mode)
+          print("Verified init JSON report and 0600 permissions.")
+          PY
+
+          set +e
+          AQUARUN_USER=evil AQUARUN_SSH_KEY=/tmp/evil ./dist/aquarun init --privileged >/dev/null 2>&1
+          PRIV_RC=$?
+          set -e
+          if [ "$PRIV_RC" -ne 2 ]; then
+            echo "Expected exit code 2 for non-root --privileged, got $PRIV_RC"
+            exit 1
+          fi
+
+          AGENT_OUT="$(./dist/aquarun install-agent --all --dry-run)"
+          echo "$AGENT_OUT"
+          for target in "Agent Skill" "Canonical Rule" "Antigravity Rule" "Codex AGENTS.md" "Claude Code Rule"; do
+            echo "$AGENT_OUT" | grep -q "$target"
+          done
