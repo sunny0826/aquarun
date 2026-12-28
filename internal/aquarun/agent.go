@@ -223,19 +223,27 @@ func RunStatus(argv []string) int {
 		agentSummary = strings.Join(agents, ", ")
 	}
 
+	var githubRunners *RunnerStatusSummary
+	if runtime.GOOS == "darwin" {
+		if summary, ok := quickLocalRunnerStatus(home); ok && summary.Total > 0 {
+			githubRunners = &summary
+		}
+	}
+
 	if *flagJSON {
 		payload := struct {
-			Version       string   `json:"version"`
-			Platform      string   `json:"platform"`
-			ConfigPath    string   `json:"config_path"`
-			ConfigExists  bool     `json:"config_exists"`
-			TargetUser    string   `json:"target_user"`
-			AquaSession   string   `json:"aqua_session"`
-			LoopbackSSH   string   `json:"loopback_ssh"`
-			SharedRoot    string   `json:"shared_root"`
-			PreservePaths []string `json:"preserve_paths,omitempty"`
-			ExtraPaths    []string `json:"extra_paths,omitempty"`
-			AgentHooks    []string `json:"agent_hooks"`
+			Version       string               `json:"version"`
+			Platform      string               `json:"platform"`
+			ConfigPath    string               `json:"config_path"`
+			ConfigExists  bool                 `json:"config_exists"`
+			TargetUser    string               `json:"target_user"`
+			AquaSession   string               `json:"aqua_session"`
+			LoopbackSSH   string               `json:"loopback_ssh"`
+			SharedRoot    string               `json:"shared_root"`
+			PreservePaths []string             `json:"preserve_paths,omitempty"`
+			ExtraPaths    []string             `json:"extra_paths,omitempty"`
+			AgentHooks    []string             `json:"agent_hooks"`
+			GitHubRunners *RunnerStatusSummary `json:"github_runners,omitempty"`
 		}{
 			Version:       Version,
 			Platform:      runtime.GOOS + "/" + runtime.GOARCH,
@@ -248,6 +256,7 @@ func RunStatus(argv []string) int {
 			PreservePaths: cfg.PreservePaths,
 			ExtraPaths:    cfg.ExtraPaths,
 			AgentHooks:    agents,
+			GitHubRunners: githubRunners,
 		}
 		raw, _ := json.MarshalIndent(payload, "", "  ")
 		fmt.Println(string(raw))
@@ -267,5 +276,8 @@ func RunStatus(argv []string) int {
 		fmt.Printf("  extra paths:    %s\n", strings.Join(cfg.ExtraPaths, ", "))
 	}
 	fmt.Printf("  agent hooks:    %s\n", agentSummary)
+	if githubRunners != nil {
+		fmt.Printf("  github runners: %d total (%s)\n", githubRunners.Total, githubRunners.Compact())
+	}
 	return 0
 }

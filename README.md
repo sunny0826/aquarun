@@ -138,6 +138,27 @@ Override any field via CLI flags (`--user`, `--ssh-key`, `--shared-root`, `--tim
 
 > For fully unattended reboot-proof CI on a dedicated Mac mini, prefer single-user auto-login + an HDMI dummy plug + running `actions-runner` as a `LaunchAgent` (no second user needed).
 
+### Manage macOS GitHub Runners (`aquarun runner`)
+
+`aquarun` can also install, adopt, and operate self-hosted GitHub Actions runners on macOS with one binary:
+
+```bash
+aquarun runner plan --json                 # read-only inventory: managed runners, legacy plists, Aqua/auth readiness
+aquarun runner add --url https://github.com/org/repo --actor agent --json
+aquarun runner adopt /path/to/existing-runner --actor agent --json
+aquarun runner detach <id>                  # stop managing without deleting runner dir or _work
+aquarun runner list --discover --remote --json
+aquarun runner update --all --check
+aquarun runner clean --work --dry-run
+aquarun runner doctor --json
+aquarun runner ui                           # local loopback dashboard + audit stream
+```
+
+- **Automatic `offscreen` / `host` mode**: with an offscreen secondary user configured, runner management targets that user by default; otherwise it targets the current user. Override with `--mode host|offscreen`.
+- **Agent-friendly planning and audit**: `plan --json` is read-only; mutations accept `--actor agent` and emit JSON receipts, warnings, next actions, and rollback commands into the local audit stream (`history`).
+- **Existing runners**: `discover`/`adopt` take over an existing `actions.runner.*` LaunchAgent without re-registering or `chown`; `detach` never runs `config.sh remove` and never deletes `_work`.
+- **Lightweight visual panel**: `aquarun runner ui` binds `127.0.0.1` with a session token, shows live states, logs, remnant plists, doctor warnings, and every Agent/CLI/UI action (supports `--read-only --no-open`).
+
 ## AI Coding Agent Integration
 
 The Skill and global rule are embedded directly inside the `aquarun` binary (no repo clone needed). Run:
