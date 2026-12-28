@@ -302,6 +302,11 @@ func TestEmbeddedSkillAndRuleContract(t *testing.T) {
 		"aquarun connect --wait 0",
 		"aquarun check",
 		`from="127.0.0.1,::1"`,
+		"Workflow 3: Manage macOS GitHub Runners (`aquarun runner`)",
+		"aquarun runner plan --json",
+		"--actor agent --json",
+		"aquarun runner ui",
+		"clean --work",
 	} {
 		if !strings.Contains(skill, want) {
 			t.Fatalf("embedded SKILL.md missing %q", want)
@@ -312,6 +317,10 @@ func TestEmbeddedSkillAndRuleContract(t *testing.T) {
 		"aquarun check",
 		"aquarun init --non-interactive --json",
 		"aquarun connect --wait 0",
+		"aquarun runner plan --json",
+		"aquarun runner ui",
+		"--actor agent --json",
+		"PAT",
 	} {
 		if !strings.Contains(rule, want) {
 			t.Fatalf("embedded rules/aquarun.md missing %q", want)

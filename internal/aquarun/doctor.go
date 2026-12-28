@@ -190,6 +190,21 @@ func RunDoctorWithOptions(user, sshKey, sharedRoot string, asJSON bool) int {
 		}
 	}
 
+	if homeDir, homeErr := os.UserHomeDir(); homeErr == nil {
+		if summary, ok := quickLocalRunnerStatus(homeDir); ok && summary.Total > 0 {
+			conflicts := quickLocalLegacyPlistCount(homeDir)
+			detail := fmt.Sprintf("%d managed runner(s) (%s)", summary.Total, summary.Compact())
+			if conflicts > 0 {
+				detail += fmt.Sprintf(", %d legacy actions.runner plist conflict(s)", conflicts)
+			}
+			if summary.Degraded > 0 || summary.PendingAqua > 0 || conflicts > 0 {
+				checks = append(checks, DoctorCheck{Name: "GitHub runners", Status: "WARN", Detail: detail, Fix: "aquarun runner doctor"})
+			} else {
+				checks = append(checks, DoctorCheck{Name: "GitHub runners", Status: "PASS", Detail: detail})
+			}
+		}
+	}
+
 	return printDoctorResult(checks, asJSON)
 }
 

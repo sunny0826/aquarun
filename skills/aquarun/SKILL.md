@@ -1,6 +1,6 @@
 ---
 name: aquarun
-description: "Run macOS native GUI, XCUITest, or Metal GPU E2E tests in a secondary local macOS user's offscreen Aqua desktop via aquarun without stealing primary desktop focus, and guide semi-automated aquarun installation, first-time init setup, post-reboot reconnect, and diagnostics."
+description: "Run macOS native GUI, XCUITest, or Metal GPU E2E tests in a secondary local macOS user's offscreen Aqua desktop via aquarun without stealing primary desktop focus, guide semi-automated aquarun installation, first-time init setup, post-reboot reconnect, and diagnostics, and manage macOS GitHub Actions self-hosted runners safely."
 ---
 
 # macOS Offscreen UI E2E & Setup (`aquarun`)
@@ -43,6 +43,15 @@ Use when the user asks to set up/init `aquarun`, `aquarun` is missing, or `aquar
    aquarun --stage-asset MODEL_PATH=/path/to/model.gguf -- pytest tests/ui/
    ```
 4. Skip `aquarun` for headless unit tests (`go test`, `vitest`, `pytest` without GUI) that do not open windows.
+
+## Workflow 3: Manage macOS GitHub Runners (`aquarun runner`)
+
+Use when the user asks to add, inspect, adopt, repair, update, clean, or remove a self-hosted GitHub Actions runner on their Mac.
+
+1. **Read-only inventory first**: run `aquarun runner plan --json` (or `aquarun runner plan --url <github-url> --json`) to inspect existing managed runners, unmanaged legacy `actions.runner.*` LaunchAgents, Aqua session readiness, and automatic GitHub auth readiness without changing anything.
+2. **Explain before mutating**: summarize the plan in plain language before running `add`, `adopt`, `remove`, or `clean --work`: the automatically selected `offscreen` vs `host` mode, target macOS user, runner install directory, whether an existing legacy plist/runner will be adopted, the token source, and the exact rollback/undo command. Get explicit user confirmation first.
+3. **Execute safely**: run the confirmed command with `--actor agent --json` (for example `aquarun runner add --url <github-url> --actor agent --json`). Never ask the user to paste a long-lived GitHub PAT into chat; rely on `gh auth login`, `GITHUB_TOKEN`/`GH_TOKEN` from the environment, `--token-stdin`, or `AQUARUN_RUNNER_TOKEN`.
+4. **Report and hand off**: return the JSON receipt, status, and rollback command, then tell the user they can open `aquarun runner ui` to visually inspect live runner state and the transparent operation audit stream (including Agent/CLI/UI actors).
 
 ## Boundaries
 

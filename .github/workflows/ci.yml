@@ -86,3 +86,33 @@ jobs:
           for target in "Agent Skill" "Canonical Rule" "Antigravity Rule" "Codex AGENTS.md" "Claude Code Rule"; do
             echo "$AGENT_OUT" | grep -q "$target"
           done
+
+          check_runner_json() {
+            name="$1"
+            expected="$2"
+            shift 2
+            set +e
+            ./dist/aquarun runner "$@" --config "$TMP/runner-config.json" > "$TMP/runner-$name.json" 2> "$TMP/runner-$name.err"
+            RC=$?
+            set -e
+            echo "runner $name -> rc=$RC"
+            if [ "$RC" -ne 0 ]; then
+              cat "$TMP/runner-$name.err"
+              exit 1
+            fi
+            python3 - "$TMP/runner-$name.json" "$expected" <<'PY'
+          import json, sys
+          with open(sys.argv[1], "r", encoding="utf-8") as f:
+              data = json.load(f)
+          assert isinstance(data, dict) and data, data
+          if sys.argv[2] == "doctor":
+              assert data.get("ok") is True and isinstance(data.get("checks"), list), data
+          elif sys.argv[2]:
+              assert data.get("action") == sys.argv[2], data
+          print("Verified runner smoke JSON:", sys.argv[2])
+          PY
+          }
+          check_runner_json plan plan plan --mode host --json
+          check_runner_json list list list --discover --json
+          check_runner_json doctor doctor doctor --json
+          check_runner_json history history history --json

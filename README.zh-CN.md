@@ -118,6 +118,27 @@ aquarun --extra-path ~/flutter/bin -- flutter test integration_test/
 
 > 无人值守专用 Mac mini 仍推荐「关闭 FileVault + 单用户自动登录 + HDMI 欺骗器 + `LaunchAgent` 跑 Runner」，可实现重启 100% 自动恢复。
 
+### macOS GitHub Runner 管理（`aquarun runner`）
+
+`aquarun` 同样提供单二进制管理本机自托管 GitHub Actions Runner：
+
+```bash
+aquarun runner plan --json                 # 只读盘点：受管 runner、未纳管旧 plist、Aqua/GitHub 鉴权现状
+aquarun runner add --url https://github.com/org/repo --actor agent --json
+aquarun runner adopt /path/to/existing-runner --actor agent --json
+aquarun runner detach <id>                  # 解管但不卸载注册、不删除目录或 _work
+aquarun runner list --discover --remote --json
+aquarun runner update --all --check
+aquarun runner clean --work --dry-run
+aquarun runner doctor --json
+aquarun runner ui                           # 本机回环看板 + 操作审计流
+```
+
+- **自动 `offscreen` / `host` 模式**：配置了离屏第二用户时默认托管到该用户，否则默认当前用户；可用 `--mode host|offscreen` 显式覆盖。
+- **Agent 友好**：`plan --json` 全程只读；写操作支持 `--actor agent`，回执包含变更、警告、下一步建议与回滚命令，并写入本地审计流（`history` 可查）。
+- **已有 Runner 无损接管**：`discover`/`adopt` 原地接管旧 `actions.runner.*` LaunchAgent，不重新注册、不跨用户 `chown`；`detach` 不执行 `config.sh remove`、不删除 `_work`。
+- **轻量可视化看板**：`aquarun runner ui` 仅监听 `127.0.0.1` 并带会话令牌，实时展示状态、日志、旧 plist 冲突、体检建议与 Agent/CLI/UI 审计记录（支持 `--read-only --no-open`）。
+
 ## AI Agent 自动识别接入
 
 Skill 与全局规则已经直接内嵌在 `aquarun` 单二进制中（无需 clone 仓库），一条命令即可自动接入本机已安装的 Antigravity / Codex / Claude Code：

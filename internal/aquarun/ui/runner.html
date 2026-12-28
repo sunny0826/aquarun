@@ -1,0 +1,405 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="aquarun-csrf" content="__AQUARUN_CSRF__">
+<meta name="aquarun-refresh" content="__AQUARUN_REFRESH__">
+<title>aquarun GitHub Runner</title>
+<style>
+:root{color-scheme:light dark;--bg:#f5f6f8;--panel:#fff;--panel2:#f8f9fb;--bd:#e5e7eb;--bd2:#cfd5de;--fg:#16181d;--mut:#646b75;--acc:#0a66d8;--ok:#15803d;--okbg:#e8f6ee;--warn:#a15c00;--warnbg:#fdf3e0;--err:#c92a2a;--errbg:#fdecec;--busy:#1762d6;--busybg:#e8f1fe;--gray:#8a9099;--graybg:#eff1f5;--sh:0 12px 32px rgba(15,23,42,.14);--mono:ui-monospace,"SF Mono",Menlo,Consolas,monospace}
+@media(prefers-color-scheme:dark){:root{--bg:#121316;--panel:#191b1f;--panel2:#202328;--bd:#2b2f36;--bd2:#3c424c;--fg:#f1f3f5;--mut:#959ca6;--acc:#58a6ff;--ok:#42c37c;--okbg:#153123;--warn:#e5a53c;--warnbg:#362914;--err:#f27474;--errbg:#3a1d20;--busy:#69abff;--busybg:#172b45;--gray:#767c86;--graybg:#252930;--sh:0 16px 40px rgba(0,0,0,.5)}}
+*{box-sizing:border-box}html,body{margin:0;padding:0;overflow-x:hidden}
+body{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC",sans-serif;background:var(--bg);color:var(--fg);font-size:13px;line-height:1.5;-webkit-font-smoothing:antialiased}
+button,input{font:inherit;color:inherit}code,pre,.mono{font-family:var(--mono);font-variant-numeric:tabular-nums}[hidden]{display:none!important}
+.g1{display:grid;grid-template-columns:minmax(0,1fr);min-width:0}
+.fx{display:flex;align-items:center;flex-wrap:wrap;min-width:0}
+.topbar{position:sticky;top:0;z-index:10;background:color-mix(in srgb,var(--bg) 92%,transparent);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);border-bottom:1px solid var(--bd)}
+.topbar-in{max-width:1040px;margin:0 auto;padding:10px 20px;gap:8px 14px}
+.brand{gap:8px}.brand h1{margin:0;font-size:14px;font-weight:600;letter-spacing:-.01em}
+.logo{display:inline-flex;align-items:center;height:22px;padding:0 7px;border-radius:5px;background:var(--fg);color:var(--bg);font:600 11px/1 var(--mono)}
+.env-tags{display:inline-flex;align-items:center;gap:6px;color:var(--mut);font:11.5px/1 var(--mono);font-variant-numeric:tabular-nums}
+.env-tags span+span{padding-left:6px;border-left:1px solid var(--bd)}
+.top-right{gap:8px;margin-left:auto}
+.aqua-chip{display:inline-flex;align-items:center;gap:6px;height:28px;padding:0 9px;border-radius:6px;border:1px solid var(--bd);background:var(--panel);font-size:12px}
+.aqua-chip.ok{background:var(--okbg);border-color:transparent;color:var(--ok);font-weight:500}
+.aqua-chip.warn{background:var(--warnbg);border-color:transparent;color:var(--warn);font-weight:500}
+.aqua-chip.muted{background:var(--graybg);border-color:transparent;color:var(--mut)}
+.seg{display:inline-flex;align-items:stretch;height:28px;border:1px solid var(--bd);border-radius:6px;background:var(--panel);overflow:hidden}
+.seg-item{display:inline-flex;align-items:center;gap:4px;padding:0 8px;font-size:11.5px;color:var(--mut)}
+.seg-item+.seg-item{border-left:1px solid var(--bd)}
+.seg-item b{color:var(--fg);font-weight:600;font-variant-numeric:tabular-nums}
+.dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--gray);flex:0 0 auto}
+.dot.idle{background:var(--ok)}.dot.busy{background:var(--busy);animation:pulse 1.6s ease-in-out infinite}.dot.pending{background:var(--warn)}.dot.degraded{background:var(--err)}
+@keyframes pulse{0%,100%{opacity:1}50%{opacity:.35}}@media(prefers-reduced-motion:reduce){.dot.busy{animation:none}}
+.btn{appearance:none;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;height:28px;padding:0 10px;border-radius:6px;border:1px solid var(--bd);background:var(--panel);font-size:12px;line-height:1;white-space:nowrap}
+.btn:hover:not(:disabled){background:var(--panel2);border-color:var(--bd2)}.btn:disabled{opacity:.38;cursor:not-allowed}
+.btn.primary{background:var(--acc);border-color:var(--acc);color:#fff}
+.btn.danger{color:var(--err)}.btn.danger.solid{background:var(--err);border-color:var(--err);color:#fff}
+.btn.sm{height:24px;padding:0 8px;font-size:11.5px;border-radius:5px}.btn.tiny{height:22px;padding:0 7px;font-size:11px;border-radius:4px}
+.btn.ghost{background:transparent;border-color:transparent;color:var(--mut)}.btn.ghost:hover:not(:disabled){background:var(--graybg);color:var(--fg)}
+.check-ctl{display:inline-flex;align-items:center;gap:5px;height:28px;padding:0 2px;color:var(--mut);font-size:12px;cursor:pointer;white-space:nowrap;user-select:none}
+.check-ctl input{margin:0;width:13px;height:13px;accent-color:var(--acc)}
+main{max-width:1040px;margin:0 auto;padding:18px 20px 52px;gap:16px}
+.banner{padding:9px 14px;border-radius:8px;font-size:12px;border:1px solid var(--bd);background:var(--panel)}.banner.err{background:var(--errbg);border-color:transparent;color:var(--err)}
+.card{background:var(--panel);border:1px solid var(--bd);border-radius:10px;min-width:0;overflow:hidden}
+.card-head{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 16px;border-bottom:1px solid var(--bd);min-height:40px}
+.card-head h2{margin:0;font-size:13px;font-weight:600}.head-meta{color:var(--mut);font-size:11.5px;font-variant-numeric:tabular-nums}
+.empty{color:var(--mut);font-size:12.5px;padding:18px 16px}
+.row-item,.chk-item,.ev-item{padding:13px 16px;border-bottom:1px solid var(--bd);gap:8px}.row-item:last-child,.chk-item:last-child,.ev-item:last-child{border-bottom:0}
+.chk-item,.ev-item{padding:11px 16px;gap:5px}
+.row-top{justify-content:space-between;gap:8px 12px}.row-title{gap:7px}.row-actions{gap:5px;margin-left:auto}
+.runner-id{font:600 13px/1.3 var(--mono);word-break:break-word}
+.st-lbl{font-size:12px;font-weight:500}.st-lbl.idle{color:var(--ok)}.st-lbl.busy{color:var(--busy)}.st-lbl.pending{color:var(--warn)}.st-lbl.degraded{color:var(--err)}.st-lbl.stopped{color:var(--mut)}
+.tag{display:inline-flex;align-items:center;height:20px;padding:0 6px;border-radius:4px;font-size:11px;line-height:1;background:var(--graybg);color:var(--mut);border:1px solid transparent;white-space:nowrap;font-variant-numeric:tabular-nums}
+.tag.mono{font-family:var(--mono)}.tag.mode{color:var(--acc);background:transparent;border-color:var(--bd);font-family:var(--mono)}.tag.ver{color:var(--fg);background:var(--panel2);border-color:var(--bd);font-family:var(--mono)}
+.tag.ok{color:var(--ok);background:var(--okbg)}.tag.busy{color:var(--busy);background:var(--busybg)}.tag.warn{color:var(--warn);background:var(--warnbg)}.tag.err{color:var(--err);background:var(--errbg)}
+.kv-grid{gap:4px}.kv-row{display:grid;grid-template-columns:64px minmax(0,1fr);gap:10px;align-items:baseline;min-width:0}
+.kv-k{color:var(--mut);font-size:11.5px;white-space:nowrap}.kv-val{font-size:12px;min-width:0;overflow-wrap:anywhere}.kv-in{display:flex;align-items:center;flex-wrap:nowrap;gap:6px;min-width:0}
+.path-el{display:inline-flex;align-items:baseline;min-width:0;max-width:100%;font:11.5px/1.4 var(--mono);overflow:hidden;white-space:nowrap}
+.path-pre{color:var(--mut);overflow:hidden;text-overflow:ellipsis;min-width:0;flex:0 10 auto}.path-sep{color:var(--mut);flex:0 0 auto}.path-base{color:var(--fg);font-weight:500;overflow:hidden;text-overflow:ellipsis;min-width:0;flex:0 1 auto}
+.cp-lk{appearance:none;cursor:pointer;border:0;background:none;padding:0 5px;height:18px;border-radius:4px;color:var(--mut);font-size:11px;white-space:nowrap;flex:0 0 auto}.cp-lk:hover{background:var(--graybg);color:var(--fg)}
+.metrics{gap:4px 16px;font-size:12px}.metric{display:inline-flex;align-items:baseline;gap:5px;white-space:nowrap}.metric span{color:var(--mut);font-size:11.5px}.metric b{font:600 11.5px/1.3 var(--mono);font-variant-numeric:tabular-nums}
+.warn-lines{margin:0;padding:0;list-style:none;gap:2px}.warn-lines li{color:var(--warn);font-size:11.5px;overflow-wrap:anywhere}
+.cli-hint{border-top:1px solid var(--bd)}.cli-hint summary{cursor:pointer;padding:9px 16px;color:var(--mut);font-size:12px;user-select:none}.cli-hint summary:hover{color:var(--fg)}
+.cli-body{padding:0 16px 13px;gap:7px}
+.cmd-row{display:flex;align-items:center;gap:8px;padding:2px 2px 2px 10px;border-radius:6px;background:var(--panel2);border:1px solid var(--bd);min-width:0}
+.cmd-text{flex:1 1 auto;min-width:0;font:11.5px/22px var(--mono);white-space:nowrap;overflow-x:auto;scrollbar-width:none}.cmd-text::-webkit-scrollbar{display:none}
+.chk-top,.ev-top{gap:7px}.chk-title,.ev-act{font-weight:600;font-size:12.5px}.chk-desc{color:var(--mut);font-size:12px;overflow-wrap:anywhere}
+.ev-time{color:var(--mut);font:11px/1 var(--mono);font-variant-numeric:tabular-nums}.ev-id{font:11.5px/1 var(--mono);color:var(--mut)}.ev-msg{font-size:12.5px;overflow-wrap:anywhere}.ev-foot{gap:8px}
+.actor{display:inline-flex;align-items:center;height:18px;padding:0 6px;border-radius:4px;font:600 10.5px/1 var(--mono);background:var(--graybg);color:var(--mut)}
+.actor.agent{background:var(--busybg);color:var(--busy)}.actor.cli{background:var(--warnbg);color:var(--warn)}.actor.ui{background:var(--okbg);color:var(--ok)}
+.ev-extra{margin-top:4px;gap:6px;padding:4px;border-radius:10px;background:var(--panel2);border:1px solid var(--bd)}
+.ev-extra .cmd-row{background:var(--panel)}
+.chg-list{margin:0;padding:0;list-style:none;border-radius:6px;border:1px solid var(--bd);background:var(--panel);overflow:hidden}
+.chg-row{padding:7px 10px;border-bottom:1px solid var(--bd);gap:3px;font-size:11.5px}.chg-row:last-child{border-bottom:0}
+.chg-top{gap:6px}.chg-tag{font:10.5px/1.4 var(--mono);padding:1px 5px;border-radius:4px;background:var(--graybg);color:var(--mut);white-space:nowrap}.chg-sum{min-width:0;overflow-wrap:anywhere}
+.sub-bar{padding:8px 16px;background:var(--panel2);border-bottom:1px solid var(--bd);font-size:11px;font-weight:600;color:var(--mut)}
+.drawer-bg{position:fixed;inset:0;z-index:29;background:rgba(0,0,0,.3)}
+.drawer{position:fixed;top:0;right:0;bottom:0;z-index:30;width:min(640px,95vw);display:flex;flex-direction:column;background:var(--panel);border-left:1px solid var(--bd);box-shadow:var(--sh)}
+.drawer-head{gap:6px;padding:11px 16px;border-bottom:1px solid var(--bd)}.drawer-head h2{margin:0;font-size:13.5px;font-weight:600;display:inline-flex;align-items:center;gap:8px;margin-right:auto}
+.drawer-tabs{display:flex;gap:4px;border-bottom:1px solid var(--bd);padding:4px 16px 0;background:var(--panel2)}
+.tab{appearance:none;cursor:pointer;background:none;border:0;padding:7px 10px 8px;font-size:12px;color:var(--mut);border-bottom:2px solid transparent;margin-bottom:-1px}.tab.active{color:var(--fg);border-bottom-color:var(--acc);font-weight:600}
+.drawer-path{padding:8px 16px;border-bottom:1px solid var(--bd);display:flex;align-items:center;min-width:0}
+.log-pre{margin:0;padding:13px 16px;flex:1 1 auto;overflow:auto;font:11.5px/1.6 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere;background:var(--bg)}
+.modal-bg{position:fixed;inset:0;z-index:40;background:rgba(0,0,0,.38);display:flex;align-items:center;justify-content:center;padding:16px}
+.modal-box{width:min(600px,100%);max-height:84vh;display:flex;flex-direction:column;overflow:hidden;background:var(--panel);border:1px solid var(--bd);border-radius:10px;box-shadow:var(--sh)}
+.modal-top{gap:8px;padding:12px 16px;border-bottom:1px solid var(--bd);flex:0 0 auto}.modal-top h3{margin:0;font-size:14px;font-weight:600;display:inline-flex;align-items:center;gap:8px;margin-right:auto;min-width:0}
+.modal-body{padding:14px 16px;overflow-y:auto;flex:1 1 auto;gap:12px;align-content:start}
+.modal-text{margin:0;font-size:12.5px;overflow-wrap:anywhere}
+.modal-pre{margin:0;padding:8px 10px;border-radius:6px;background:var(--panel2);border:1px solid var(--bd);font:11.5px/1.5 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere;max-height:180px;overflow:auto}
+.modal-actions{justify-content:flex-end;gap:8px;padding:10px 16px;border-top:1px solid var(--bd);background:var(--panel2);flex:0 0 auto}
+.field-box{padding:10px 12px;border-radius:6px;background:var(--panel2);border:1px solid var(--bd);gap:6px}.field-grp{gap:5px}.field-lbl{font-size:11.5px;color:var(--mut)}
+.input{width:100%;height:30px;padding:0 9px;border-radius:6px;border:1px solid var(--bd);background:var(--panel);font:12px/1 var(--mono)}
+.toast{position:fixed;left:50%;bottom:20px;transform:translateX(-50%);z-index:60;padding:8px 14px;border-radius:7px;background:var(--fg);color:var(--bg);font-size:12px;max-width:min(520px,90vw);overflow-wrap:anywhere;box-shadow:var(--sh)}
+.toast.error{background:var(--err);color:#fff}.muted{color:var(--mut)}
+@media(max-width:740px){.topbar-in{padding:9px 12px}main{padding:12px 12px 44px}.top-right,.row-actions{margin-left:0;width:100%}.row-actions{padding-top:4px}.kv-row{grid-template-columns:52px minmax(0,1fr);gap:8px}.seg{max-width:100%;overflow-x:auto}}
+</style>
+</head>
+<body>
+<header class="topbar"><div class="topbar-in fx">
+  <div class="brand fx"><span class="logo">aquarun</span><h1>GitHub Runner</h1><div class="env-tags" id="env-meta"></div><span class="tag warn" id="readonly-tag" hidden>只读</span></div>
+  <div class="top-right fx"><div class="aqua-chip muted" id="aqua-chip"></div><div class="seg" id="summary-seg"></div><button class="btn" type="button" id="btn-refresh">刷新</button><label class="check-ctl"><input type="checkbox" id="auto-refresh" checked> 自动 <span id="refresh-sec" class="mono"></span></label></div>
+</div></header>
+<main class="g1">
+  <div class="banner err" id="auth-banner" hidden>会话已失效，请重新打开终端中的访问链接。</div>
+  <section class="card">
+    <div class="card-head"><h2>受管 Runner</h2><span class="head-meta mono" id="last-refresh"></span></div>
+    <div class="g1" id="runners-list"></div>
+    <details class="cli-hint"><summary>CLI 命令</summary>
+      <div class="cli-body g1">
+        <div class="cmd-row"><code class="cmd-text">aquarun runner plan --url &lt;github-repo-url&gt;</code><button class="btn tiny" type="button" data-copy="aquarun runner plan --url &lt;github-repo-url&gt;">复制</button></div>
+        <div class="cmd-row"><code class="cmd-text">aquarun runner add --url &lt;github-repo-url&gt;</code><button class="btn tiny" type="button" data-copy="aquarun runner add --url &lt;github-repo-url&gt;">复制</button></div>
+        <div class="cmd-row"><code class="cmd-text">aquarun runner remove &lt;id&gt;</code><button class="btn tiny" type="button" data-copy="aquarun runner remove &lt;id&gt;">复制</button></div>
+      </div>
+    </details>
+  </section>
+  <section class="card" id="discovered-section" hidden>
+    <div class="card-head"><h2>未托管 Runner</h2><span class="head-meta" id="discovered-count"></span></div>
+    <div class="g1" id="discovered-list"></div>
+  </section>
+  <section class="card" id="doctor-section" hidden>
+    <div class="card-head"><h2>环境检查</h2><span class="head-meta" id="doctor-summary"></span></div>
+    <div class="g1" id="doctor-list"></div>
+  </section>
+  <section class="card">
+    <div class="card-head"><h2>操作记录</h2><span class="head-meta" id="events-count"></span></div>
+    <div class="g1" id="warnings-box"></div>
+    <div class="g1" id="next-actions-box"></div>
+    <div class="g1" id="events-list"></div>
+  </section>
+</main>
+<div class="drawer-bg" id="drawer-backdrop" hidden></div>
+<aside class="drawer" id="log-drawer" hidden>
+  <div class="drawer-head fx"><h2 id="log-title">日志</h2><button class="btn sm" type="button" id="log-copy-path">复制路径</button><button class="btn sm" type="button" id="log-refresh">刷新</button><button class="btn sm" type="button" id="log-close">关闭</button></div>
+  <div class="drawer-tabs"><button class="tab active" type="button" id="log-tab-launchd">服务日志</button><button class="tab" type="button" id="log-tab-diag">诊断日志</button></div>
+  <div class="drawer-path" id="log-path"></div>
+  <pre class="log-pre" id="log-content"></pre>
+</aside>
+<div class="modal-bg" id="modal-root" hidden><div class="modal-box" id="modal-box"></div></div>
+<div class="toast" id="toast" hidden></div>
+<script>
+(() => {
+'use strict';
+const $ = s => document.querySelector(s);
+const CSRF = ($('meta[name="aquarun-csrf"]') || {}).content || '';
+let refreshSec = parseInt(($('meta[name="aquarun-refresh"]') || {}).content, 10) || 3;
+let overview = null, autoRefresh = true, loading = false, timer = null, toastTimer = null, logState = { id: null, diag: 0, path: '' };
+const clear = n => { while (n && n.firstChild) n.removeChild(n.firstChild); };
+function E(tag, attrs, ...kids) {
+  const n = document.createElement(tag);
+  if (attrs) for (const k in attrs) {
+    const v = attrs[k]; if (v === null || v === undefined || v === false) continue;
+    if (k === 'text') n.textContent = String(v); else if (k === 'class') n.className = v;
+    else if (k.slice(0, 2) === 'on') n.addEventListener(k.slice(2).toLowerCase(), v);
+    else n.setAttribute(k, v === true ? '' : String(v));
+  }
+  kids.flat().forEach(c => { if (c !== null && c !== undefined && c !== false) n.appendChild(typeof c === 'string' ? document.createTextNode(c) : c); });
+  return n;
+}
+const S = (cls, text, title) => E('span', { class: cls, text: text, title: title || null });
+const B = (label, click, cls, dis) => E('button', { class: 'btn ' + (cls || ''), type: 'button', text: label, disabled: !!dis, onclick: click });
+function toast(msg, err) {
+  const n = $('#toast'); n.textContent = msg || ''; n.className = 'toast' + (err ? ' error' : ''); n.hidden = false;
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => { n.hidden = true; }, 3200);
+}
+function copyText(text) {
+  const v = String(text || ''); if (!v) return toast('无内容可复制', true);
+  const ok = () => toast('已复制');
+  const fb = () => { const ta = E('textarea', { style: 'position:fixed;opacity:0' }); ta.value = v; document.body.appendChild(ta); ta.select(); let g = false; try { g = document.execCommand('copy'); } catch {} document.body.removeChild(ta); g ? ok() : toast('复制失败', true); };
+  navigator.clipboard && navigator.clipboard.writeText ? navigator.clipboard.writeText(v).then(ok, fb) : fb();
+}
+const parse = r => r.json().then(d => ({ status: r.status, data: d }), () => ({ status: r.status, data: { ok: false, error: `HTTP ${r.status}` } }));
+const apiGet = p => fetch(p, { headers: { Accept: 'application/json' }, credentials: 'same-origin', cache: 'no-store' }).then(parse);
+const apiPost = (p, b) => fetch(p, { method: 'POST', credentials: 'same-origin', cache: 'no-store', body: JSON.stringify(b || {}), headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'X-Aquarun-CSRF': CSRF } }).then(parse);
+const is401 = r => { if (r.status === 401) { $('#auth-banner').hidden = false; if (timer) { clearInterval(timer); timer = null; } return true; } return false; };
+const fmtVer = v => { const s = String(v || '').trim(); return !s ? 'dev' : /^[0-9]/.test(s) ? 'v' + s : s; };
+function fmtTime(iso, tOnly) {
+  if (!iso) return ''; const d = new Date(iso); if (isNaN(d)) return iso;
+  const p = n => String(n).padStart(2, '0'), h = `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+  return tOnly ? h : `${p(d.getMonth() + 1)}-${p(d.getDate())} ${h}`;
+}
+function fmtBytes(n) {
+  let v = Number(n) || 0; if (v <= 0) return '—';
+  const u = ['B', 'KB', 'MB', 'GB', 'TB']; let i = 0;
+  while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
+  return (i ? v.toFixed(1) : String(v)) + ' ' + u[i];
+}
+function splitPath(raw) {
+  const s = String(raw || '').trim(); if (!s) return { pre: '', sep: '', base: '—', full: '' };
+  let norm = s.replace(/^\/Users\/[^/]+(?=\/|$)/, '~');
+  if (norm.indexOf('/') === -1) return { pre: '', sep: '', base: norm, full: s };
+  const parts = norm.split('/').filter(Boolean), abs = norm.startsWith('/');
+  if (parts.length <= 1) return { pre: '', sep: abs ? '/' : '', base: parts[0] || norm, full: s };
+  const base = parts[parts.length - 1], dirs = parts.slice(0, -1);
+  let pre = (abs ? '/' : '') + dirs.join('/');
+  if (dirs.length > 3) {
+    const head = abs ? '/' + dirs[0] : dirs[0], tail = dirs.slice(-2).join('/');
+    pre = `${head}/…/${tail}`;
+  }
+  return { pre, sep: '/', base, full: s };
+}
+function pathView(raw, withCopy) {
+  const p = splitPath(raw), el = E('span', { class: 'path-el', title: p.full || null }, p.pre ? S('path-pre', p.pre) : null, p.sep ? S('path-sep', p.sep) : null, S('path-base', p.base));
+  return !withCopy || !p.full ? el : E('div', { class: 'kv-in' }, el, E('button', { class: 'cp-lk', type: 'button', text: '复制', onclick: () => copyText(p.full) }));
+}
+const compactPaths = t => String(t || '').replace(/\/(?:Users|var|private|Volumes|Library)\/[^\s'",)]+/g, m => { const p = splitPath(m); return p.pre + p.sep + p.base; });
+function fmtRepo(raw) {
+  const s = String(raw || '').trim(); if (!s) return { text: '—', full: '' };
+  const gh = s.match(/^https?:\/\/github\.com\/(.+?)(?:\.git)?\/?$/i);
+  return { text: gh ? gh[1] : s.replace(/^https?:\/\//i, '').replace(/\/$/, ''), full: s };
+}
+function stMeta(s) {
+  if (s === 'running_idle') return { cls: 'idle', text: '空闲', tag: 'ok' };
+  if (s === 'running_busy') return { cls: 'busy', text: '执行中', tag: 'busy' };
+  if (s === 'pending_aqua') return { cls: 'pending', text: '等待 Aqua', tag: 'warn' };
+  if (s === 'degraded' || s === 'failed' || s === 'busy') return { cls: 'degraded', text: s === 'busy' ? '任务忙碌' : s === 'failed' ? '失败' : '异常', tag: 'err' };
+  if (s === 'detached') return { cls: 'pending', text: '已解除托管', tag: 'warn' };
+  return { cls: 'stopped', text: '已停止', tag: '' };
+}
+const ACT = { add: '新增', adopt: '接管', detach: '解除托管', start: '启动', stop: '停止', restart: '重启', remove: '移除', update: '升级', clean: '清理' };
+const ACTOR = { agent: 'Agent', cli: 'CLI', ui: 'UI' };
+const KIND = { confirm_user: ['待确认', 'warn'], user_auth: ['需要鉴权', 'warn'], user_gui: ['需要 Aqua 会话', 'warn'], agent_auto: ['可执行', 'ok'] };
+const modeLbl = v => v.mode === 'offscreen' ? `offscreen (${v.user || '?'})` : (v.mode || 'host');
+const kv = (k, node) => E('div', { class: 'kv-row' }, S('kv-k', k), E('div', { class: 'kv-val' }, node));
+const metric = (k, v) => E('span', { class: 'metric' }, E('span', { text: k }), E('b', { text: v }));
+const cmdRow = (cmd, lbl) => E('div', { class: 'cmd-row' }, E('code', { class: 'cmd-text', text: cmd, title: cmd }), B(lbl || '复制', () => copyText(cmd), 'tiny'));
+function chgRow(c) {
+  const sum = compactPaths(c.summary || ''), isP = c.target && c.target.indexOf('/') !== -1;
+  return E('li', { class: 'chg-row g1' }, E('div', { class: 'chg-top fx' }, S('chg-tag', `${c.kind || ''}/${c.action || ''}`), sum ? S('chg-sum', sum, c.summary || '') : null), isP ? pathView(c.target, true) : (c.target ? S('mono muted', c.target) : null));
+}
+function render() {
+  if (!overview) return;
+  const ro = !!overview.read_only; $('#readonly-tag').hidden = !ro; $('#auth-banner').hidden = true;
+  const em = $('#env-meta'); clear(em);
+  [fmtVer(overview.version), overview.platform || '', overview.default_mode || 'host'].filter(Boolean).forEach(t => em.appendChild(E('span', { text: t })));
+  $('#refresh-sec').textContent = refreshSec + 's';
+  const lr = $('#last-refresh'); lr.textContent = '更新 ' + fmtTime(overview.generated_at, true); lr.title = overview.generated_at || '';
+  const a = overview.aqua || {}, chip = $('#aqua-chip'), ready = !!a.ready, conf = !!a.configured;
+  clear(chip); chip.className = 'aqua-chip ' + (ready ? 'ok' : conf ? 'warn' : 'muted'); if (a.detail) chip.title = a.detail;
+  chip.appendChild(E('span', { class: 'dot ' + (ready ? 'idle' : conf ? 'pending' : 'stopped') }));
+  chip.appendChild(S('', 'Aqua ' + (ready ? '就绪' : conf ? '未连接' : '未知')));
+  if (a.user) chip.appendChild(S('mono', a.user));
+  if (!ready) chip.appendChild(B('复制连接命令', () => copyText(a.connect_command || 'aquarun connect --wait 0'), 'tiny'));
+  const s = overview.summary || {}, seg = $('#summary-seg'); clear(seg);
+  [['总数', s.total], ['空闲', s.running_idle], ['执行中', s.running_busy], ['待连接', s.pending_aqua], ['异常', s.degraded]].forEach(([k, v]) => seg.appendChild(E('span', { class: 'seg-item' }, E('span', { text: k }), E('b', { text: String(v || 0) }))));
+  const disc = overview.discovered || [];
+  renderRunners(overview.runners || [], ro); renderDiscovered(disc, ro); renderDoctor(overview.doctor_checks || [], disc.length > 0); renderEvents(overview, disc.length > 0);
+}
+function renderRunners(list, ro) {
+  const box = $('#runners-list'); clear(box);
+  if (!list.length) return box.appendChild(E('div', { class: 'empty', text: '暂无受管 Runner' }));
+  list.forEach(v => {
+    const info = stMeta(v.state), running = v.state === 'running_idle' || v.state === 'running_busy', repo = fmtRepo(v.github_url);
+    box.appendChild(E('article', { class: 'row-item g1' },
+      E('div', { class: 'row-top fx' },
+        E('div', { class: 'row-title fx' }, E('span', { class: 'dot ' + info.cls }), E('strong', { class: 'runner-id', text: v.id }), S('st-lbl ' + info.cls, info.text), S('tag mode', modeLbl(v)), S('tag ' + (v.session_type === 'Background' ? 'busy' : 'ok'), v.session_type || 'Aqua'), v.installed_version ? S('tag ver', fmtVer(v.installed_version)) : null, v.adopted ? S('tag warn', '已接管') : null, v.ephemeral ? S('tag', 'Ephemeral') : null),
+        E('div', { class: 'row-actions fx' }, B('启动', () => runAction(v.id, 'start', {}, '启动'), 'sm', ro || running), B('停止', () => runAction(v.id, 'stop', {}, '停止'), 'sm', ro || v.state === 'stopped' || v.state === 'pending_aqua'), B('重启', () => runAction(v.id, 'restart', {}, '重启'), 'sm', ro || !v.dir_exists), B('日志', () => openLogs(v.id, 0), 'sm'), B('解除托管', () => openDetachModal(v), 'sm danger', ro), B('复制命令', () => copyText('aquarun runner status ' + v.id), 'sm ghost'))
+      ),
+      E('div', { class: 'kv-grid g1' }, kv('仓库', S('mono', repo.text, repo.full)), kv('目录', pathView(v.dir, true)), kv('运行', E('div', { class: 'metrics fx' }, metric('Runner 名称', v.agent_name || '—'), metric('PID', v.pid ? String(v.pid) : '—'), v.worker_pid ? metric('Worker PID', String(v.worker_pid)) : null, metric('_work', fmtBytes(v.disk_bytes)), v.last_exit_code ? metric('退出码', String(v.last_exit_code)) : null))),
+      (v.warnings && v.warnings.length) ? E('ul', { class: 'warn-lines g1' }, v.warnings.map(w => E('li', { text: compactPaths(w), title: w }))) : null
+    ));
+  });
+}
+function runAction(id, action, body, label) {
+  return apiPost(`/api/runners/${encodeURIComponent(id)}/${action}`, body || {}).then(r => {
+    if (is401(r)) return;
+    if (r.status === 409) { const d = r.data || {}; return showBusyModal(label, d.worker_pid, d.error, () => runAction(id, action, Object.assign({}, body || {}, { force: true }), label)); }
+    if (r.status >= 200 && r.status < 300 && r.data && r.data.ok) { toast(r.data.summary || (label + '完成')); refreshOverview(); }
+    else toast((r.data && r.data.error) || (label + '失败'), true);
+  }).catch(e => toast('请求失败：' + e.message, true));
+}
+function renderDiscovered(list, ro) {
+  $('#discovered-section').hidden = list.length === 0; $('#discovered-count').textContent = list.length ? `${list.length} 项` : '';
+  const box = $('#discovered-list'); clear(box);
+  list.forEach(d => {
+    const info = stMeta(d.busy ? 'running_busy' : d.running ? 'running_idle' : 'stopped'), repo = fmtRepo(d.github_url);
+    box.appendChild(E('article', { class: 'row-item g1' },
+      E('div', { class: 'row-top fx' },
+        E('div', { class: 'row-title fx' }, E('span', { class: 'dot ' + info.cls }), E('strong', { class: 'runner-id', text: d.agent_name || 'legacy-runner' }), S('st-lbl ' + info.cls, info.text), S('tag mode', modeLbl(d)), d.pid ? S('tag ver', 'PID ' + d.pid) : null, d.worker_pid ? S('tag busy', 'Worker ' + d.worker_pid) : null),
+        E('div', { class: 'row-actions fx' }, B('接管', () => openAdoptModal(d), 'sm primary', ro), d.suggested_adopt_command ? B('复制命令', () => copyText(d.suggested_adopt_command), 'sm ghost') : null)
+      ),
+      E('div', { class: 'kv-grid g1' }, kv('仓库', S('mono', repo.text, repo.full)), kv('目录', pathView(d.dir, true)), kv('服务标签', S('mono', d.legacy_label || '—')), kv('plist', pathView(d.legacy_plist_path, true))),
+      (d.warnings && d.warnings.length) ? E('ul', { class: 'warn-lines g1' }, d.warnings.map(w => E('li', { text: compactPaths(w), title: w }))) : null
+    ));
+  });
+}
+function renderDoctor(checks, hasDisc) {
+  const issues = checks.filter(c => c && (c.status === 'WARN' || c.status === 'FAIL') && !(hasDisc && c.status === 'WARN' && c.name === 'Legacy LaunchAgents'));
+  $('#doctor-section').hidden = issues.length === 0; $('#doctor-summary').textContent = issues.length ? `${issues.length} 项警告` : '';
+  const box = $('#doctor-list'); clear(box);
+  issues.forEach(c => box.appendChild(E('div', { class: 'chk-item g1' }, E('div', { class: 'chk-top fx' }, S('tag ' + (c.status === 'FAIL' ? 'err' : 'warn'), c.status), S('chk-title', c.name || '')), c.detail ? E('div', { class: 'chk-desc', text: compactPaths(c.detail), title: c.detail }) : null, c.fix ? cmdRow(c.fix) : null)));
+}
+function renderEvents(ov, hasDisc) {
+  const wbox = $('#warnings-box'); clear(wbox);
+  (ov.warnings || []).forEach(w => wbox.appendChild(E('div', { class: 'chk-item g1' }, E('div', { class: 'chk-top fx' }, S('tag warn', '警告'), S('chk-desc', compactPaths(w), w)))));
+  const nbox = $('#next-actions-box'); clear(nbox);
+  const actions = (ov.next_actions || []).filter(a => !(hasDisc && a && String(a.id || '').startsWith('adopt_')));
+  if (actions.length) {
+    nbox.appendChild(E('div', { class: 'sub-bar', text: '待处理' }));
+    actions.forEach(a => { const km = KIND[a.kind] || [a.kind || '建议', '']; nbox.appendChild(E('div', { class: 'chk-item g1' }, E('div', { class: 'chk-top fx' }, S('tag ' + km[1], km[0]), S('chk-desc', compactPaths(a.summary || a.id || ''), a.summary || '')), a.command ? cmdRow(a.command) : null, a.url ? S('mono muted', a.url) : null)); });
+  }
+  const ebox = $('#events-list'); clear(ebox);
+  const events = ov.events || []; $('#events-count').textContent = events.length ? `${events.length} 条` : '';
+  if (!events.length) return ebox.appendChild(E('div', { class: 'empty', text: '暂无操作记录' }));
+  events.forEach(ev => ebox.appendChild(eventRow(ev)));
+}
+function eventRow(ev) {
+  const raw = (ev.actor || 'unknown').trim(), low = raw.toLowerCase(), aCls = 'actor' + (low === 'agent' || low === 'cli' || low === 'ui' ? ' ' + low : ''), sm = ev.status ? stMeta(ev.status) : null;
+  const row = E('div', { class: 'ev-item g1' }, E('div', { class: 'ev-top fx' }, S('ev-time', fmtTime(ev.time, false), ev.time || ''), S(aCls, ACTOR[low] || raw), S('ev-act', ACT[ev.action] || ev.action || '操作'), ev.runner_id ? S('ev-id', ev.runner_id) : null, sm ? S('tag ' + sm.tag, sm.text) : null), ev.message ? E('div', { class: 'ev-msg', text: compactPaths(ev.message), title: ev.message }) : null);
+  const chgs = ev.changes || [];
+  if (chgs.length || ev.rollback_command) {
+    const extra = E('div', { class: 'ev-extra g1' }); extra.hidden = true;
+    if (chgs.length) extra.appendChild(E('ul', { class: 'chg-list g1' }, chgs.map(chgRow)));
+    if (ev.rollback_command) extra.appendChild(cmdRow(ev.rollback_command, '复制回滚命令'));
+    const cnt = chgs.length ? ` (${chgs.length})` : '';
+    const tog = B('查看变更' + cnt, () => { extra.hidden = !extra.hidden; tog.textContent = (extra.hidden ? '查看变更' : '收起变更') + cnt; }, 'tiny');
+    row.appendChild(E('div', { class: 'ev-foot fx' }, tog, ev.rollback_command ? B('复制回滚命令', () => copyText(ev.rollback_command), 'tiny ghost') : null));
+    row.appendChild(extra);
+  }
+  return row;
+}
+function showModal(titleNode, body, buttons) {
+  const box = $('#modal-box'); clear(box);
+  const bd = E('div', { class: 'modal-body g1' }); (body || []).forEach(c => { if (c) bd.appendChild(c); });
+  const h3 = E('h3'); (Array.isArray(titleNode) ? titleNode : [titleNode]).forEach(t => { if (t) h3.appendChild(typeof t === 'string' ? document.createTextNode(t) : t); });
+  box.append(E('div', { class: 'modal-top fx' }, h3, B('关闭', closeModal, 'tiny')), bd, E('div', { class: 'modal-actions fx' }, buttons || []));
+  $('#modal-root').hidden = false;
+}
+function closeModal() { $('#modal-root').hidden = true; clear($('#modal-box')); }
+function showBusyModal(label, pid, errText, onForce) {
+  showModal('Runner 正在执行任务', [E('p', { class: 'modal-text', text: `Worker${pid ? ' PID ' + pid : ''} 正在执行构建，继续${label}可能中断当前任务。` }), errText ? E('pre', { class: 'modal-pre', text: errText }) : null], [B('取消', closeModal), B('强制' + label, () => { closeModal(); onForce(); }, 'danger solid')]);
+}
+function afterMut(r) {
+  if (is401(r)) return;
+  if (r.status >= 200 && r.status < 300 && r.data && r.data.ok) { toast(r.data.summary || '操作完成'); refreshOverview(); }
+  else toast((r.data && r.data.error) || '操作失败', true);
+}
+function openDetachModal(v) {
+  const restore = E('input', { type: 'checkbox' });
+  showModal(['解除托管', S('tag mono', v.id)], [E('p', { class: 'modal-text', text: '仅移除 aquarun 服务配置，保留 GitHub 注册与本地目录。' }), E('label', { class: 'check-ctl' }, restore, ' 还原备份的旧 plist')], [B('取消', closeModal), B('确认解除托管', () => {
+    const want = !!restore.checked; closeModal(); const url = `/api/runners/${encodeURIComponent(v.id)}/detach`;
+    apiPost(url, { restore_legacy: want }).then(r => { if (is401(r)) return; if (r.status === 409) { const d = r.data || {}; return showBusyModal('解除托管', d.worker_pid, d.error, () => apiPost(url, { restore_legacy: want, force: true }).then(afterMut)); } afterMut(r); }).catch(e => toast('请求失败：' + e.message, true));
+  }, 'danger solid')]);
+}
+function openAdoptModal(d) {
+  const idIn = E('input', { class: 'input', type: 'text', value: d.suggested_id || '', placeholder: 'runner-id' });
+  const pBox = E('div', { class: 'g1', style: 'gap:10px' });
+  const confirm = B('确认接管', () => { const id = idIn.value.trim(); closeModal(); adoptReq(d.dir, id, false); }, 'primary', true);
+  const repo = fmtRepo(d.github_url);
+  showModal(['接管 Runner', S('tag mono', d.agent_name || 'legacy')], [E('div', { class: 'field-box g1' }, kv('原目录', pathView(d.dir, true)), d.github_url ? kv('仓库', S('mono', repo.text, repo.full)) : null), E('div', { class: 'field-grp g1' }, S('field-lbl', 'Runner ID'), idIn), pBox], [B('取消', closeModal), B('刷新预览', () => runAdoptPreview(d.dir, idIn.value.trim(), pBox, confirm)), confirm]);
+  runAdoptPreview(d.dir, idIn.value.trim(), pBox, confirm);
+}
+function runAdoptPreview(dir, id, box, confirm) {
+  clear(box); box.appendChild(E('div', { class: 'muted', text: '加载预览中…' })); confirm.disabled = true;
+  apiPost('/api/adopt/preview', { dir: dir, id: id }).then(r => {
+    if (is401(r)) return; clear(box); const rec = r.data || {};
+    if (r.status < 200 || r.status >= 300 || !rec.ok) return box.appendChild(E('div', { class: 'banner err', text: rec.error || `预览失败 (HTTP ${r.status})` }));
+    confirm.disabled = false; const chgs = rec.planned_changes || [];
+    box.append(E('p', { class: 'modal-text muted', text: '保留原目录与 GitHub 注册，旧 plist 先备份后切换。' }), S('field-lbl', `变更预览 (${chgs.length})`), E('ul', { class: 'chg-list g1' }, chgs.map(chgRow)));
+    if (rec.rollback_command) box.appendChild(cmdRow(rec.rollback_command, '复制回滚命令'));
+    (rec.warnings || []).forEach(w => box.appendChild(E('div', { class: 'warn-lines' }, E('li', { text: compactPaths(w), title: w }))));
+  }).catch(e => { clear(box); box.appendChild(E('div', { class: 'banner err', text: '预览失败：' + e.message })); });
+}
+function adoptReq(dir, id, force) {
+  apiPost('/api/adopt', { dir: dir, id: id, force: !!force }).then(r => {
+    if (is401(r)) return;
+    if (r.status === 409) { const d = r.data || {}; return showBusyModal('接管', d.worker_pid, d.error, () => adoptReq(dir, id, true)); }
+    afterMut(r);
+  }).catch(e => toast('请求失败：' + e.message, true));
+}
+function openLogs(id, diag) {
+  logState = { id: id, diag: diag ? 1 : 0, path: '' }; $('#drawer-backdrop').hidden = false; $('#log-drawer').hidden = false;
+  const h = $('#log-title'); clear(h); h.append(document.createTextNode('日志'), S('tag mono', id)); updateLogTabs(); loadLogs();
+}
+function closeLogs() { $('#drawer-backdrop').hidden = true; $('#log-drawer').hidden = true; logState.id = null; }
+function updateLogTabs() { $('#log-tab-launchd').className = 'tab' + (logState.diag ? '' : ' active'); $('#log-tab-diag').className = 'tab' + (logState.diag ? ' active' : ''); }
+function loadLogs() {
+  if (!logState.id) return; const id = logState.id, diag = logState.diag;
+  $('#log-content').textContent = '加载中…'; clear($('#log-path'));
+  apiGet(`/api/runners/${encodeURIComponent(id)}/logs?lines=120&diag=${diag}`).then(r => {
+    if (logState.id !== id || logState.diag !== diag || is401(r)) return; const d = r.data || {};
+    if (r.status >= 200 && r.status < 300 && d.ok) { logState.path = d.log_path || ''; clear($('#log-path')); if (logState.path) $('#log-path').appendChild(pathView(logState.path, false)); $('#log-content').textContent = (d.log_lines || []).length ? d.log_lines.join('\n') : '（无内容）'; }
+    else $('#log-content').textContent = d.error || `读取日志失败 (HTTP ${r.status})`;
+  }).catch(e => { $('#log-content').textContent = '读取日志失败：' + e.message; });
+}
+function refreshOverview() {
+  if (loading) return Promise.resolve(); loading = true;
+  return apiGet('/api/overview').then(r => { if (is401(r)) return; if (r.status >= 200 && r.status < 300 && r.data) { overview = r.data; render(); } else toast((r.data && r.data.error) || `HTTP ${r.status}`, true); }).catch(e => toast('刷新失败：' + e.message, true)).then(() => { loading = false; });
+}
+function startTimer() { if (timer) clearInterval(timer); timer = setInterval(() => { if (autoRefresh && !document.hidden) refreshOverview(); }, refreshSec * 1000); }
+document.querySelectorAll('[data-copy]').forEach(b => b.addEventListener('click', () => copyText(b.getAttribute('data-copy'))));
+$('#btn-refresh').addEventListener('click', refreshOverview);
+$('#auto-refresh').addEventListener('change', e => { autoRefresh = !!e.target.checked; if (autoRefresh && !document.hidden) refreshOverview(); });
+$('#log-tab-launchd').addEventListener('click', () => { logState.diag = 0; updateLogTabs(); loadLogs(); });
+$('#log-tab-diag').addEventListener('click', () => { logState.diag = 1; updateLogTabs(); loadLogs(); });
+$('#log-refresh').addEventListener('click', loadLogs); $('#log-copy-path').addEventListener('click', () => copyText(logState.path));
+$('#log-close').addEventListener('click', closeLogs); $('#drawer-backdrop').addEventListener('click', closeLogs);
+$('#modal-root').addEventListener('click', e => { if (e.target === $('#modal-root')) closeModal(); });
+document.addEventListener('keydown', e => { if (e.key === 'Escape') { if (!$('#log-drawer').hidden) closeLogs(); else if (!$('#modal-root').hidden) closeModal(); } });
+document.addEventListener('visibilitychange', () => { if (!document.hidden && autoRefresh) refreshOverview(); });
+$('#refresh-sec').textContent = refreshSec + 's'; refreshOverview(); startTimer();
+})();
+</script>
+</body>
+</html>

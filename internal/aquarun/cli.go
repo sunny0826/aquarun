@@ -69,6 +69,8 @@ func Main(argv []string) int {
 			return RunInit(argv[1:])
 		case "connect":
 			return RunConnect(argv[1:])
+		case "runner":
+			return RunGHRunner(argv[1:])
 		case "peek":
 			return RunConnect(append([]string{"--force", "--wait", "0"}, argv[1:]...))
 		case "auto":
@@ -111,6 +113,7 @@ func Main(argv []string) int {
 		fmt.Fprintln(os.Stderr, "  aquarun clean [--all]          Inspect or reclaim disk space under shared root")
 		fmt.Fprintln(os.Stderr, "  aquarun install-agent [flags]  Install embedded skill & rules for Antigravity, Codex, and Claude Code")
 		fmt.Fprintln(os.Stderr, "  aquarun upgrade [--check]      Self-update to the latest verified GitHub Release")
+		fmt.Fprintln(os.Stderr, "  aquarun runner <cmd> [flags]   Manage macOS GitHub Actions runners (plan/add/adopt/detach/list/status/start/stop/restart/update/clean/doctor/logs/remove/history/ui)")
 		fmt.Fprintln(os.Stderr, "  aquarun version                Print aquarun version")
 		fmt.Fprintln(os.Stderr, "  aquarun [flags] [--] <cmd...>  Run command in secondary user's offscreen Aqua session")
 		fmt.Fprintln(os.Stderr, "\nFlags:")
