@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 )
@@ -53,12 +54,42 @@ func firstLine(s string) string {
 	return line
 }
 
+func BuildForegroundPath(basePath string, extraPaths []string) string {
+	var dirs []string
+	seen := map[string]struct{}{}
+	add := func(dir string) {
+		if dir == "" {
+			return
+		}
+		if _, ok := seen[dir]; ok {
+			return
+		}
+		seen[dir] = struct{}{}
+		dirs = append(dirs, dir)
+	}
+	for _, raw := range cleanExtraPaths(extraPaths) {
+		add(ExpandHome(raw))
+	}
+	for _, dir := range filepath.SplitList(basePath) {
+		add(dir)
+	}
+	return strings.Join(dirs, string(os.PathListSeparator))
+}
+
 func runForeground(cmdArgs []string, extraEnv map[string]string) int {
 	if len(cmdArgs) == 0 {
 		fmt.Fprintln(os.Stderr, "[aquarun] ERROR: specify a command to run")
 		return 2
 	}
-	cmd := exec.Command(cmdArgs[0], cmdArgs[1:]...)
+	bin := cmdArgs[0]
+	if !strings.Contains(bin, "/") {
+		if customPath := extraEnv["PATH"]; customPath != "" {
+			if resolved, err := lookPathIn(bin, customPath); err == nil {
+				bin = resolved
+			}
+		}
+	}
+	cmd := exec.Command(bin, cmdArgs[1:]...)
 	if len(extraEnv) > 0 {
 		env := os.Environ()
 		for k, v := range extraEnv {
@@ -171,6 +202,14 @@ func RunAuto(argv []string) int {
 			if k, rawPath, ok := strings.Cut(item, "="); ok && strings.TrimSpace(k) != "" {
 				fgEnv[k] = ExpandHome(rawPath)
 			}
+		}
+		extraPaths := cleanExtraPaths(append(append([]string{}, cfg.ExtraPaths...), extraPathFlags...))
+		if len(extraPaths) > 0 {
+			basePath, ok := fgEnv["PATH"]
+			if !ok {
+				basePath = os.Getenv("PATH")
+			}
+			fgEnv["PATH"] = BuildForegroundPath(basePath, extraPaths)
 		}
 		fmt.Printf("[aquarun] mode=foreground (%s)\n", decision.Reason)
 		return runForeground(cmdArgs, fgEnv)
