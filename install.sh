@@ -3,14 +3,15 @@ set -euo pipefail
 
 REPO_SLUG="sunny0826/aquarun"
 BIN_DIR="${AQUARUN_BIN_DIR:-${HOME}/.local/bin}"
-WITH_AGENT=0
+WITH_AGENT="${AQUARUN_WITH_AGENT:-auto}"
 
 for arg in "$@"; do
   case "${arg}" in
-    --with-skill|--with-agent) WITH_AGENT=1 ;;
+    --with-skill|--with-agent) WITH_AGENT="1" ;;
+    --no-agent|--without-agent) WITH_AGENT="0" ;;
     --help|-h)
-      echo "Usage: install.sh [--with-agent]"
-      echo "Env: AQUARUN_VERSION=v0.1.0  AQUARUN_BIN_DIR=~/.local/bin  AQUARUN_FORCE_DOWNLOAD=1"
+      echo "Usage: install.sh [--with-agent|--no-agent]"
+      echo "Env: AQUARUN_VERSION=v0.1.0  AQUARUN_BIN_DIR=~/.local/bin  AQUARUN_FORCE_DOWNLOAD=1  AQUARUN_WITH_AGENT=auto|1|0"
       exit 0
       ;;
   esac
@@ -102,8 +103,12 @@ else
   echo "Installed verified CLI (${TAG}): ${BIN_DIR}/aquarun"
 fi
 
-if [ "${WITH_AGENT}" -eq 1 ]; then
+if [ "${WITH_AGENT}" = "1" ]; then
   "${BIN_DIR}/aquarun" install-agent
+elif [ "${WITH_AGENT}" = "auto" ] && [ -z "${CI:-}" ] && [ -z "${GITHUB_ACTIONS:-}" ]; then
+  if [ -d "${HOME}/.agents" ] || [ -d "${HOME}/.gemini" ] || [ -d "${HOME}/.codex" ] || [ -d "${HOME}/.claude" ]; then
+    "${BIN_DIR}/aquarun" install-agent
+  fi
 fi
 
 case ":${PATH}:" in
@@ -115,4 +120,6 @@ case ":${PATH}:" in
     ;;
 esac
 
-echo "Next step: run 'aquarun init' (or 'aquarun status' if already configured)."
+echo "Next steps:"
+echo "  Interactive terminal: run 'aquarun init' (or 'aquarun status' if already configured)."
+echo "  AI agents / scripts:  run 'aquarun init --non-interactive --json' (no sudo, non-blocking; creates SSH key & config, installs agent skill/rules, and returns ordered next_actions)."

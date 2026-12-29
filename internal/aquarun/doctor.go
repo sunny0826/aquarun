@@ -89,13 +89,14 @@ func RunDoctorWithOptions(user, sshKey, sharedRoot string, asJSON bool) int {
 	}
 	checks = append(checks, DoctorCheck{Name: "macOS host", Status: "PASS", Detail: "darwin/" + runtime.GOARCH})
 
+	initCmd := BuildInitRecheckCommand(user, "", false)
 	uid, uidErr := ResolveTargetUID(user, LookupUserID, os.Getuid())
 	if uidErr != nil {
 		checks = append(checks, DoctorCheck{
 			Name:   "Offscreen user",
 			Status: "FAIL",
 			Detail: uidErr.Error(),
-			Fix:    fmt.Sprintf("Create local macOS user %q in System Settings -> Users & Groups", user),
+			Fix:    fmt.Sprintf("%s  (no sudo; prints single sudo command to create %q, authorize SSH, and enable XCUITest)", initCmd, user),
 		})
 	} else {
 		checks = append(checks, DoctorCheck{Name: "Offscreen user", Status: "PASS", Detail: fmt.Sprintf("user=%s uid=%d", user, uid)})
@@ -128,7 +129,7 @@ func RunDoctorWithOptions(user, sshKey, sharedRoot string, asJSON bool) int {
 				Name:   "Passwordless SSH",
 				Status: "FAIL",
 				Detail: detail,
-				Fix:    fmt.Sprintf("aquarun init --user %s  (or ssh-keygen -t ed25519 -N '' -f %s && ssh-copy-id -i %s.pub %s@127.0.0.1)", user, keyHint, keyHint, user),
+				Fix:    fmt.Sprintf("%s  (no sudo; generates key & prints single sudo command to authorize %s.pub)", initCmd, keyHint),
 			})
 		}
 	}
@@ -155,7 +156,7 @@ func RunDoctorWithOptions(user, sshKey, sharedRoot string, asJSON bool) int {
 				Name:   "Unlocked GUI session",
 				Status: "FAIL",
 				Detail: firstLine,
-				Fix:    fmt.Sprintf("aquarun connect --user %s", user),
+				Fix:    fmt.Sprintf("%s  (non-blocking for agents, or 'aquarun connect --user %s' to wait interactively)", BuildConnectCommand(user, ""), user),
 			})
 		}
 	}

@@ -11,7 +11,7 @@ Use `aquarun` on macOS when running native GUI, XCUITest, or Metal GPU E2E tests
 
 Use when the user asks to set up/init `aquarun`, `aquarun` is missing, or `aquarun check` fails on an unconfigured Mac.
 
-1. Verify macOS (`uname -s == Darwin`). If `command -v aquarun` is missing, install the verified binary:
+1. Verify macOS (`uname -s == Darwin`). If `command -v aquarun` is missing, install the verified binary (outside CI, it also auto-installs agent skill/rules when local agent directories exist; pass `--no-agent` to opt out):
    ```bash
    curl -fsSL https://raw.githubusercontent.com/sunny0826/aquarun/main/install.sh | bash
    ```
@@ -19,12 +19,12 @@ Use when the user asks to set up/init `aquarun`, `aquarun` is missing, or `aquar
    ```bash
    aquarun init --non-interactive --json
    ```
-   This automatically generates the loopback SSH key, writes `~/.config/aquarun/config.json` (`0600`), installs agent hooks, and returns ordered `next_actions`. If an older binary does not support `--non-interactive`, run `aquarun upgrade` first or fall back to `aquarun doctor --json`.
-3. Handle `next_actions` **one user touch at a time**, re-running `aquarun init --non-interactive --json` after each confirmation:
-   - `kind == "user_sudo"`: give the user the exact single `command` to run in their terminal (one `sudo` creates the admin user via interactive `sysadminctl`, writes a loopback-restricted `from="127.0.0.1,::1"` entry into `authorized_keys` without `ssh-copy-id`, updates existing SSH/Screen Sharing allowlists, and enables XCUITest switches). **Do not run `sudo` yourself or ask for passwords in chat.**
-   - `kind == "system_settings"`: run `open "<pane_url>"` to pop the Sharing pane, and tell the user which toggles (`missing`) to turn on and allow `<user>`.
-   - `kind == "connect_gui"`: run `aquarun connect --wait 0` (adding `--user` / `--config` if non-default) to open the loopback tunnel and Screen Sharing window without blocking; ask the user to log in as `<user>`, choose **Log in as yourself**, and minimize the window (do not log out).
-4. Once `ready` is `true`, verify end-to-end with `aquarun check` (Aqua session + SSH + Metal GPU).
+   This runs without `sudo` and never blocks: it generates the loopback SSH key, writes `~/.config/aquarun/config.json` (`0600`), installs agent hooks, and returns self-describing `next_actions` (`actor`, `agent_command`, `agent_instruction`, `blocked_by`, `recheck_command`, `verify_command`, `skill_path`). If an older binary does not support `--non-interactive`, run `aquarun upgrade` first or fall back to `aquarun doctor --json`.
+3. Handle `next_actions` **in order, one user touch at a time** (respecting `blocked_by`), re-running `recheck_command` (`aquarun init --non-interactive --json`) after each confirmation:
+   - `kind == "user_sudo"` (`actor == "user"`): give the user the exact single `command` to run in their terminal (one `sudo` creates the admin user via interactive `sysadminctl`, writes a loopback-restricted `from="127.0.0.1,::1"` entry into `authorized_keys` without `ssh-copy-id`, updates existing SSH/Screen Sharing allowlists, and enables XCUITest switches). **Do not run `sudo` yourself or ask for passwords in chat.**
+   - `kind == "system_settings"` (`actor == "agent_then_user"`): run `agent_command` (`open "<pane_url>"`) to pop the Sharing pane, and tell the user which toggles (`missing`) to turn on and allow `<user>`.
+   - `kind == "connect_gui"` (`actor == "agent_then_user"`): run `agent_command` (`aquarun connect --wait 0`, adding `--user` / `--config` if non-default) to open the loopback tunnel and Screen Sharing window without blocking; ask the user to log in as `<user>`, choose **Log in as yourself**, and minimize the window (do not log out).
+4. Once `ready` is `true`, verify end-to-end with `verify_command` (`aquarun check`: Aqua session + SSH + Metal GPU).
 
 ## Workflow 2: Run Offscreen UI / Metal E2E
 

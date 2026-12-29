@@ -1,7 +1,6 @@
 package aquarun
 
 import (
-	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -27,25 +26,33 @@ type InitCheck struct {
 }
 
 type InitAction struct {
-	ID      string   `json:"id"`
-	Kind    string   `json:"kind"`
-	Summary string   `json:"summary"`
-	Command string   `json:"command,omitempty"`
-	PaneURL string   `json:"pane_url,omitempty"`
-	Covers  []string `json:"covers,omitempty"`
-	Missing []string `json:"missing,omitempty"`
+	ID               string   `json:"id"`
+	Kind             string   `json:"kind"`
+	Actor            string   `json:"actor,omitempty"`
+	Summary          string   `json:"summary"`
+	Command          string   `json:"command,omitempty"`
+	AgentCommand     string   `json:"agent_command,omitempty"`
+	AgentInstruction string   `json:"agent_instruction,omitempty"`
+	PaneURL          string   `json:"pane_url,omitempty"`
+	Covers           []string `json:"covers,omitempty"`
+	Missing          []string `json:"missing,omitempty"`
+	BlockedBy        []string `json:"blocked_by,omitempty"`
 }
 
 type InitReport struct {
-	Ready         bool           `json:"ready"`
-	User          string         `json:"user"`
-	ConfigPath    string         `json:"config_path"`
-	SSHKey        string         `json:"ssh_key"`
-	SSHPubKey     string         `json:"ssh_pubkey"`
-	AutoCompleted []InitAutoStep `json:"auto_completed"`
-	Checks        []InitCheck    `json:"checks"`
-	NextActions   []InitAction   `json:"next_actions"`
-	Error         string         `json:"error,omitempty"`
+	Ready          bool           `json:"ready"`
+	User           string         `json:"user"`
+	ConfigPath     string         `json:"config_path"`
+	SSHKey         string         `json:"ssh_key"`
+	SSHPubKey      string         `json:"ssh_pubkey"`
+	SkillPath      string         `json:"skill_path,omitempty"`
+	RecheckCommand string         `json:"recheck_command,omitempty"`
+	VerifyCommand  string         `json:"verify_command,omitempty"`
+	AgentGuidance  string         `json:"agent_guidance,omitempty"`
+	AutoCompleted  []InitAutoStep `json:"auto_completed"`
+	Checks         []InitCheck    `json:"checks"`
+	NextActions    []InitAction   `json:"next_actions"`
+	Error          string         `json:"error,omitempty"`
 }
 
 type InitPlanInput struct {
@@ -137,6 +144,31 @@ func BuildConnectCommand(user, configPath string) string {
 	return strings.Join(append(parts, "--wait", "0"), " ")
 }
 
+func BuildInitRecheckCommand(user, configPath string, skipXCUITest bool) string {
+	parts := []string{"aquarun", "init", "--non-interactive", "--json"}
+	if cfg := strings.TrimSpace(configPath); cfg != "" && cfg != DefaultConfigPath() {
+		parts = append(parts, "--config", FormatShellArg(cfg))
+	}
+	if u := strings.TrimSpace(user); u != "" && u != "e2e" {
+		parts = append(parts, "--user", FormatShellArg(u))
+	}
+	if skipXCUITest {
+		parts = append(parts, "--skip-xcuitest")
+	}
+	return strings.Join(parts, " ")
+}
+
+func BuildCheckCommand(user, configPath string) string {
+	parts := []string{"aquarun", "check"}
+	if cfg := strings.TrimSpace(configPath); cfg != "" && cfg != DefaultConfigPath() {
+		parts = append(parts, "--config", FormatShellArg(cfg))
+	}
+	if u := strings.TrimSpace(user); u != "" && u != "e2e" {
+		parts = append(parts, "--user", FormatShellArg(u))
+	}
+	return strings.Join(parts, " ")
+}
+
 func boolCheck(name string, ok bool, okDetail, missDetail string) InitCheck {
 	if ok {
 		return InitCheck{Name: name, Status: "ok", Detail: okDetail}
@@ -191,6 +223,7 @@ func EvaluateInitPlan(in InitPlanInput) ([]InitCheck, []InitAction, bool) {
 
 	var actions []InitAction
 	needsXCUI := !in.SkipXCUITest && (!in.DevToolsOK || !in.AutomationModeOK)
+	hasPrivilegedAction := false
 	if !in.UserExists || (in.RemoteLoginOn && !in.PasswordlessSSHOK) || needsXCUI {
 		var covers, desc []string
 		if !in.UserExists {
@@ -210,12 +243,15 @@ func EvaluateInitPlan(in InitPlanInput) ([]InitCheck, []InitAction, bool) {
 		if needsXCUI {
 			desc = append(desc, "enable XCUITest switches")
 		}
+		hasPrivilegedAction = true
 		actions = append(actions, InitAction{
-			ID:      "privileged_setup",
-			Kind:    "user_sudo",
-			Summary: "Run once with sudo to " + strings.Join(desc, ", "),
-			Command: BuildPrivilegedInitCommand(in.ExecutablePath, in.User, in.SSHPubKeyPath, in.SkipXCUITest),
-			Covers:  covers,
+			ID:               "privileged_setup",
+			Kind:             "user_sudo",
+			Actor:            "user",
+			Summary:          "Run once with sudo to " + strings.Join(desc, ", "),
+			Command:          BuildPrivilegedInitCommand(in.ExecutablePath, in.User, in.SSHPubKeyPath, in.SkipXCUITest),
+			AgentInstruction: "Do not run sudo yourself or ask for passwords in chat. Give the user this exact command to run in their interactive terminal, wait for confirmation, then re-run recheck_command.",
+			Covers:           covers,
 		})
 	}
 
@@ -226,22 +262,44 @@ func EvaluateInitPlan(in InitPlanInput) ([]InitCheck, []InitAction, bool) {
 	if !in.ScreenSharingOn {
 		missingSharing = append(missingSharing, "Screen Sharing (VNC)")
 	}
+	hasSharingAction := false
 	if len(missingSharing) > 0 {
+		hasSharingAction = true
+		var blockedBy []string
+		if hasPrivilegedAction && !in.UserExists {
+			blockedBy = append(blockedBy, "privileged_setup")
+		}
 		actions = append(actions, InitAction{
-			ID:      "enable_sharing",
-			Kind:    "system_settings",
-			Summary: fmt.Sprintf("Enable %s in System Settings -> General -> Sharing and allow %q", strings.Join(missingSharing, " + "), in.User),
-			PaneURL: paneSharing,
-			Missing: missingSharing,
+			ID:               "enable_sharing",
+			Kind:             "system_settings",
+			Actor:            "agent_then_user",
+			Summary:          fmt.Sprintf("Enable %s in System Settings -> General -> Sharing and allow %q", strings.Join(missingSharing, " + "), in.User),
+			AgentCommand:     "open " + FormatShellArg(paneSharing),
+			AgentInstruction: fmt.Sprintf("Run agent_command to open System Settings -> Sharing for the user, ask them to enable %s and allow %q, then re-run recheck_command.", strings.Join(missingSharing, " + "), in.User),
+			PaneURL:          paneSharing,
+			Missing:          missingSharing,
+			BlockedBy:        blockedBy,
 		})
 	}
 
 	if !in.AquaSessionOK {
+		connectCmd := BuildConnectCommand(in.User, in.ConfigPath)
+		var blockedBy []string
+		if hasPrivilegedAction && (!in.UserExists || !in.PasswordlessSSHOK) {
+			blockedBy = append(blockedBy, "privileged_setup")
+		}
+		if hasSharingAction {
+			blockedBy = append(blockedBy, "enable_sharing")
+		}
 		actions = append(actions, InitAction{
-			ID:      "connect_desktop",
-			Kind:    "connect_gui",
-			Summary: fmt.Sprintf("Open virtual desktop, log in as %q, choose 'Log in as yourself', and minimize the window (do not log out)", in.User),
-			Command: BuildConnectCommand(in.User, in.ConfigPath),
+			ID:               "connect_desktop",
+			Kind:             "connect_gui",
+			Actor:            "agent_then_user",
+			Summary:          fmt.Sprintf("Open virtual desktop, log in as %q, choose 'Log in as yourself', and minimize the window (do not log out)", in.User),
+			Command:          connectCmd,
+			AgentCommand:     connectCmd,
+			AgentInstruction: fmt.Sprintf("Once prerequisites are met, run agent_command (non-blocking) to open Screen Sharing, ask the user to log in as %q, choose 'Log in as yourself', and minimize the window (do not log out), then re-run recheck_command.", in.User),
+			BlockedBy:        blockedBy,
 		})
 	}
 
@@ -251,10 +309,12 @@ func EvaluateInitPlan(in InitPlanInput) ([]InitCheck, []InitAction, bool) {
 
 func RunNonInteractiveInit(opts nonInteractiveInitOptions) int {
 	report := InitReport{
-		User:       opts.User,
-		ConfigPath: opts.ConfigPath,
-		SSHKey:     opts.SSHKey,
-		SSHPubKey:  opts.SSHKey + ".pub",
+		User:           opts.User,
+		ConfigPath:     opts.ConfigPath,
+		SSHKey:         opts.SSHKey,
+		SSHPubKey:      opts.SSHKey + ".pub",
+		RecheckCommand: BuildInitRecheckCommand(opts.User, opts.ConfigPath, opts.SkipXCUITest),
+		VerifyCommand:  BuildCheckCommand(opts.User, opts.ConfigPath),
 	}
 
 	if err := ValidateUsername(opts.User); err != nil {
@@ -322,6 +382,10 @@ func RunNonInteractiveInit(opts nonInteractiveInitOptions) int {
 			} else {
 				report.AutoCompleted = append(report.AutoCompleted, InitAutoStep{Step: "agent_hooks", Status: "ok", Detail: "already up to date"})
 			}
+			skillPath := filepath.Join(home, ".agents", "skills", "aquarun", "SKILL.md")
+			if fileExists(skillPath) {
+				report.SkillPath = skillPath
+			}
 		}
 	}
 
@@ -369,54 +433,14 @@ func RunNonInteractiveInit(opts nonInteractiveInitOptions) int {
 	}
 
 	report.Checks, report.NextActions, report.Ready = EvaluateInitPlan(planIn)
+	if report.Ready {
+		report.AgentGuidance = "Environment is ready. Run verify_command to confirm Aqua session, SSH, and Metal GPU end-to-end."
+	} else if len(report.NextActions) > 0 {
+		report.AgentGuidance = "Handle next_actions in order one user touch at a time. Never run sudo yourself or ask for passwords in chat. Re-run recheck_command after each user confirmation, and run verify_command once ready is true."
+	}
 	rc := 0
 	if !report.Ready {
 		rc = 1
 	}
 	return printInitReport(report, opts.AsJSON, rc)
-}
-
-func printInitReport(report InitReport, asJSON bool, rc int) int {
-	if asJSON {
-		raw, _ := json.MarshalIndent(report, "", "  ")
-		fmt.Println(string(raw))
-		return rc
-	}
-	tty := isTTY(os.Stdout)
-	fmt.Printf("== aquarun init (non-interactive, target user: %s) ==\n", report.User)
-	if report.Error != "" {
-		fmt.Fprintf(os.Stderr, "[aquarun] ERROR: %s\n", report.Error)
-	}
-	for _, s := range report.AutoCompleted {
-		badge := "OK"
-		if s.Status == "error" {
-			badge = "ERROR"
-		}
-		fmt.Printf("  %s auto %-12s %s (%s)\n", colorBadge(badge, tty), s.Step, s.Detail, s.Status)
-	}
-	fmt.Println("\nSystem checks:")
-	for _, chk := range report.Checks {
-		badge := map[string]string{"ok": "PASS", "missing": "FAIL", "error": "ERROR"}[chk.Status]
-		if badge == "" {
-			badge = "WARN"
-		}
-		fmt.Printf("  %s %-18s %s\n", colorBadge(badge, tty), chk.Name, chk.Detail)
-	}
-	if report.Ready {
-		fmt.Println("\nAll checks passed! Run 'aquarun check' to verify Metal GPU.")
-		return rc
-	}
-	if len(report.NextActions) > 0 {
-		fmt.Println("\nNext actions:")
-		for i, act := range report.NextActions {
-			fmt.Printf("  %d. %s\n", i+1, act.Summary)
-			if act.Command != "" {
-				fmt.Printf("     cmd:  %s\n", act.Command)
-			}
-			if act.PaneURL != "" {
-				fmt.Printf("     pane: open %s\n", FormatShellArg(act.PaneURL))
-			}
-		}
-	}
-	return rc
 }
