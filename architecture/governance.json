@@ -128,6 +128,11 @@
       "id": "CTR-007",
       "name": "runner_plist_interactive_aqua_defaults",
       "enforced_by": "TestContractRunnerPlistDefaults"
+    },
+    {
+      "id": "CTR-008",
+      "name": "cold_start_agent_onboarding_is_self_describing_and_no_sudo",
+      "enforced_by": "TestContractColdStartAgentOnboarding"
     }
   ]
 }

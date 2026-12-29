@@ -12,7 +12,7 @@ The same standalone static executable also manages local macOS self-hosted conti
 
 - **Non-intrusive offscreen execution**: Deliver local workspaces and artifacts into an isolated secondary macOS desktop session without mutating target repositories or stealing primary desktop focus.
 - **Fail-closed availability semantics**: Refuse silent foreground takeover when an offscreen desktop is configured but unavailable; permit transparent foreground execution on unconfigured hosts or when explicitly approved.
-- **Agent-ready automation**: Support non-interactive machine-readable setup planning, diagnostics, and downstream AI coding agent integrations via embedded runtime assets.
+- **Agent-ready automation**: Non-privileged setup, embedded AI coding agent integration installation, and structured readiness planning run directly without prompts or privilege escalation, returning explicit instructions for the remaining operating-system security touchpoints.
 - **Local runner lifecycle management**: Plan, register, adopt, inspect, clean, update, detach, and remove macOS self-hosted runners with auditability and clear rollback paths.
 - **Zero runtime dependencies**: Distribute as a standalone static macOS binary built purely from the Go standard library with cryptographic verification on remote downloads.
 

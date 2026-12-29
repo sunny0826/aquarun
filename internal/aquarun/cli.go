@@ -102,7 +102,7 @@ func Main(argv []string) int {
 	fs.SetOutput(os.Stderr)
 	fs.Usage = func() {
 		fmt.Fprintln(os.Stderr, "Usage:")
-		fmt.Fprintln(os.Stderr, "  aquarun init [flags]           One-time setup (supports --non-interactive, --json, and one-shot sudo --privileged)")
+		fmt.Fprintln(os.Stderr, "  aquarun init [flags]           One-time setup (non-TTY / --non-interactive --json runs no-sudo setup, installs agent hooks, and returns next_actions)")
 		fmt.Fprintln(os.Stderr, "  aquarun connect [flags]        Open & wait for secondary virtual desktop (use once after reboot)")
 		fmt.Fprintln(os.Stderr, "  aquarun peek [flags]           Open Screen Sharing window immediately to watch/debug tests live")
 		fmt.Fprintln(os.Stderr, "  aquarun status [--json]        Instant overview of session, SSH, config, and agent hooks")

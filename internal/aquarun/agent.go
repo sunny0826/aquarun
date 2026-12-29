@@ -159,6 +159,25 @@ func RunInstallAgent(argv []string) int {
 	return 0
 }
 
+func StatusGuidance(goos string, configExists, userOK, sshOK, sessionOnline, hasAgents bool, user, configPath string) (string, string) {
+	if goos != "darwin" {
+		return "", ""
+	}
+	if !configExists || !userOK || !sshOK {
+		return BuildInitRecheckCommand(user, configPath, false),
+			"Safe for agents/scripts (no sudo, non-blocking): generates loopback SSH key, writes config, installs agent skill/rules, and returns ordered next_actions."
+	}
+	if !sessionOnline {
+		return BuildConnectCommand(user, configPath),
+			"Opens loopback VNC tunnel and Screen Sharing without blocking; log in as the secondary user and minimize the window."
+	}
+	if !hasAgents {
+		return "aquarun install-agent",
+			"Installs embedded AI coding agent skill and rules into local user directories (no sudo)."
+	}
+	return "", ""
+}
+
 func RunStatus(argv []string) int {
 	cfgPath := preScanConfigFlag(argv)
 	cfg := LoadConfig(cfgPath)
@@ -181,32 +200,41 @@ func RunStatus(argv []string) int {
 	user := strings.TrimSpace(*flagUser)
 	sshKey := ExpandHome(*flagSSHKey)
 	home, _ := os.UserHomeDir()
+	initCmd := BuildInitRecheckCommand(user, cfgPath, false)
+	connectCmd := BuildConnectCommand(user, cfgPath)
 
-	cfgState := "not created (run 'aquarun init')"
-	if fileExists(cfgPath) {
+	cfgExists := fileExists(cfgPath)
+	cfgState := fmt.Sprintf("not created (run '%s' or 'aquarun init')", initCmd)
+	if cfgExists {
 		cfgState = cfgPath
 	}
 
 	sessionState := "non-macOS"
 	sshState := "skipped"
 	userDetail := user
+	userOK := false
+	sshOK := false
+	sessionOnline := false
 	if runtime.GOOS == "darwin" {
 		if uid, err := ResolveTargetUID(user, LookupUserID, os.Getuid()); err != nil {
 			userDetail = fmt.Sprintf("%s (%v)", user, err)
 			sessionState = "unavailable"
 		} else {
+			userOK = true
 			userDetail = fmt.Sprintf("%s (uid=%d)", user, uid)
 			if raw, err := exec.Command("ioreg", "-n", "Root", "-d1", "-a").Output(); err != nil {
 				sessionState = "unknown"
 			} else if pErr := ParseConsoleSession(raw, uid, user, CurrentUsername()); pErr != nil {
-				sessionState = "offline (run 'aquarun connect')"
+				sessionState = fmt.Sprintf("offline (run '%s')", connectCmd)
 			} else {
+				sessionOnline = true
 				sessionState = fmt.Sprintf("online & unlocked (gui/%d)", uid)
 			}
 			if _, sErr := sshRun(user, sshKey, "true", nil); sErr == nil {
+				sshOK = true
 				sshState = "ok"
 			} else {
-				sshState = "failed (run 'aquarun init')"
+				sshState = fmt.Sprintf("failed (run '%s')", initCmd)
 			}
 		}
 	}
@@ -224,10 +252,11 @@ func RunStatus(argv []string) int {
 	if fileExists(filepath.Join(home, ".claude", "rules", "aquarun.md")) {
 		agents = append(agents, "claude-code")
 	}
-	agentSummary := "none (run 'aquarun install-agent')"
+	agentSummary := fmt.Sprintf("none (auto-installed by '%s' or run 'aquarun install-agent')", initCmd)
 	if len(agents) > 0 {
 		agentSummary = strings.Join(agents, ", ")
 	}
+	recommendedCmd, nextStep := StatusGuidance(runtime.GOOS, cfgExists, userOK, sshOK, sessionOnline, len(agents) > 0, user, cfgPath)
 
 	var githubRunners *RunnerStatusSummary
 	if runtime.GOOS == "darwin" {
@@ -238,31 +267,35 @@ func RunStatus(argv []string) int {
 
 	if *flagJSON {
 		payload := struct {
-			Version       string               `json:"version"`
-			Platform      string               `json:"platform"`
-			ConfigPath    string               `json:"config_path"`
-			ConfigExists  bool                 `json:"config_exists"`
-			TargetUser    string               `json:"target_user"`
-			AquaSession   string               `json:"aqua_session"`
-			LoopbackSSH   string               `json:"loopback_ssh"`
-			SharedRoot    string               `json:"shared_root"`
-			PreservePaths []string             `json:"preserve_paths,omitempty"`
-			ExtraPaths    []string             `json:"extra_paths,omitempty"`
-			AgentHooks    []string             `json:"agent_hooks"`
-			GitHubRunners *RunnerStatusSummary `json:"github_runners,omitempty"`
+			Version            string               `json:"version"`
+			Platform           string               `json:"platform"`
+			ConfigPath         string               `json:"config_path"`
+			ConfigExists       bool                 `json:"config_exists"`
+			TargetUser         string               `json:"target_user"`
+			AquaSession        string               `json:"aqua_session"`
+			LoopbackSSH        string               `json:"loopback_ssh"`
+			SharedRoot         string               `json:"shared_root"`
+			PreservePaths      []string             `json:"preserve_paths,omitempty"`
+			ExtraPaths         []string             `json:"extra_paths,omitempty"`
+			AgentHooks         []string             `json:"agent_hooks"`
+			RecommendedCommand string               `json:"recommended_command,omitempty"`
+			NextStep           string               `json:"next_step,omitempty"`
+			GitHubRunners      *RunnerStatusSummary `json:"github_runners,omitempty"`
 		}{
-			Version:       Version,
-			Platform:      runtime.GOOS + "/" + runtime.GOARCH,
-			ConfigPath:    cfgPath,
-			ConfigExists:  fileExists(cfgPath),
-			TargetUser:    userDetail,
-			AquaSession:   sessionState,
-			LoopbackSSH:   sshState,
-			SharedRoot:    cfg.SharedRoot,
-			PreservePaths: cfg.PreservePaths,
-			ExtraPaths:    cfg.ExtraPaths,
-			AgentHooks:    agents,
-			GitHubRunners: githubRunners,
+			Version:            Version,
+			Platform:           runtime.GOOS + "/" + runtime.GOARCH,
+			ConfigPath:         cfgPath,
+			ConfigExists:       cfgExists,
+			TargetUser:         userDetail,
+			AquaSession:        sessionState,
+			LoopbackSSH:        sshState,
+			SharedRoot:         cfg.SharedRoot,
+			PreservePaths:      cfg.PreservePaths,
+			ExtraPaths:         cfg.ExtraPaths,
+			AgentHooks:         agents,
+			RecommendedCommand: recommendedCmd,
+			NextStep:           nextStep,
+			GitHubRunners:      githubRunners,
 		}
 		raw, _ := json.MarshalIndent(payload, "", "  ")
 		fmt.Println(string(raw))
@@ -284,6 +317,12 @@ func RunStatus(argv []string) int {
 	fmt.Printf("  agent hooks:    %s\n", agentSummary)
 	if githubRunners != nil {
 		fmt.Printf("  github runners: %d total (%s)\n", githubRunners.Total, githubRunners.Compact())
+	}
+	if recommendedCmd != "" {
+		fmt.Printf("  next step:      %s\n", recommendedCmd)
+		if nextStep != "" {
+			fmt.Printf("                  %s\n", nextStep)
+		}
 	}
 	return 0
 }
