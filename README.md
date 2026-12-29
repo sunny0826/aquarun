@@ -2,32 +2,33 @@
 
 [中文文档](README.zh-CN.md)
 
-## Overview
+`aquarun` runs native macOS GUI tests, UI automation suites, and Apple Silicon GPU workloads inside a dedicated secondary local user's offscreen desktop—keeping your primary pointer, keyboard focus, windows, and target Git repositories untouched—and manages local macOS GitHub self-hosted runners from the same zero-dependency static binary.
 
-`aquarun` isolates native macOS graphical tests, UI automation suites, and Apple Silicon GPU workloads inside a dedicated secondary local user's offscreen desktop session. It keeps the primary desktop's pointer, keyboard focus, input method, and windows undisturbed while leaving target Git repositories untouched.
+## Connect with an AI Coding Agent
 
-The same standalone static executable also manages local macOS self-hosted continuous integration runners with read-only planning, safe in-place adoption, non-destructive detachment, isolated runtime directories, and a host-local observability dashboard.
+Give your coding agent (Antigravity, Codex, Claude Code, or any skill-compatible agent) this repository URL and state your goal in plain language—for example, installing `aquarun` on this Mac or managing a local GitHub runner.
 
-## Core Requirements and Capabilities
+> **Agent Playbook**: Follow [skills/aquarun/SKILL.md](skills/aquarun/SKILL.md) for step-by-step operations and [rules/aquarun.md](rules/aquarun.md) for always-on rules. Run [install.sh](install.sh) first if the binary is not installed yet.
 
-- **Non-intrusive offscreen execution**: Deliver local workspaces and artifacts into an isolated secondary macOS desktop session without mutating target repositories or stealing primary desktop focus.
-- **Fail-closed availability semantics**: Refuse silent foreground takeover when an offscreen desktop is configured but unavailable; permit transparent foreground execution on unconfigured hosts or when explicitly approved.
-- **Agent-ready automation**: Non-privileged setup, embedded AI coding agent integration installation, and structured readiness planning run directly without prompts or privilege escalation, returning explicit instructions for the remaining operating-system security touchpoints.
-- **Local runner lifecycle management**: Plan, register, adopt, inspect, clean, update, detach, and remove macOS self-hosted runners with auditability and clear rollback paths.
-- **Zero runtime dependencies**: Distribute as a standalone static macOS binary built purely from the Go standard library with cryptographic verification on remote downloads.
+### Highlights
+
+- **One-prompt cold start**: The agent installs the cryptographically verified binary, registers embedded skills and rules for detected local agents, sets up loopback SSH credentials and config without privilege escalation or prompts, and guides you through the remaining macOS security confirmations (one terminal privilege command, System Sharing toggle, and first virtual desktop sign-in) with automatic re-checks and Metal GPU verification.
+- **Fail-closed offscreen execution**: Native GUI, XCUITest, and Metal UI suites run offscreen automatically while pure headless tests run directly; if a configured offscreen desktop is offline, `aquarun` refuses to silently hijack your foreground screen.
+- **Plan-first GitHub runner management**: Before changing the machine, the agent presents a read-only plan (offscreen vs. host mode, isolated runtime directories, legacy adoption vs. fresh install, custom machine name, credential source without pasting tokens in chat, and exact rollback path), verifies the runner comes online, and hands off a host-local observability dashboard with a sanitized audit stream.
+- **Zero runtime dependencies**: Standalone static macOS binary built purely from the Go standard library, leaving target repositories clean with no checked-in wrapper scripts or host credentials.
 
 ## Operating Boundaries
 
-- **Target environment**: Designed for personal Apple Silicon development Macs and single-owner macOS build hosts, not multi-tenant servers.
-- **Operating-system security touchpoints**: macOS intentionally restricts silent automation of privilege escalation, system sharing toggles, and initial interactive desktop sign-in; these remain explicit user actions.
-- **System automation banner**: macOS displays a system-protected translucent automation indicator while UI automation runs, even though pointer, keyboard focus, clipboard, and application windows remain isolated to the secondary desktop.
-- **Shared hardware resources**: Intensive GPU workloads continue to share Apple Silicon unified memory and compute bandwidth with the primary desktop.
+- **Scope**: Personal Apple Silicon development Macs and single-owner macOS build hosts, not multi-tenant servers.
+- **macOS security touchpoints**: Privilege escalation, system sharing switches, and initial virtual desktop sign-in remain explicit user actions.
+- **Visible trade-offs**: macOS keeps a system-protected translucent automation banner visible during UI automation (while input and windows stay isolated), and heavy GPU workloads still share Apple Silicon unified memory and compute bandwidth.
 
-## Navigating Concrete Context
+## Concrete Reference
 
-Per the repository's zero-overlap documentation standard, concrete command usage, defaults, flags, network bindings, and deployment specifications live strictly in executable sources rather than prose:
+Per the repository's zero-overlap documentation standard, concrete flags, paths, network bindings, and schemas live strictly in executable sources and structured manifests:
 
-- **Maintenance charter and century-scale principles**: [MAINTENANCE.md](MAINTENANCE.md)
-- **Structured network topology, deployment, and governance contracts**: `architecture/`
-- **Concrete CLI usage and defaults**: Invoke the compiled binary's built-in help or inspect the source code directly.
+- **Agent operational guide and rules**: [skills/aquarun/SKILL.md](skills/aquarun/SKILL.md) · [rules/aquarun.md](rules/aquarun.md)
+- **Installer and CI composite action**: [install.sh](install.sh) · [action.yml](action.yml)
+- **Maintenance charter and architecture contracts**: [MAINTENANCE.md](MAINTENANCE.md) · `architecture/`
+- **CLI usage and defaults**: Invoke the compiled binary's built-in help or inspect the source code directly.
 - **License**: [MIT](LICENSE)
