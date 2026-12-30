@@ -78,6 +78,7 @@ type runnerUISummary struct {
 	RunningIdle         int `json:"running_idle"`
 	RunningBusy         int `json:"running_busy"`
 	PendingAqua         int `json:"pending_aqua"`
+	PausedScreenLocked  int `json:"paused_screen_locked"`
 	Stopped             int `json:"stopped"`
 	Degraded            int `json:"degraded"`
 	DiscoveredUnmanaged int `json:"discovered_unmanaged"`
@@ -91,6 +92,7 @@ type runnerUIOverview struct {
 	GeneratedAt  string             `json:"generated_at"`
 	DefaultMode  string             `json:"default_mode"`
 	Aqua         runnerUIAqua       `json:"aqua"`
+	Watchdog     *WatchdogStatus    `json:"watchdog,omitempty"`
 	Summary      runnerUISummary    `json:"summary"`
 	Runners      []RunnerView       `json:"runners"`
 	Discovered   []DiscoveredRunner `json:"discovered"`
@@ -501,6 +503,7 @@ func (s *RunnerUIServer) buildOverview() runnerUIOverview {
 			ov.DefaultMode = mode
 		}
 	}
+	ov.Watchdog = mgr.InspectWatchdogStatus()
 
 	listRec, listErr := mgr.List(ListOptions{Discover: true, WithSize: true})
 	for _, warning := range listRec.Warnings {
@@ -531,6 +534,8 @@ func (s *RunnerUIServer) buildOverview() runnerUIOverview {
 			ov.Summary.RunningBusy++
 		case RunnerStatePendingAqua:
 			ov.Summary.PendingAqua++
+		case RunnerStatePausedScreenLocked:
+			ov.Summary.PausedScreenLocked++
 		case RunnerStateDegraded:
 			ov.Summary.Degraded++
 		default:
@@ -540,11 +545,11 @@ func (s *RunnerUIServer) buildOverview() runnerUIOverview {
 	ov.Summary.Total = len(ov.Runners)
 	ov.Summary.DiscoveredUnmanaged = len(ov.Discovered)
 
-	if events, err := ReadRunnerEvents(mgr.eventsPath(), runnerUIMaxEvents); err != nil {
+	if histRec, err := mgr.History(runnerUIMaxEvents); err != nil {
 		addWarning("read events: " + firstLine(err.Error()))
 	} else {
-		for i := len(events) - 1; i >= 0; i-- {
-			ov.Events = append(ov.Events, events[i])
+		for i := len(histRec.Events) - 1; i >= 0; i-- {
+			ov.Events = append(ov.Events, histRec.Events[i])
 		}
 	}
 

@@ -70,6 +70,7 @@ type RunnerPlistSpec struct {
 	RunnerDir        string
 	HomeDir          string
 	SessionType      string
+	QoS              string
 	ExtraPaths       []string
 	Env              map[string]string
 	LogPath          string
@@ -131,6 +132,7 @@ func BuildRunnerLaunchAgentPlist(spec RunnerPlistSpec) []byte {
 	}
 	sort.Strings(keys)
 
+	qos := normalizeRunnerQoSValue(spec.QoS)
 	var b strings.Builder
 	b.WriteString(`<?xml version="1.0" encoding="UTF-8"?>` + "\n")
 	b.WriteString(`<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">` + "\n")
@@ -138,7 +140,18 @@ func BuildRunnerLaunchAgentPlist(spec RunnerPlistSpec) []byte {
 	b.WriteString("<dict>\n")
 	fmt.Fprintf(&b, "  <key>Label</key>\n  <string>%s</string>\n", escapeXML(label))
 	fmt.Fprintf(&b, "  <key>LimitLoadToSessionType</key>\n  <string>%s</string>\n", escapeXML(sessionType))
-	b.WriteString("  <key>ProcessType</key>\n  <string>Interactive</string>\n")
+	switch qos {
+	case RunnerQoSUtility:
+		b.WriteString("  <key>ProcessType</key>\n  <string>Background</string>\n")
+		b.WriteString("  <key>Nice</key>\n  <integer>5</integer>\n")
+		b.WriteString("  <key>LowPriorityBackgroundIO</key>\n  <true/>\n")
+	case RunnerQoSBackground:
+		b.WriteString("  <key>ProcessType</key>\n  <string>Background</string>\n")
+		b.WriteString("  <key>Nice</key>\n  <integer>10</integer>\n")
+		b.WriteString("  <key>LowPriorityIO</key>\n  <true/>\n")
+	default:
+		b.WriteString("  <key>ProcessType</key>\n  <string>Interactive</string>\n")
+	}
 	fmt.Fprintf(&b, "  <key>WorkingDirectory</key>\n  <string>%s</string>\n", escapeXML(runnerDir))
 	b.WriteString("  <key>ProgramArguments</key>\n  <array>\n")
 	for _, arg := range programArgs {
@@ -252,6 +265,37 @@ func MergeDotEnv(existing string, additions map[string]string) string {
 	sort.Strings(remaining)
 	for _, key := range remaining {
 		lines = append(lines, formatDotEnvLine(key, pending[key]))
+	}
+	if len(lines) == 0 {
+		return ""
+	}
+	return strings.Join(lines, "\n") + "\n"
+}
+
+func RemoveDotEnvKeys(existing string, keys []string) string {
+	existing = strings.TrimPrefix(existing, "\ufeff")
+	existing = strings.ReplaceAll(existing, "\r\n", "\n")
+	drop := make(map[string]bool, len(keys))
+	for _, key := range keys {
+		if k := strings.TrimSpace(key); k != "" {
+			drop[k] = true
+		}
+	}
+	var lines []string
+	for _, rawLine := range strings.Split(existing, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "#") {
+			lines = append(lines, line)
+			continue
+		}
+		key, _, hasValue := strings.Cut(line, "=")
+		if hasValue && drop[strings.TrimSpace(key)] {
+			continue
+		}
+		lines = append(lines, line)
 	}
 	if len(lines) == 0 {
 		return ""

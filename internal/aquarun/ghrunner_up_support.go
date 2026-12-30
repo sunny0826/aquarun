@@ -256,10 +256,168 @@ func mergeUpReceipt(rec *RunnerReceipt, sub RunnerReceipt, err error) {
 	if sub.TokenSource != "" {
 		rec.TokenSource = sub.TokenSource
 	}
+	if sub.Watchdog != nil {
+		rec.Watchdog = sub.Watchdog
+	}
+	if sub.KeepAwakeActive != nil {
+		rec.KeepAwakeActive = sub.KeepAwakeActive
+	}
+	if sub.LastTransitionReason != "" {
+		rec.LastTransitionReason = sub.LastTransitionReason
+	}
 	if sub.Summary != "" {
 		rec.Summary = sub.Summary
 	}
 	rec.Action = "up"
+}
+
+func (m *RunnerManager) reconcileUpExistingConfig(matched RunnerView, opts UpOptions) (bool, RunnerReceipt, error) {
+	rec := RunnerReceipt{Action: "up", DryRun: opts.DryRun, Actor: m.actor(), RunnerID: matched.ID}
+	wantQoSExplicit := strings.TrimSpace(opts.QoS) != ""
+	wantMinGBExplicit := opts.MinFreeDiskGB > 0
+	watchdogRequested := opts.KeepAwake != nil || opts.AquaWatchdog != nil || strings.TrimSpace(opts.NotifyCmd) != ""
+	if !wantQoSExplicit && !opts.JobHooksExplicit && !wantMinGBExplicit && !watchdogRequested {
+		return false, rec, nil
+	}
+	loc, warnings, err := m.locateRunnerOn(matched.ID, matched.Mode, matched.User)
+	if err != nil {
+		return false, rec, nil
+	}
+	m.fillLocatedReceipt(&rec, loc, warnings)
+	curQoS := normalizeRunnerQoSValue(loc.record.QoS)
+	targetQoS := curQoS
+	if wantQoSExplicit {
+		targetQoS = normalizeRunnerQoSValue(opts.QoS)
+	}
+	targetNoHooks := loc.record.NoJobHooks
+	if opts.JobHooksExplicit {
+		targetNoHooks = opts.NoJobHooks
+	}
+	curMinGB := NormalizeHookMinFreeDiskGB(loc.record.MinFreeDiskGB)
+	targetMinGB := curMinGB
+	if wantMinGBExplicit {
+		targetMinGB = NormalizeHookMinFreeDiskGB(opts.MinFreeDiskGB)
+	}
+	missingHooks := false
+	if !targetNoHooks {
+		startExists, _, _ := loc.entry.host.PathExists(RunnerStartHookScriptPath(loc.record.Dir))
+		completeExists, _, _ := loc.entry.host.PathExists(RunnerCompleteHookScriptPath(loc.record.Dir))
+		if !startExists || !completeExists {
+			missingHooks = true
+		}
+	}
+	qosChanged := targetQoS != curQoS
+	hooksChanged := targetNoHooks != loc.record.NoJobHooks || (wantMinGBExplicit && targetMinGB != curMinGB) || missingHooks
+	if !qosChanged && !hooksChanged {
+		return false, rec, nil
+	}
+	label := strings.TrimSpace(loc.record.Label)
+	if label == "" {
+		label = RunnerLabelForID(matched.ID)
+	}
+	plistPath := RunnerPlistPath(loc.home, matched.ID)
+	descriptorPath := RunnerDescriptorPath(loc.home, matched.ID)
+	sessionType := normalizeRunnerSessionTypeValue(loc.record.SessionType)
+	if opts.DryRun {
+		planned := []RunnerChange{}
+		if hooksChanged {
+			if targetNoHooks {
+				planned = append(planned, RunnerChange{Kind: "hook", Action: "delete", Target: RunnerHooksDir(loc.record.Dir), Summary: "Would remove Pre/Post-Job hook scripts and .env entries"})
+			} else {
+				planned = append(planned, RunnerChange{Kind: "hook", Action: "write", Target: RunnerHooksDir(loc.record.Dir), Summary: "Would write Pre/Post-Job hook scripts and .env entries"})
+			}
+		}
+		planned = append(planned,
+			RunnerChange{Kind: "descriptor", Action: "write", Target: descriptorPath, Summary: fmt.Sprintf("Would update runner descriptor (qos=%s, job_hooks=%t)", targetQoS, !targetNoHooks)},
+			RunnerChange{Kind: "plist", Action: "write", Target: plistPath, Summary: fmt.Sprintf("Would re-render LaunchAgent plist (%s, %s)", sessionType, runnerPlistQoSSummary(targetQoS))},
+		)
+		rec.PlannedChanges = planned
+		rec.OK = true
+		rec.ExitCode = 0
+		rec.Status = matched.State
+		rec.Runner = &matched
+		return true, rec, nil
+	}
+	if workerPID, busy := loc.entry.host.DetectBusyWorker(loc.record.Dir); busy {
+		busyRec, busyErr := m.busyFailure(rec, matched.ID, loc, workerPID)
+		return true, busyRec, busyErr
+	}
+	changes := make([]RunnerChange, 0, 6)
+	loc.record.QoS = targetQoS
+	loc.record.NoJobHooks = targetNoHooks
+	loc.record.MinFreeDiskGB = targetMinGB
+
+	if hooksChanged {
+		envPath := loc.record.Dir + "/.env"
+		existingEnv := ""
+		if raw, readErr := loc.entry.host.ReadFile(envPath); readErr == nil {
+			existingEnv = string(raw)
+		}
+		if targetNoHooks {
+			RemoveRunnerHookScripts(loc.entry.host, loc.record.Dir)
+			updatedEnv := RemoveDotEnvKeys(existingEnv, RunnerHookEnvKeys())
+			if writeErr := loc.entry.host.WriteFile(envPath, []byte(updatedEnv), 0o600); writeErr != nil {
+				return true, rec, fmt.Errorf("update .env: %w", writeErr)
+			}
+			changes = append(changes, RunnerChange{Kind: "hook", Action: "delete", Target: RunnerHooksDir(loc.record.Dir), Summary: "Disabled Pre/Post-Job hygiene hooks"})
+		} else {
+			hookBin, binErr := resolveHookBinary(loc.entry.host, loc.record.Dir, m.AquarunBin)
+			if binErr != nil {
+				return true, rec, binErr
+			}
+			if hookErr := EnsureRunnerHookScripts(loc.entry.host, hookBin, matched.ID, loc.record.Dir, sessionType, targetMinGB); hookErr != nil {
+				return true, rec, hookErr
+			}
+			mergedEnv := MergeDotEnv(existingEnv, BuildRunnerHookEnv(matched.ID, loc.record.Dir, false))
+			if writeErr := loc.entry.host.WriteFile(envPath, []byte(mergedEnv), 0o600); writeErr != nil {
+				return true, rec, fmt.Errorf("update .env: %w", writeErr)
+			}
+			changes = append(changes, RunnerChange{Kind: "hook", Action: "write", Target: RunnerHooksDir(loc.record.Dir), Summary: "Updated Pre/Post-Job hygiene hook scripts (0755)"})
+		}
+	}
+	if err := WriteRunnerRecord(loc.entry.host, loc.home, loc.record); err != nil {
+		return true, rec, fmt.Errorf("write runner descriptor: %w", err)
+	}
+	changes = append(changes, RunnerChange{Kind: "descriptor", Action: "write", Target: descriptorPath, Summary: fmt.Sprintf("Updated runner descriptor (qos=%s, job_hooks=%t)", targetQoS, !targetNoHooks)})
+	effectiveEnv := mergeEnvMaps(
+		BuildRunnerIsolatedEnv(loc.record.Dir, loc.record.Env, loc.record.NoIsolateDirs),
+		BuildRunnerHookEnv(matched.ID, loc.record.Dir, loc.record.NoJobHooks),
+	)
+	plistBytes := BuildRunnerLaunchAgentPlist(RunnerPlistSpec{
+		ID:          matched.ID,
+		Label:       label,
+		RunnerDir:   loc.record.Dir,
+		HomeDir:     loc.home,
+		SessionType: sessionType,
+		QoS:         targetQoS,
+		ExtraPaths:  loc.record.ExtraPaths,
+		Env:         effectiveEnv,
+		LogPath:     loc.record.Dir + "/_diag/aquarun-launchd.log",
+	})
+	if err := loc.entry.host.WriteFile(plistPath, plistBytes, 0o644); err != nil {
+		return true, rec, fmt.Errorf("write LaunchAgent plist: %w", err)
+	}
+	changes = append(changes, RunnerChange{Kind: "plist", Action: "write", Target: plistPath, Summary: fmt.Sprintf("Re-rendered LaunchAgent plist (%s, %s)", sessionType, runnerPlistQoSSummary(targetQoS))})
+	status, _ := loc.entry.host.LaunchctlPrint(label)
+	if status.Loaded || status.Running() {
+		if err := loc.entry.host.LaunchctlBootout(label, plistPath); err != nil {
+			return true, rec, err
+		}
+		changes = append(changes, RunnerChange{Kind: "launchd", Action: "stop", Target: label, Summary: "Booted out LaunchAgent to apply updated config"})
+		if sessionType == RunnerSessionBackground || loc.aquaReady {
+			if err := loc.entry.host.LaunchctlBootstrap(plistPath); err != nil {
+				return true, rec, err
+			}
+			changes = append(changes, RunnerChange{Kind: "launchd", Action: "start", Target: label, Summary: "Bootstrapped updated LaunchAgent"})
+		}
+	}
+	view := m.inspectRunner(loc.entry, loc.record, loc.home, loc.aquaReady, false)
+	rec.Changes = changes
+	rec.Runner = &view
+	rec.Status = view.State
+	rec.OK = true
+	rec.ExitCode = 0
+	return true, rec, nil
 }
 
 func dedupeWarnings(items []string) []string {

@@ -1,0 +1,336 @@
+package aquarun
+
+import (
+	"encoding/json"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+)
+
+type fakeKeepAwake struct {
+	running    bool
+	pid        int
+	startCalls int
+	stopCalls  int
+}
+
+func (f *fakeKeepAwake) EnsureRunning() (int, error) {
+	f.startCalls++
+	if !f.running {
+		f.running = true
+		f.pid = 7777
+	}
+	return f.pid, nil
+}
+
+func (f *fakeKeepAwake) Stop() error {
+	f.stopCalls++
+	f.running = false
+	f.pid = 0
+	return nil
+}
+
+func (f *fakeKeepAwake) Active() bool { return f.running }
+func (f *fakeKeepAwake) PID() int     { return f.pid }
+
+func TestContractWatchdogSleepAndScreenLock(t *testing.T) {
+	args := BuildCaffeinateArgs(4321)
+	if !slices.Equal(args, []string{"-i", "-w", "4321"}) {
+		t.Fatalf("unexpected caffeinate args: %v", args)
+	}
+	if slices.Contains(args, "-d") || slices.Contains(BuildCaffeinateArgs(0), "-d") {
+		t.Fatal("caffeinate must never pass -d during idle sleep prevention")
+	}
+
+	plistRaw := BuildWatchdogLaunchAgentPlist(WatchdogPlistSpec{
+		BinaryPath:   "/usr/local/bin/aquarun",
+		HomeDir:      "/Users/xd",
+		ConfigPath:   "/Users/xd/.config/aquarun/config.json",
+		IntervalSec:  30,
+		KeepAwake:    true,
+		AquaWatchdog: true,
+	})
+	parsed, err := parsePlistXML(plistRaw)
+	if err != nil {
+		t.Fatalf("parse watchdog plist: %v", err)
+	}
+	dict := parsed.(map[string]any)
+	if dict["Label"] != WatchdogLabel || dict["LimitLoadToSessionType"] != RunnerSessionAqua {
+		t.Fatalf("unexpected watchdog plist domain/label: %+v", dict)
+	}
+	if runtime.GOOS == "darwin" {
+		p := filepath.Join(t.TempDir(), "watchdog.plist")
+		if err := os.WriteFile(p, plistRaw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := exec.Command("/usr/bin/plutil", "-lint", p).CombinedOutput(); err != nil {
+			t.Fatalf("plutil -lint watchdog plist failed: %v (%s)", err, string(out))
+		}
+	}
+
+	statePath := filepath.Join(t.TempDir(), "watchdog-state.json")
+	eventsPath := filepath.Join(t.TempDir(), "events.jsonl")
+	ka := &fakeKeepAwake{}
+
+	aquaUnlocked := true
+	aquaState := RunnerStateRunningIdle
+	bgState := RunnerStateRunningIdle
+	stopCalls := map[string]int{}
+	startCalls := map[string]int{}
+	var notifications []string
+	nowTime := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+
+	engine := &WatchdogEngine{
+		Interval:         30 * time.Second,
+		KeepAwakeEnabled: true,
+		AquaWatchdog:     true,
+		StatePath:        statePath,
+		EventsPath:       eventsPath,
+		Now:              func() time.Time { return nowTime },
+		KeepAwake:        ka,
+		ScanRunnersFn: func() ([]RunnerView, []string, error) {
+			return []RunnerView{
+				{ID: "gui-slot", Mode: RunnerModeOffscreen, User: "e2e", SessionType: RunnerSessionAqua, State: aquaState},
+				{ID: "bg-slot", Mode: RunnerModeOffscreen, User: "e2e", SessionType: RunnerSessionBackground, State: bgState},
+			}, nil, nil
+		},
+		AquaProbeFn: func(mode, user string) (bool, string) {
+			if aquaUnlocked {
+				return true, "unlocked"
+			}
+			return false, "user e2e GUI session is locked"
+		},
+		StopRunnerFn: func(id, mode, user string) (RunnerReceipt, error) {
+			stopCalls[id]++
+			if id == "gui-slot" {
+				aquaState = RunnerStateStopped
+			}
+			return RunnerReceipt{OK: true, Status: RunnerStateStopped}, nil
+		},
+		StartRunnerFn: func(id, mode, user string) (RunnerReceipt, error) {
+			startCalls[id]++
+			if id == "gui-slot" {
+				aquaState = RunnerStateRunningIdle
+			}
+			return RunnerReceipt{OK: true, Status: RunnerStateRunningIdle}, nil
+		},
+		NotifyFn: func(v RunnerView, title, msg string) error {
+			notifications = append(notifications, v.ID+": "+msg)
+			return nil
+		},
+	}
+
+	if err := engine.Step(); err != nil {
+		t.Fatalf("step 1 (unlocked): %v", err)
+	}
+	if !ka.Active() || !engine.State().KeepAwakeActive || stopCalls["gui-slot"] != 0 {
+		t.Fatalf("unlocked step unexpected state: ka=%+v state=%+v stops=%v", ka, engine.State(), stopCalls)
+	}
+
+	aquaUnlocked = false
+	nowTime = nowTime.Add(30 * time.Second)
+	if err := engine.Step(); err != nil {
+		t.Fatalf("step 2 (locked idle): %v", err)
+	}
+	if stopCalls["gui-slot"] != 1 || stopCalls["bg-slot"] != 0 {
+		t.Fatalf("expected gui-slot stopped once and bg-slot immune, got %v", stopCalls)
+	}
+	if len(notifications) != 1 || !strings.Contains(notifications[0], "aquarun connect") {
+		t.Fatalf("expected 1 unlock notification with connect hint, got %v", notifications)
+	}
+	guiKey := WatchdogRunnerKey(RunnerModeOffscreen, "e2e", "gui-slot")
+	if rs := engine.State().Runners[guiKey]; !rs.PausedScreenLocked || rs.State != RunnerStatePausedScreenLocked {
+		t.Fatalf("expected paused_screen_locked state, got %+v", rs)
+	}
+
+	for i := 0; i < 3; i++ {
+		nowTime = nowTime.Add(30 * time.Second)
+		_ = engine.Step()
+	}
+	if stopCalls["gui-slot"] != 1 || len(notifications) != 1 {
+		t.Fatalf("repeated locked ticks must dedupe stop & notification: stops=%v notifs=%v", stopCalls, notifications)
+	}
+
+	aquaUnlocked = true
+	nowTime = nowTime.Add(30 * time.Second)
+	if err := engine.Step(); err != nil {
+		t.Fatalf("step 3 (unlocked resume): %v", err)
+	}
+	if startCalls["gui-slot"] != 1 || aquaState != RunnerStateRunningIdle {
+		t.Fatalf("expected auto-resume on unlock: starts=%v state=%s", startCalls, aquaState)
+	}
+	if rs := engine.State().Runners[guiKey]; rs.PausedScreenLocked || rs.NotifiedLocked {
+		t.Fatalf("expected paused & notify flags cleared on unlock, got %+v", rs)
+	}
+
+	aquaUnlocked = false
+	aquaState = RunnerStateRunningBusy
+	nowTime = nowTime.Add(30 * time.Second)
+	if err := engine.Step(); err != nil {
+		t.Fatalf("step 4 (locked while busy): %v", err)
+	}
+	if stopCalls["gui-slot"] != 1 || len(notifications) != 1 {
+		t.Fatalf("busy job must NOT be interrupted on lock: stops=%v notifs=%v", stopCalls, notifications)
+	}
+	if !engine.State().Runners[guiKey].PendingDrain {
+		t.Fatalf("expected PendingDrain=true while busy, got %+v", engine.State().Runners[guiKey])
+	}
+
+	aquaState = RunnerStateRunningIdle
+	nowTime = nowTime.Add(30 * time.Second)
+	if err := engine.Step(); err != nil {
+		t.Fatalf("step 5 (job finished while locked): %v", err)
+	}
+	if stopCalls["gui-slot"] != 2 || len(notifications) != 2 {
+		t.Fatalf("expected stop + 2nd notification after busy job finished: stops=%v notifs=%v", stopCalls, notifications)
+	}
+	if stopCalls["bg-slot"] != 0 {
+		t.Fatalf("background runner must stay completely immune: %v", stopCalls)
+	}
+
+	engine.Shutdown()
+	if ka.Active() || engine.State().KeepAwakeActive || engine.State().CaffeinatePID != 0 {
+		t.Fatalf("shutdown must release caffeinate cleanly: ka=%+v state=%+v", ka, engine.State())
+	}
+	stDisk, err := ReadWatchdogState(statePath)
+	if err != nil || stDisk.KeepAwakeActive || stDisk.PID != 0 {
+		t.Fatalf("persisted state after shutdown must show inactive keep_awake: %+v err=%v", stDisk, err)
+	}
+}
+
+func TestOSKeepAwakeControllerCleansUpChild(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("macOS caffeinate test")
+	}
+	ctrl := NewOSKeepAwakeController()
+	pid, err := ctrl.EnsureRunning()
+	if err != nil || pid <= 0 || !ctrl.Active() {
+		t.Fatalf("EnsureRunning failed: pid=%d active=%t err=%v", pid, ctrl.Active(), err)
+	}
+	pid2, err := ctrl.EnsureRunning()
+	if err != nil || pid2 != pid {
+		t.Fatalf("second EnsureRunning should reuse pid %d, got %d err=%v", pid, pid2, err)
+	}
+	if err := ctrl.Stop(); err != nil {
+		t.Fatalf("Stop failed: %v", err)
+	}
+	if ctrl.Active() || ctrl.PID() != 0 {
+		t.Fatalf("expected inactive after Stop, active=%t pid=%d", ctrl.Active(), ctrl.PID())
+	}
+	if err := syscall.Kill(pid, 0); err != syscall.ESRCH {
+		t.Fatalf("caffeinate pid %d still alive after Stop (err=%v)", pid, err)
+	}
+}
+
+func TestWatchdogObservabilityInStatusPlanDoctorAndUI(t *testing.T) {
+	offHome := "/Users/e2e"
+	hostHome := "/Users/xd"
+	offHost := newFakeHost(RunnerModeOffscreen, "e2e", 502, offHome)
+	offHost.aquaReady = false
+	offHost.aquaDetail = "user e2e GUI session is locked"
+	localHost := newFakeHost(RunnerModeHost, "xd", 501, hostHome)
+
+	mgr, _ := newFakeManager(t, map[string]*fakeRunnerHost{
+		RunnerModeOffscreen: offHost,
+		RunnerModeHost:      localHost,
+	}, nil)
+	mgr.FlagMode = RunnerModeOffscreen
+	mgr.FlagUser = "e2e"
+	mgr.WatchdogHost = localHost
+	mgr.AquarunBin = "/usr/local/bin/aquarun"
+
+	dir := RunnerInstallDir(offHome, "gui-slot")
+	seedFakeRunner(t, offHost, offHome, RunnerRecord{
+		ID:          "gui-slot",
+		Dir:         dir,
+		Mode:        RunnerModeOffscreen,
+		User:        "e2e",
+		SessionType: RunnerSessionAqua,
+		QoS:         RunnerQoSUtility,
+		Label:       RunnerLabelForID("gui-slot"),
+	}, seedRunnerOptions{
+		createDir:   true,
+		createPlist: true,
+		dotRunner:   opsDotRunner("1", "gui-slot", "https://github.com/acme/demo"),
+	})
+
+	keepTrue := true
+	wdTrue := true
+	startRec, err := mgr.WatchdogStart(WatchdogOptions{KeepAwake: &keepTrue, AquaWatchdog: &wdTrue})
+	if err != nil || !startRec.OK {
+		t.Fatalf("WatchdogStart failed: err=%v rec=%+v", err, startRec)
+	}
+	if !localHost.hasFile(WatchdogPlistPath(hostHome)) {
+		t.Fatal("watchdog plist not written to primary user LaunchAgents")
+	}
+
+	statePath := WatchdogStatePath(hostHome)
+	stateBytes, _ := json.Marshal(WatchdogState{
+		PID:                  4242,
+		IntervalSec:          30,
+		KeepAwakeEnabled:     true,
+		KeepAwakeActive:      true,
+		CaffeinatePID:        8888,
+		AquaWatchdogEnabled:  true,
+		LastTransitionReason: "runner gui-slot: paused due to locked Aqua session",
+		LastTransitionAt:     "2026-12-30T10:00:30Z",
+		Runners: map[string]WatchdogRunnerState{
+			WatchdogRunnerKey(RunnerModeOffscreen, "e2e", "gui-slot"): {
+				ID:                   "gui-slot",
+				Mode:                 RunnerModeOffscreen,
+				User:                 "e2e",
+				State:                RunnerStatePausedScreenLocked,
+				PausedScreenLocked:   true,
+				NotifiedLocked:       true,
+				LastTransitionReason: "paused due to locked Aqua session",
+				LastTransitionAt:     "2026-12-30T10:00:30Z",
+			},
+		},
+	})
+	localHost.files[statePath] = stateBytes
+
+	stRec, err := mgr.Status("gui-slot")
+	if err != nil || !stRec.OK || stRec.Runner == nil {
+		t.Fatalf("status failed: err=%v rec=%+v", err, stRec)
+	}
+	if stRec.Runner.State != RunnerStatePausedScreenLocked || stRec.KeepAwakeActive == nil || !*stRec.KeepAwakeActive {
+		t.Fatalf("status must report paused_screen_locked and keep_awake_active: %+v / %+v", stRec, stRec.Runner)
+	}
+	if !strings.Contains(stRec.LastTransitionReason, "paused") {
+		t.Fatalf("status missing last_transition_reason: %+v", stRec)
+	}
+
+	planRec, err := mgr.Plan(PlanOptions{})
+	if err != nil || !planRec.OK {
+		t.Fatalf("plan failed: err=%v rec=%+v", err, planRec)
+	}
+	if planRec.KeepAwakeActive == nil || !*planRec.KeepAwakeActive || planRec.Watchdog == nil || !planRec.Watchdog.Running {
+		t.Fatalf("plan missing watchdog & keep_awake_active: %+v", planRec)
+	}
+
+	srv := startTestUIServer(t, mgr, RunnerUIOptions{})
+	resp, rawBody := uiRequest(t, srv, http.MethodGet, "/api/overview", nil, uiAuthHeaders(srv))
+	uiExpectStatus(t, resp, rawBody, http.StatusOK)
+	var ov runnerUIOverview
+	if err := json.Unmarshal(rawBody, &ov); err != nil {
+		t.Fatalf("decode ui overview: %v", err)
+	}
+	if ov.Summary.PausedScreenLocked != 1 || ov.Watchdog == nil || !ov.Watchdog.KeepAwakeActive {
+		t.Fatalf("ui overview missing paused_screen_locked or watchdog keep_awake_active: %+v", ov)
+	}
+
+	stopRec, err := mgr.WatchdogStop(false)
+	if err != nil || !stopRec.OK || stopRec.KeepAwakeActive == nil || *stopRec.KeepAwakeActive {
+		t.Fatalf("WatchdogStop failed: err=%v rec=%+v", err, stopRec)
+	}
+	if localHost.hasFile(WatchdogPlistPath(hostHome)) {
+		t.Fatal("WatchdogStop must remove watchdog plist")
+	}
+}

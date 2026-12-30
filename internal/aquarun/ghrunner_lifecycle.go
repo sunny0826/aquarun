@@ -24,9 +24,12 @@ type RunnerManager struct {
 	FlagMode   string
 	Actor      string
 
-	GitHub     *GitHubClient
-	EventsPath string
-	CacheDir   string
+	GitHub            *GitHubClient
+	EventsPath        string
+	CacheDir          string
+	WatchdogHost      RunnerHost
+	WatchdogStatePath string
+	AquarunBin        string
 
 	HostFactory        func(mode string) (RunnerHost, error)
 	HostFactoryForUser func(mode, user string) (RunnerHost, error)
@@ -55,15 +58,21 @@ func NewRunnerManager(cfgPath string, cfg Config, envUser, flagUser, sshKey, fla
 }
 
 type PlanOptions struct {
-	URL         string
-	ID          string
-	Name        string
-	Labels      []string
-	RunnerGroup string
-	WorkFolder  string
-	Dir         string
-	SessionType string
-	Ephemeral   bool
+	URL           string
+	ID            string
+	Name          string
+	Labels        []string
+	RunnerGroup   string
+	WorkFolder    string
+	Dir           string
+	SessionType   string
+	QoS           string
+	Ephemeral     bool
+	NoJobHooks    bool
+	MinFreeDiskGB int
+	KeepAwake     *bool
+	AquaWatchdog  *bool
+	NotifyCmd     string
 }
 
 type AddOptions struct {
@@ -75,8 +84,14 @@ type AddOptions struct {
 	WorkFolder    string
 	Dir           string
 	SessionType   string
+	QoS           string
 	Ephemeral     bool
 	NoIsolateDirs bool
+	NoJobHooks    bool
+	MinFreeDiskGB int
+	KeepAwake     *bool
+	AquaWatchdog  *bool
+	NotifyCmd     string
 	Replace       bool
 	DisableUpdate bool
 	ExtraPaths    []string
@@ -372,7 +387,7 @@ func cleanRunnerLabels(raw []string) []string {
 	return out
 }
 
-func buildRunnerAddCommand(target GitHubTarget, id, name string, labels []string, sessionType string, ephemeral bool) string {
+func buildRunnerAddCommand(target GitHubTarget, id, name string, labels []string, sessionType, qos string, ephemeral, noJobHooks bool) string {
 	parts := []string{
 		"aquarun", "runner", "add",
 		"--url", FormatShellArg(target.URL),
@@ -385,8 +400,14 @@ func buildRunnerAddCommand(target GitHubTarget, id, name string, labels []string
 	if sessionType == RunnerSessionBackground {
 		parts = append(parts, "--session-type", RunnerSessionBackground)
 	}
+	if normQoS := normalizeRunnerQoSValue(qos); normQoS != RunnerQoSDefault {
+		parts = append(parts, "--qos", normQoS)
+	}
 	if ephemeral {
 		parts = append(parts, "--ephemeral")
+	}
+	if noJobHooks {
+		parts = append(parts, "--no-job-hooks")
 	}
 	return strings.Join(parts, " ")
 }
@@ -434,7 +455,7 @@ func (m *RunnerManager) pendingAquaActions(mode, user, id string) []RunnerAction
 	}
 }
 
-func buildPlannedAddChanges(id, dir, home, sessionType, targetURL string, bootstrap bool, hostUID int) []RunnerChange {
+func buildPlannedAddChanges(id, dir, home, sessionType, qos, targetURL string, bootstrap bool, hostUID int, jobHooks bool) []RunnerChange {
 	label := RunnerLabelForID(id)
 	changes := []RunnerChange{
 		{Kind: "dir", Action: "create", Target: dir, Summary: "Create runner directory (0700)"},
@@ -442,10 +463,15 @@ func buildPlannedAddChanges(id, dir, home, sessionType, targetURL string, bootst
 		{Kind: "file", Action: "write", Target: RunnerVersionFilePath(dir), Summary: "Write .aquarun-version"},
 		{Kind: "github_registration", Action: "register", Target: targetURL, Summary: fmt.Sprintf("Register runner %q with %s", id, targetURL)},
 		{Kind: "file", Action: "write", Target: filepath.Join(dir, ".path"), Summary: "Write .path"},
-		{Kind: "file", Action: "write", Target: filepath.Join(dir, ".env"), Summary: "Write .env (0600)"},
-		{Kind: "plist", Action: "write", Target: RunnerPlistPath(home, id), Summary: fmt.Sprintf("Write LaunchAgent plist (%s, Interactive)", sessionType)},
-		{Kind: "descriptor", Action: "write", Target: RunnerDescriptorPath(home, id), Summary: "Write thin runner descriptor (0600)"},
 	}
+	if jobHooks {
+		changes = append(changes, RunnerChange{Kind: "hook", Action: "write", Target: RunnerHooksDir(dir), Summary: "Write Pre/Post-Job hygiene hook scripts (0755)"})
+	}
+	changes = append(changes,
+		RunnerChange{Kind: "file", Action: "write", Target: filepath.Join(dir, ".env"), Summary: "Write .env (0600)"},
+		RunnerChange{Kind: "plist", Action: "write", Target: RunnerPlistPath(home, id), Summary: fmt.Sprintf("Write LaunchAgent plist (%s, %s)", sessionType, runnerPlistQoSSummary(qos))},
+		RunnerChange{Kind: "descriptor", Action: "write", Target: RunnerDescriptorPath(home, id), Summary: "Write thin runner descriptor (0600)"},
+	)
 	if bootstrap {
 		changes = append(changes, RunnerChange{
 			Kind:    "launchd",
@@ -470,23 +496,44 @@ func (m *RunnerManager) inspectRunner(entry runnerHostEntry, record RunnerRecord
 		label = RunnerLabelForID(record.ID)
 	}
 	sessionType := normalizeRunnerSessionTypeValue(record.SessionType)
+	qos := normalizeRunnerQoSValue(record.QoS)
 	view := RunnerView{
 		ID:           record.ID,
 		Dir:          record.Dir,
 		Mode:         entry.mode,
 		User:         entry.host.User(),
 		SessionType:  sessionType,
+		QoS:          qos,
 		Label:        label,
 		Managed:      true,
 		Adopted:      record.Adopted,
 		Ephemeral:    record.Ephemeral,
 		IsolatedDirs: !record.NoIsolateDirs,
 	}
+	ws := m.InspectWatchdogStatus()
+	pausedLocked := false
+	if ws != nil {
+		view.WatchdogActive = ws.Running && ws.AquaWatchdogEnabled
+		view.KeepAwakeActive = ws.KeepAwakeActive
+		if rs, found := lookupWatchdogRunnerState(ws, entry.mode, entry.host.User(), record.ID); found {
+			view.LastTransitionReason = rs.LastTransitionReason
+			view.LastTransitionAt = rs.LastTransitionAt
+			pausedLocked = rs.PausedScreenLocked
+		}
+	}
 	dirExists, isDir, dirErr := entry.host.PathExists(record.Dir)
 	if dirErr != nil {
 		view.Warnings = append(view.Warnings, fmt.Sprintf("stat runner dir: %s", firstLine(dirErr.Error())))
 	}
 	view.DirExists = dirExists && isDir
+	if !record.NoJobHooks && view.DirExists {
+		startOK, _, _ := entry.host.PathExists(RunnerStartHookScriptPath(record.Dir))
+		completeOK, _, _ := entry.host.PathExists(RunnerCompleteHookScriptPath(record.Dir))
+		if startOK && completeOK {
+			view.JobHooks = true
+			view.MinFreeDiskGB = NormalizeHookMinFreeDiskGB(record.MinFreeDiskGB)
+		}
+	}
 	plistPath := RunnerPlistPath(home, record.ID)
 	plistExists, _, plistErr := entry.host.PathExists(plistPath)
 	if plistErr != nil {
@@ -546,6 +593,8 @@ func (m *RunnerManager) inspectRunner(entry runnerHostEntry, record RunnerRecord
 		view.State = RunnerStateDegraded
 	case launchStatus.Loaded && launchStatus.HasLastExit && launchStatus.LastExitCode != 0:
 		view.State = RunnerStateDegraded
+	case sessionType == RunnerSessionAqua && !aquaReady && pausedLocked:
+		view.State = RunnerStatePausedScreenLocked
 	case sessionType == RunnerSessionAqua && !aquaReady:
 		view.State = RunnerStatePendingAqua
 	default:
@@ -676,6 +725,20 @@ func (m *RunnerManager) Plan(opts PlanOptions) (RunnerReceipt, error) {
 	aquaReady, aquaDetail := host.AquaSessionReady()
 	rec.AquaReady = aquaReady
 	rec.AquaDetail = aquaDetail
+	ws := m.InspectWatchdogStatus()
+	rec.Watchdog = ws
+	kaActive := ws != nil && ws.KeepAwakeActive
+	rec.KeepAwakeActive = &kaActive
+	if ws != nil {
+		rec.LastTransitionReason = ws.LastTransitionReason
+	}
+	qos, qosErr := NormalizeRunnerQoS(opts.QoS)
+	if qosErr != nil {
+		return failRunnerReceipt(rec, qosErr, 2)
+	}
+	if opts.MinFreeDiskGB < 0 {
+		return failRunnerReceipt(rec, fmt.Errorf("invalid --min-free-disk-gb %d (expected >= 0)", opts.MinFreeDiskGB), 2)
+	}
 
 	views, warnings, scanErr := m.scanRunners(false)
 	rec.Runners = views
@@ -707,6 +770,16 @@ func (m *RunnerManager) Plan(opts PlanOptions) (RunnerReceipt, error) {
 	}
 
 	if strings.TrimSpace(opts.URL) == "" {
+		if opts.KeepAwake != nil || opts.AquaWatchdog != nil || strings.TrimSpace(opts.NotifyCmd) != "" {
+			if wdDry, wdErr := m.WatchdogStart(WatchdogOptions{
+				KeepAwake:    opts.KeepAwake,
+				AquaWatchdog: opts.AquaWatchdog,
+				NotifyCmd:    opts.NotifyCmd,
+				DryRun:       true,
+			}); wdErr == nil {
+				rec.PlannedChanges = append(rec.PlannedChanges, wdDry.PlannedChanges...)
+			}
+		}
 		if !aquaReady {
 			rec.NextActions = append(rec.NextActions, m.aquaNextAction(mode, host.User(), opts.ID))
 		}
@@ -769,7 +842,17 @@ func (m *RunnerManager) Plan(opts PlanOptions) (RunnerReceipt, error) {
 	}
 
 	bootstrap := sessionType == RunnerSessionBackground || aquaReady
-	rec.PlannedChanges = buildPlannedAddChanges(id, dir, home, sessionType, target.URL, bootstrap, host.UID())
+	rec.PlannedChanges = buildPlannedAddChanges(id, dir, home, sessionType, qos, target.URL, bootstrap, host.UID(), !opts.NoJobHooks)
+	if opts.KeepAwake != nil || opts.AquaWatchdog != nil || strings.TrimSpace(opts.NotifyCmd) != "" {
+		if wdDry, wdErr := m.WatchdogStart(WatchdogOptions{
+			KeepAwake:    opts.KeepAwake,
+			AquaWatchdog: opts.AquaWatchdog,
+			NotifyCmd:    opts.NotifyCmd,
+			DryRun:       true,
+		}); wdErr == nil {
+			rec.PlannedChanges = append(rec.PlannedChanges, wdDry.PlannedChanges...)
+		}
+	}
 
 	if sessionType == RunnerSessionAqua && !aquaReady {
 		rec.NextActions = append(rec.NextActions, m.aquaNextAction(mode, host.User(), id))
@@ -781,7 +864,7 @@ func (m *RunnerManager) Plan(opts PlanOptions) (RunnerReceipt, error) {
 		ID:      "runner_add",
 		Kind:    "agent_auto",
 		Summary: fmt.Sprintf("Add and register runner %q with %s", id, target.URL),
-		Command: buildRunnerAddCommand(target, id, name, labels, sessionType, opts.Ephemeral),
+		Command: buildRunnerAddCommand(target, id, name, labels, sessionType, qos, opts.Ephemeral, opts.NoJobHooks),
 		URL:     target.NewRunnerWebURL(),
 	})
 	rec.OK = true
@@ -858,6 +941,14 @@ func (m *RunnerManager) Add(opts AddOptions) (RunnerReceipt, error) {
 	if err != nil {
 		return failRunnerReceipt(rec, err, 2)
 	}
+	qos, err := NormalizeRunnerQoS(opts.QoS)
+	if err != nil {
+		return failRunnerReceipt(rec, err, 2)
+	}
+	if opts.MinFreeDiskGB < 0 {
+		return failRunnerReceipt(rec, fmt.Errorf("invalid --min-free-disk-gb %d (expected >= 0)", opts.MinFreeDiskGB), 2)
+	}
+	minFreeGB := NormalizeHookMinFreeDiskGB(opts.MinFreeDiskGB)
 	name := strings.TrimSpace(opts.Name)
 	if name == "" {
 		name = id
@@ -891,6 +982,20 @@ func (m *RunnerManager) Add(opts AddOptions) (RunnerReceipt, error) {
 	aquaReady, aquaDetail := host.AquaSessionReady()
 	rec.AquaReady = aquaReady
 	rec.AquaDetail = aquaDetail
+	ws := m.InspectWatchdogStatus()
+	rec.Watchdog = ws
+	kaActive := ws != nil && ws.KeepAwakeActive
+	rec.KeepAwakeActive = &kaActive
+	if ws != nil {
+		rec.LastTransitionReason = ws.LastTransitionReason
+	}
+	qos, qosErr := NormalizeRunnerQoS(opts.QoS)
+	if qosErr != nil {
+		return failRunnerReceipt(rec, qosErr, 2)
+	}
+	if opts.MinFreeDiskGB < 0 {
+		return failRunnerReceipt(rec, fmt.Errorf("invalid --min-free-disk-gb %d (expected >= 0)", opts.MinFreeDiskGB), 2)
+	}
 	bootstrapPlanned := sessionType == RunnerSessionBackground || aquaReady
 
 	ghClient := m.githubClient()
@@ -904,7 +1009,17 @@ func (m *RunnerManager) Add(opts AddOptions) (RunnerReceipt, error) {
 	if opts.DryRun {
 		auth := ghClient.ProbeAuthReadiness(target)
 		rec.Auth = &auth
-		rec.PlannedChanges = buildPlannedAddChanges(id, dir, home, sessionType, target.URL, bootstrapPlanned, host.UID())
+		rec.PlannedChanges = buildPlannedAddChanges(id, dir, home, sessionType, qos, target.URL, bootstrapPlanned, host.UID(), !opts.NoJobHooks)
+		if opts.KeepAwake != nil || opts.AquaWatchdog != nil || strings.TrimSpace(opts.NotifyCmd) != "" {
+			if wdDry, wdErr := m.WatchdogStart(WatchdogOptions{
+				KeepAwake:    opts.KeepAwake,
+				AquaWatchdog: opts.AquaWatchdog,
+				NotifyCmd:    opts.NotifyCmd,
+				DryRun:       true,
+			}); wdErr == nil {
+				rec.PlannedChanges = append(rec.PlannedChanges, wdDry.PlannedChanges...)
+			}
+		}
 		if sessionType == RunnerSessionAqua && !aquaReady {
 			rec.NextActions = append(rec.NextActions, m.aquaNextAction(mode, host.User(), id))
 		}
@@ -950,7 +1065,20 @@ func (m *RunnerManager) Add(opts AddOptions) (RunnerReceipt, error) {
 		}
 		changes = append(changes, RunnerChange{Kind: "dir", Action: "create", Target: RunnerIsolatedRootDir(dir), Summary: "Created isolated tmp/cache directories (0700)"})
 	}
-	effectiveEnv := BuildRunnerIsolatedEnv(dir, opts.Env, opts.NoIsolateDirs)
+	if !opts.NoJobHooks {
+		hookBin, binErr := resolveHookBinary(host, dir, m.AquarunBin)
+		if binErr != nil {
+			return abort(fmt.Errorf("resolve hook binary: %w", binErr))
+		}
+		if hookErr := EnsureRunnerHookScripts(host, hookBin, id, dir, sessionType, minFreeGB); hookErr != nil {
+			return abort(fmt.Errorf("write runner hook scripts: %w", hookErr))
+		}
+		changes = append(changes, RunnerChange{Kind: "hook", Action: "write", Target: RunnerHooksDir(dir), Summary: "Wrote Pre/Post-Job hygiene hook scripts (0755)"})
+	}
+	effectiveEnv := mergeEnvMaps(
+		BuildRunnerIsolatedEnv(dir, opts.Env, opts.NoIsolateDirs),
+		BuildRunnerHookEnv(id, dir, opts.NoJobHooks),
+	)
 	if err := host.ExtractTarGz(tarBytes, dir); err != nil {
 		return abort(fmt.Errorf("extract actions/runner archive: %w", err))
 	}
@@ -1007,6 +1135,7 @@ func (m *RunnerManager) Add(opts AddOptions) (RunnerReceipt, error) {
 		RunnerDir:   dir,
 		HomeDir:     home,
 		SessionType: sessionType,
+		QoS:         qos,
 		ExtraPaths:  opts.ExtraPaths,
 		Env:         effectiveEnv,
 		LogPath:     filepath.Join(dir, "_diag", "aquarun-launchd.log"),
@@ -1014,7 +1143,7 @@ func (m *RunnerManager) Add(opts AddOptions) (RunnerReceipt, error) {
 	if err := host.WriteFile(plistPath, plistBytes, 0o644); err != nil {
 		return abort(fmt.Errorf("write LaunchAgent plist: %w", err))
 	}
-	changes = append(changes, RunnerChange{Kind: "plist", Action: "write", Target: plistPath, Summary: fmt.Sprintf("Wrote LaunchAgent plist (%s, Interactive)", sessionType)})
+	changes = append(changes, RunnerChange{Kind: "plist", Action: "write", Target: plistPath, Summary: fmt.Sprintf("Wrote LaunchAgent plist (%s, %s)", sessionType, runnerPlistQoSSummary(qos))})
 
 	record := RunnerRecord{
 		ID:            id,
@@ -1022,11 +1151,14 @@ func (m *RunnerManager) Add(opts AddOptions) (RunnerReceipt, error) {
 		Mode:          mode,
 		User:          host.User(),
 		SessionType:   sessionType,
+		QoS:           qos,
 		Label:         label,
 		ExtraPaths:    cleanExtraPaths(opts.ExtraPaths),
 		Env:           opts.Env,
 		Ephemeral:     opts.Ephemeral,
 		NoIsolateDirs: opts.NoIsolateDirs,
+		NoJobHooks:    opts.NoJobHooks,
+		MinFreeDiskGB: minFreeGB,
 		CreatedAt:     m.now().UTC().Format(time.RFC3339),
 	}
 	if err := WriteRunnerRecord(host, home, record); err != nil {
@@ -1043,6 +1175,21 @@ func (m *RunnerManager) Add(opts AddOptions) (RunnerReceipt, error) {
 		changes = append(changes, RunnerChange{Kind: "launchd", Action: "defer", Target: label, Summary: "Queued until Aqua session is ready (pending_aqua)"})
 	}
 	rec.Changes = changes
+
+	if opts.KeepAwake != nil || opts.AquaWatchdog != nil || strings.TrimSpace(opts.NotifyCmd) != "" {
+		wdRec, wdErr := m.WatchdogStart(WatchdogOptions{
+			KeepAwake:    opts.KeepAwake,
+			AquaWatchdog: opts.AquaWatchdog,
+			NotifyCmd:    opts.NotifyCmd,
+		})
+		if wdErr != nil {
+			rec.Warnings = append(rec.Warnings, fmt.Sprintf("start watchdog: %s", firstLine(wdErr.Error())))
+		} else {
+			rec.Changes = append(rec.Changes, wdRec.Changes...)
+			rec.Watchdog = wdRec.Watchdog
+			rec.KeepAwakeActive = wdRec.KeepAwakeActive
+		}
+	}
 
 	view := m.inspectRunner(runnerHostEntry{mode: mode, host: host}, record, home, aquaReady, false)
 	if !bootstrapPlanned {
@@ -1158,6 +1305,15 @@ func (m *RunnerManager) Status(id string, opts ...StatusOptions) (RunnerReceipt,
 	}
 	rec.Runner = &view
 	rec.Status = view.State
+	ws := m.InspectWatchdogStatus()
+	rec.Watchdog = ws
+	kaActive := ws != nil && ws.KeepAwakeActive
+	rec.KeepAwakeActive = &kaActive
+	if view.LastTransitionReason != "" {
+		rec.LastTransitionReason = view.LastTransitionReason
+	} else if ws != nil {
+		rec.LastTransitionReason = ws.LastTransitionReason
+	}
 	rec.OK = true
 	rec.ExitCode = 0
 	rec.Summary = fmt.Sprintf("Runner %q is %s", id, view.State)
@@ -1552,13 +1708,18 @@ func (m *RunnerManager) restartRunnerOn(id, mode, user string, waitSec int, forc
 		rec.Warnings = append(rec.Warnings, fmt.Sprintf("forcing restart while Runner.Worker pid=%d is active", workerPID))
 	}
 	sessionType := normalizeRunnerSessionTypeValue(loc.record.SessionType)
-	effectiveEnv := BuildRunnerIsolatedEnv(loc.record.Dir, loc.record.Env, loc.record.NoIsolateDirs)
+	qos := normalizeRunnerQoSValue(loc.record.QoS)
+	effectiveEnv := mergeEnvMaps(
+		BuildRunnerIsolatedEnv(loc.record.Dir, loc.record.Env, loc.record.NoIsolateDirs),
+		BuildRunnerHookEnv(id, loc.record.Dir, loc.record.NoJobHooks),
+	)
 	plistBytes := BuildRunnerLaunchAgentPlist(RunnerPlistSpec{
 		ID:          id,
 		Label:       label,
 		RunnerDir:   loc.record.Dir,
 		HomeDir:     loc.home,
 		SessionType: sessionType,
+		QoS:         qos,
 		ExtraPaths:  loc.record.ExtraPaths,
 		Env:         effectiveEnv,
 		LogPath:     filepath.Join(loc.record.Dir, "_diag", "aquarun-launchd.log"),
@@ -1566,7 +1727,7 @@ func (m *RunnerManager) restartRunnerOn(id, mode, user string, waitSec int, forc
 	bootstrap := sessionType == RunnerSessionBackground || loc.aquaReady
 	if dryRun {
 		planned := []RunnerChange{
-			{Kind: "plist", Action: "write", Target: plistPath, Summary: fmt.Sprintf("Would re-render LaunchAgent plist (%s, Interactive)", sessionType)},
+			{Kind: "plist", Action: "write", Target: plistPath, Summary: fmt.Sprintf("Would re-render LaunchAgent plist (%s, %s)", sessionType, runnerPlistQoSSummary(qos))},
 		}
 		if status.Loaded || status.Running() {
 			planned = append(planned, RunnerChange{Kind: "launchd", Action: "stop", Target: label, Summary: "Would bootout LaunchAgent"})
@@ -1590,13 +1751,18 @@ func (m *RunnerManager) restartRunnerOn(id, mode, user string, waitSec int, forc
 			return m.failWithEvent(rec, err, 1)
 		}
 	}
+	if !loc.record.NoJobHooks {
+		if hookBin, binErr := resolveHookBinary(loc.entry.host, loc.record.Dir, m.AquarunBin); binErr == nil {
+			_ = EnsureRunnerHookScripts(loc.entry.host, hookBin, id, loc.record.Dir, sessionType, loc.record.MinFreeDiskGB)
+		}
+	}
 	if err := loc.entry.host.MkdirAll(filepath.Dir(plistPath), 0o755); err != nil {
 		return m.failWithEvent(rec, fmt.Errorf("create LaunchAgents directory: %w", err), 1)
 	}
 	if err := loc.entry.host.WriteFile(plistPath, plistBytes, 0o644); err != nil {
 		return m.failWithEvent(rec, fmt.Errorf("write LaunchAgent plist: %w", err), 1)
 	}
-	changes = append(changes, RunnerChange{Kind: "plist", Action: "write", Target: plistPath, Summary: fmt.Sprintf("Re-rendered LaunchAgent plist (%s, Interactive)", sessionType)})
+	changes = append(changes, RunnerChange{Kind: "plist", Action: "write", Target: plistPath, Summary: fmt.Sprintf("Re-rendered LaunchAgent plist (%s, %s)", sessionType, runnerPlistQoSSummary(qos))})
 
 	if status.Loaded || status.Running() {
 		if err := loc.entry.host.LaunchctlBootout(label, plistPath); err != nil {
@@ -1977,10 +2143,27 @@ func (m *RunnerManager) History(limit int) (RunnerReceipt, error) {
 	if limit <= 0 {
 		limit = 20
 	}
-	events, err := ReadRunnerEvents(m.eventsPath(), limit)
+	localEvents, err := ReadRunnerEvents(m.eventsPath(), 0)
 	if err != nil {
 		return failRunnerReceipt(rec, fmt.Errorf("read runner history: %w", err), 1)
 	}
+	groups := [][]RunnerEvent{localEvents}
+	if entries, _, hostErr := m.collectHosts(); hostErr == nil {
+		for _, entry := range entries {
+			if entry.mode != RunnerModeOffscreen {
+				continue
+			}
+			home, homeErr := entry.host.HomeDir()
+			if homeErr != nil || strings.TrimSpace(home) == "" {
+				continue
+			}
+			remotePath := filepath.Join(home, ".local", "share", "aquarun", "runner-events.jsonl")
+			if raw, readErr := entry.host.ReadFile(remotePath); readErr == nil && len(raw) > 0 {
+				groups = append(groups, ParseRunnerEvents(raw))
+			}
+		}
+	}
+	events := MergeRunnerEvents(groups, limit)
 	rec.Events = events
 	rec.OK = true
 	rec.ExitCode = 0

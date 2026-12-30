@@ -1,0 +1,254 @@
+package aquarun
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+func (m *RunnerManager) resolveWatchdogBooleans(opts WatchdogOptions) (keepAwake, aquaWatchdog bool) {
+	mode, _ := m.resolveMode()
+	existing := m.InspectWatchdogStatus()
+	if opts.KeepAwake != nil {
+		keepAwake = *opts.KeepAwake
+	} else if existing != nil && existing.Installed {
+		keepAwake = existing.KeepAwakeEnabled
+	} else {
+		keepAwake = mode == RunnerModeOffscreen
+	}
+	if opts.AquaWatchdog != nil {
+		aquaWatchdog = *opts.AquaWatchdog
+	} else if existing != nil && existing.Installed {
+		aquaWatchdog = existing.AquaWatchdogEnabled
+	} else {
+		aquaWatchdog = true
+	}
+	return keepAwake, aquaWatchdog
+}
+
+func (m *RunnerManager) WatchdogStart(opts WatchdogOptions) (RunnerReceipt, error) {
+	rec := RunnerReceipt{Action: "watchdog_start", DryRun: opts.DryRun, Actor: m.actor()}
+	host, ok := m.watchdogHost()
+	if !ok || host == nil {
+		return failRunnerReceipt(rec, errors.New("primary host unavailable for watchdog LaunchAgent"), 1)
+	}
+	home, err := host.HomeDir()
+	if err != nil {
+		return failRunnerReceipt(rec, err, 1)
+	}
+	rec.Mode = host.Mode()
+	rec.User = host.User()
+	rec.UID = host.UID()
+	rec.HomeDir = home
+
+	interval := opts.IntervalSec
+	if interval <= 0 {
+		interval = DefaultWatchdogIntervalSec
+	}
+	keepAwake, aquaWatchdog := m.resolveWatchdogBooleans(opts)
+	plistPath := WatchdogPlistPath(home)
+	logPath := WatchdogLogPath(home)
+
+	binPath := strings.TrimSpace(m.AquarunBin)
+	if binPath == "" {
+		if exe, exeErr := os.Executable(); exeErr == nil {
+			if resolved, evalErr := filepath.EvalSymlinks(exe); evalErr == nil && resolved != "" {
+				exe = resolved
+			}
+			binPath = exe
+		} else {
+			binPath = "aquarun"
+		}
+	}
+
+	wdUser := strings.TrimSpace(m.FlagUser)
+	if wdUser != "" && strings.TrimSpace(m.ConfigPath) != "" {
+		if info, statErr := os.Stat(m.ConfigPath); statErr == nil && !info.IsDir() {
+			for _, u := range m.Config.AllOffscreenUsers() {
+				if u.User == wdUser {
+					wdUser = ""
+					break
+				}
+			}
+		}
+	}
+	plistBytes := BuildWatchdogLaunchAgentPlist(WatchdogPlistSpec{
+		BinaryPath:   binPath,
+		HomeDir:      home,
+		ConfigPath:   m.ConfigPath,
+		User:         wdUser,
+		SSHKey:       strings.TrimSpace(m.SSHKey),
+		IntervalSec:  interval,
+		KeepAwake:    keepAwake,
+		AquaWatchdog: aquaWatchdog,
+		NotifyCmd:    strings.TrimSpace(opts.NotifyCmd),
+		LogPath:      logPath,
+	})
+	rec.RollbackCommand = "aquarun runner watchdog stop"
+
+	if opts.DryRun {
+		rec.PlannedChanges = []RunnerChange{
+			{Kind: "plist", Action: "write", Target: plistPath, Summary: fmt.Sprintf("Would write primary-user Aqua watchdog LaunchAgent (interval=%ds, keep_awake=%t, aqua_watchdog=%t)", interval, keepAwake, aquaWatchdog)},
+			{Kind: "launchd", Action: "start", Target: WatchdogLabel, Summary: fmt.Sprintf("Would bootstrap %s in gui/%d", WatchdogLabel, host.UID())},
+		}
+		rec.OK = true
+		rec.ExitCode = 0
+		rec.Summary = fmt.Sprintf("dry-run: would install and start %s (keep_awake=%t, aqua_watchdog=%t)", WatchdogLabel, keepAwake, aquaWatchdog)
+		return rec, nil
+	}
+
+	changes := make([]RunnerChange, 0, 3)
+	if err := host.MkdirAll(filepath.Dir(plistPath), 0o755); err != nil {
+		return m.failWithEvent(rec, fmt.Errorf("create LaunchAgents directory: %w", err), 1)
+	}
+	if err := host.MkdirAll(filepath.Dir(logPath), 0o700); err != nil {
+		return m.failWithEvent(rec, fmt.Errorf("create watchdog log directory: %w", err), 1)
+	}
+	existingStatus, _ := host.LaunchctlPrint(WatchdogLabel)
+	existingBytes, readErr := host.ReadFile(plistPath)
+	samePlist := readErr == nil && string(existingBytes) == string(plistBytes)
+	if samePlist && existingStatus.Running() {
+		ws := m.InspectWatchdogStatus()
+		rec.Watchdog = ws
+		if ws != nil {
+			ka := ws.KeepAwakeActive
+			rec.KeepAwakeActive = &ka
+		}
+		rec.OK = true
+		rec.ExitCode = 0
+		rec.Status = "running"
+		rec.Summary = fmt.Sprintf("Watchdog %s is already running with matching configuration", WatchdogLabel)
+		return rec, nil
+	}
+
+	if err := host.WriteFile(plistPath, plistBytes, 0o644); err != nil {
+		return m.failWithEvent(rec, fmt.Errorf("write watchdog plist: %w", err), 1)
+	}
+	changes = append(changes, RunnerChange{Kind: "plist", Action: "write", Target: plistPath, Summary: fmt.Sprintf("Wrote watchdog LaunchAgent plist (keep_awake=%t, aqua_watchdog=%t)", keepAwake, aquaWatchdog)})
+
+	if existingStatus.Loaded || existingStatus.Running() {
+		_ = host.LaunchctlBootout(WatchdogLabel, plistPath)
+	}
+	if err := host.LaunchctlBootstrap(plistPath); err != nil {
+		rec.Changes = changes
+		return m.failWithEvent(rec, fmt.Errorf("bootstrap watchdog LaunchAgent: %w", err), 1)
+	}
+	changes = append(changes, RunnerChange{Kind: "launchd", Action: "start", Target: WatchdogLabel, Summary: "Bootstrapped primary-user Aqua watchdog LaunchAgent"})
+
+	statePath := m.watchdogStatePath(home)
+	st := readWatchdogStateFromHost(host, statePath)
+	st.IntervalSec = interval
+	st.KeepAwakeEnabled = keepAwake
+	st.AquaWatchdogEnabled = aquaWatchdog
+	st.NotifyCmd = strings.TrimSpace(opts.NotifyCmd)
+	st.UpdatedAt = m.now().UTC().Format(time.RFC3339)
+	if raw, marshalErr := jsonMarshalIndentNewline(st); marshalErr == nil {
+		_ = host.WriteFile(statePath, raw, 0o600)
+	}
+
+	ws := m.InspectWatchdogStatus()
+	rec.Watchdog = ws
+	if ws != nil {
+		ka := ws.KeepAwakeActive
+		rec.KeepAwakeActive = &ka
+	}
+	rec.Changes = changes
+	rec.OK = true
+	rec.ExitCode = 0
+	rec.Status = "running"
+	rec.Summary = fmt.Sprintf("Watchdog %s started (interval=%ds, keep_awake=%t, aqua_watchdog=%t)", WatchdogLabel, interval, keepAwake, aquaWatchdog)
+	m.appendEvent(&rec, RunnerEvent{Action: "watchdog_start", Mode: host.Mode(), User: host.User(), Status: "running", Message: rec.Summary})
+	return rec, nil
+}
+
+func (m *RunnerManager) WatchdogStop(dryRun bool) (RunnerReceipt, error) {
+	rec := RunnerReceipt{Action: "watchdog_stop", DryRun: dryRun, Actor: m.actor()}
+	host, ok := m.watchdogHost()
+	if !ok || host == nil {
+		return failRunnerReceipt(rec, errors.New("primary host unavailable for watchdog LaunchAgent"), 1)
+	}
+	home, err := host.HomeDir()
+	if err != nil {
+		return failRunnerReceipt(rec, err, 1)
+	}
+	rec.Mode = host.Mode()
+	rec.User = host.User()
+	rec.UID = host.UID()
+	rec.HomeDir = home
+
+	plistPath := WatchdogPlistPath(home)
+	statePath := m.watchdogStatePath(home)
+	rec.RollbackCommand = "aquarun runner watchdog start"
+
+	if dryRun {
+		rec.PlannedChanges = []RunnerChange{
+			{Kind: "launchd", Action: "stop", Target: WatchdogLabel, Summary: fmt.Sprintf("Would bootout %s", WatchdogLabel)},
+			{Kind: "plist", Action: "delete", Target: plistPath, Summary: "Would remove watchdog LaunchAgent plist"},
+		}
+		rec.OK = true
+		rec.ExitCode = 0
+		rec.Summary = fmt.Sprintf("dry-run: would stop and remove %s", WatchdogLabel)
+		return rec, nil
+	}
+
+	changes := make([]RunnerChange, 0, 2)
+	status, _ := host.LaunchctlPrint(WatchdogLabel)
+	plistExists, _, _ := host.PathExists(plistPath)
+	if status.Loaded || status.Running() || plistExists {
+		if err := host.LaunchctlBootout(WatchdogLabel, plistPath); err != nil {
+			return m.failWithEvent(rec, err, 1)
+		}
+		changes = append(changes, RunnerChange{Kind: "launchd", Action: "stop", Target: WatchdogLabel, Summary: "Booted out watchdog LaunchAgent"})
+	}
+	if plistExists {
+		if err := host.Remove(plistPath); err != nil {
+			rec.Changes = changes
+			return m.failWithEvent(rec, err, 1)
+		}
+		changes = append(changes, RunnerChange{Kind: "plist", Action: "delete", Target: plistPath, Summary: "Removed watchdog LaunchAgent plist"})
+	}
+	st := readWatchdogStateFromHost(host, statePath)
+	st.PID = 0
+	st.KeepAwakeActive = false
+	st.CaffeinatePID = 0
+	st.UpdatedAt = m.now().UTC().Format(time.RFC3339)
+	if raw, marshalErr := jsonMarshalIndentNewline(st); marshalErr == nil {
+		_ = host.WriteFile(statePath, raw, 0o600)
+	}
+	ws := m.InspectWatchdogStatus()
+	rec.Watchdog = ws
+	ka := false
+	rec.KeepAwakeActive = &ka
+	rec.Changes = changes
+	rec.OK = true
+	rec.ExitCode = 0
+	rec.Status = RunnerStateStopped
+	rec.Summary = fmt.Sprintf("Watchdog %s stopped", WatchdogLabel)
+	m.appendEvent(&rec, RunnerEvent{Action: "watchdog_stop", Mode: host.Mode(), User: host.User(), Status: RunnerStateStopped, Message: rec.Summary})
+	return rec, nil
+}
+
+func (m *RunnerManager) WatchdogStatusReceipt() (RunnerReceipt, error) {
+	rec := RunnerReceipt{Action: "watchdog_status", Actor: m.actor()}
+	ws := m.InspectWatchdogStatus()
+	if ws == nil {
+		return failRunnerReceipt(rec, errors.New("watchdog status unavailable"), 1)
+	}
+	rec.Watchdog = ws
+	ka := ws.KeepAwakeActive
+	rec.KeepAwakeActive = &ka
+	rec.LastTransitionReason = ws.LastTransitionReason
+	rec.OK = true
+	rec.ExitCode = 0
+	if ws.Running {
+		rec.Status = "running"
+		rec.Summary = fmt.Sprintf("Watchdog %s is running (pid=%d, keep_awake_active=%t, aqua_watchdog=%t)", ws.Label, ws.PID, ws.KeepAwakeActive, ws.AquaWatchdogEnabled)
+	} else {
+		rec.Status = RunnerStateStopped
+		rec.Summary = fmt.Sprintf("Watchdog %s is stopped (installed=%t)", ws.Label, ws.Installed)
+	}
+	return rec, nil
+}

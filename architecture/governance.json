@@ -46,6 +46,8 @@
     "logs",
     "remove",
     "history",
+    "hook",
+    "watchdog",
     "ui"
   ],
   "rules": [
@@ -133,6 +135,21 @@
       "id": "CTR-008",
       "name": "cold_start_agent_onboarding_is_self_describing_and_no_sudo",
       "enforced_by": "TestContractColdStartAgentOnboarding"
+    },
+    {
+      "id": "CTR-009",
+      "name": "runner_watchdog_sleep_and_screen_lock_boundaries",
+      "enforced_by": "TestContractWatchdogSleepAndScreenLock"
+    },
+    {
+      "id": "CTR-010",
+      "name": "runner_job_hooks_safety_and_exit_contract",
+      "enforced_by": "TestContractRunnerJobHooksSafety"
+    },
+    {
+      "id": "CTR-011",
+      "name": "runner_qos_plist_and_idempotent_update",
+      "enforced_by": "TestContractRunnerQoSPlist"
     }
   ]
 }

@@ -34,6 +34,8 @@ func printRunnerUsage() {
 	fmt.Fprintln(os.Stderr, "  aquarun runner logs [flags] <id>")
 	fmt.Fprintln(os.Stderr, "  aquarun runner remove [flags] <id>")
 	fmt.Fprintln(os.Stderr, "  aquarun runner history [flags]")
+	fmt.Fprintln(os.Stderr, "  aquarun runner hook <start|complete> --id <id> [flags]")
+	fmt.Fprintln(os.Stderr, "  aquarun runner watchdog <start|stop|status|run> [flags]")
 	fmt.Fprintln(os.Stderr, "  aquarun runner ui [--port 0] [--no-open] [--read-only] [--refresh 3]")
 	fmt.Fprintln(os.Stderr, "\nCommon flags: --json, --config, --user, --ssh-key, --mode host|offscreen, --actor")
 	fmt.Fprintln(os.Stderr, "Run 'aquarun runner <cmd> --help' for command-specific flags.")
@@ -83,6 +85,10 @@ func RunGHRunner(argv []string) int {
 		return runRunnerRemove(rest)
 	case "history":
 		return runRunnerHistory(rest)
+	case "hook":
+		return runRunnerHook(rest)
+	case "watchdog":
+		return runRunnerWatchdog(rest)
 	case "ui":
 		return runRunnerUI(rest)
 	case "help", "-h", "--help":
@@ -322,8 +328,12 @@ func printRunnerViewLine(indent string, v RunnerView, tty bool, detailed bool) {
 	}
 	fmt.Println(line)
 	if detailed {
-		fmt.Printf("%s  session_type=%s label=%s dir_exists=%t plist_exists=%t managed=%t adopted=%t\n",
-			indent, v.SessionType, runnerDash(v.Label), v.DirExists, v.PlistExists, v.Managed, v.Adopted)
+		fmt.Printf("%s  session_type=%s qos=%s job_hooks=%t label=%s dir_exists=%t plist_exists=%t managed=%t adopted=%t\n",
+			indent, v.SessionType, normalizeRunnerQoSValue(v.QoS), v.JobHooks, runnerDash(v.Label), v.DirExists, v.PlistExists, v.Managed, v.Adopted)
+		if v.WatchdogActive || v.KeepAwakeActive || v.LastTransitionReason != "" {
+			fmt.Printf("%s  watchdog_active=%t keep_awake_active=%t last_transition=%s\n",
+				indent, v.WatchdogActive, v.KeepAwakeActive, runnerDash(v.LastTransitionReason))
+		}
 		if v.AgentName != "" || v.GitHubURL != "" || v.WorkFolder != "" {
 			fmt.Printf("%s  agent=%s github=%s work=%s\n", indent, runnerDash(v.AgentName), runnerDash(v.GitHubURL), runnerDash(v.WorkFolder))
 		}
@@ -356,7 +366,7 @@ func RecBadge(state string, tty bool) string {
 	switch state {
 	case RunnerStateRunningIdle, RunnerStateRunningBusy:
 		return colorBadge("OK", tty) + " " + state
-	case RunnerStatePendingAqua:
+	case RunnerStatePendingAqua, RunnerStatePausedScreenLocked:
 		return colorBadge("WARN", tty) + " " + state
 	case RunnerStateDegraded, "failed", "busy":
 		return colorBadge("FAIL", tty) + " " + state
@@ -461,6 +471,13 @@ func printRunnerReceipt(rec RunnerReceipt, asJSON bool, err error, follow bool) 
 		}
 		if rec.Action == "plan" {
 			fmt.Printf("  mode=%s user=%s uid=%d aqua_ready=%t\n", rec.Mode, rec.User, rec.UID, rec.AquaReady)
+			if rec.Watchdog != nil {
+				fmt.Printf("  watchdog: installed=%t running=%t keep_awake_active=%t aqua_watchdog=%t\n",
+					rec.Watchdog.Installed, rec.Watchdog.Running, rec.Watchdog.KeepAwakeActive, rec.Watchdog.AquaWatchdogEnabled)
+				if rec.Watchdog.LastTransitionReason != "" {
+					fmt.Printf("  watchdog_last_transition: %s\n", rec.Watchdog.LastTransitionReason)
+				}
+			}
 			if rec.AquaDetail != "" {
 				fmt.Printf("  aqua: %s\n", rec.AquaDetail)
 			}
@@ -501,28 +518,36 @@ func parseRunnerUpArgs(argv []string, cfgPath string) (UpOptions, *runnerCLIFlag
 	fs.SetOutput(os.Stderr)
 	common := addRunnerCommonFlags(fs, cfgPath)
 	var (
-		flagURL           = fs.String("url", "", "GitHub repository/org/enterprise URL (default: current git remote)")
-		flagRemoteName    = fs.String("remote-name", "origin", "Git remote name used when --url is omitted")
-		flagID            = fs.String("id", "", "Runner id (default derived from URL)")
-		flagName          = fs.String("name", "", "Runner name shown in GitHub (default: id)")
-		flagRunnerGroup   = fs.String("runner-group", "", "Runner group name")
-		flagWork          = fs.String("work", "", "Runner work folder (default: _work)")
-		flagDir           = fs.String("dir", "", "Runner install directory")
-		flagSessionType   = fs.String("session-type", "", "LaunchAgent session type: Aqua or Background")
-		flagEphemeral     = fs.Bool("ephemeral", false, "Register an ephemeral runner")
-		flagReplace       = fs.Bool("replace", false, "Replace an existing runner with the same name on GitHub")
-		flagDisableUpdate = fs.Bool("disable-update", false, "Disable actions/runner self-update (passes --disableupdate)")
-		flagVersion       = fs.String("version", "", "actions/runner release version (default: latest)")
-		flagToken         = fs.String("token", "", "Runner registration token (prefer --token-stdin or AQUARUN_RUNNER_TOKEN)")
-		flagTokenStdin    = fs.Bool("token-stdin", false, "Read runner registration token from stdin")
-		flagNoAdopt       = fs.Bool("no-adopt", false, "Do not adopt a discovered legacy runner; register a new one")
-		flagNoConnect     = fs.Bool("no-connect", false, "Do not automatically connect an offscreen Aqua session")
-		flagNoIsolateDirs = fs.Bool("no-isolate-dirs", false, "Disable per-runner isolated TMPDIR/RUNNER_TEMP/XDG_CACHE_HOME directories")
-		flagWaitOnline    = fs.Int("wait-online", 15, "Seconds to wait for GitHub to report the runner online (0 to skip)")
-		flagDryRun        = fs.Bool("dry-run", false, "Preview planned actions without changing host state")
-		labels            stringList
-		extraPaths        stringList
-		envFlags          stringList
+		flagURL            = fs.String("url", "", "GitHub repository/org/enterprise URL (default: current git remote)")
+		flagRemoteName     = fs.String("remote-name", "origin", "Git remote name used when --url is omitted")
+		flagID             = fs.String("id", "", "Runner id (default derived from URL)")
+		flagName           = fs.String("name", "", "Runner name shown in GitHub (default: id)")
+		flagRunnerGroup    = fs.String("runner-group", "", "Runner group name")
+		flagWork           = fs.String("work", "", "Runner work folder (default: _work)")
+		flagDir            = fs.String("dir", "", "Runner install directory")
+		flagSessionType    = fs.String("session-type", "", "LaunchAgent session type: Aqua or Background")
+		flagQoS            = fs.String("qos", "", "LaunchAgent QoS priority: default, utility, or background")
+		flagEphemeral      = fs.Bool("ephemeral", false, "Register an ephemeral runner")
+		flagReplace        = fs.Bool("replace", false, "Replace an existing runner with the same name on GitHub")
+		flagDisableUpdate  = fs.Bool("disable-update", false, "Disable actions/runner self-update (passes --disableupdate)")
+		flagVersion        = fs.String("version", "", "actions/runner release version (default: latest)")
+		flagToken          = fs.String("token", "", "Runner registration token (prefer --token-stdin or AQUARUN_RUNNER_TOKEN)")
+		flagTokenStdin     = fs.Bool("token-stdin", false, "Read runner registration token from stdin")
+		flagNoAdopt        = fs.Bool("no-adopt", false, "Do not adopt a discovered legacy runner; register a new one")
+		flagNoConnect      = fs.Bool("no-connect", false, "Do not automatically connect an offscreen Aqua session")
+		flagNoIsolateDirs  = fs.Bool("no-isolate-dirs", false, "Disable per-runner isolated TMPDIR/RUNNER_TEMP/XDG_CACHE_HOME directories")
+		flagNoJobHooks     = fs.Bool("no-job-hooks", false, "Disable automatic Pre/Post-Job hygiene hooks in .env")
+		flagMinFreeDiskGB  = fs.Int("min-free-disk-gb", 0, "Free disk GiB warning threshold for Pre-Job hook (default: 30)")
+		flagKeepAwake      = fs.Bool("keep-awake", false, "Enable idle sleep prevention (caffeinate -i) via primary-user watchdog")
+		flagNoKeepAwake    = fs.Bool("no-keep-awake", false, "Disable idle sleep prevention in watchdog")
+		flagAquaWatchdog   = fs.Bool("aqua-watchdog", false, "Enable Aqua screen-lock auto-drain/resume watchdog")
+		flagNoAquaWatchdog = fs.Bool("no-aqua-watchdog", false, "Disable Aqua screen-lock auto-drain/resume watchdog")
+		flagNotifyCmd      = fs.String("notify-cmd", "", "Optional shell command invoked once when watchdog pauses an Aqua runner")
+		flagWaitOnline     = fs.Int("wait-online", 15, "Seconds to wait for GitHub to report the runner online (0 to skip)")
+		flagDryRun         = fs.Bool("dry-run", false, "Preview planned actions without changing host state")
+		labels             stringList
+		extraPaths         stringList
+		envFlags           stringList
 	)
 	fs.Var(&labels, "labels", "Additional runner labels (comma-separated, repeatable)")
 	fs.Var(&extraPaths, "extra-path", "Additional PATH entry for the LaunchAgent (repeatable)")
@@ -553,32 +578,59 @@ func parseRunnerUpArgs(argv []string, cfgPath string) (UpOptions, *runnerCLIFlag
 	if *flagWaitOnline < 0 {
 		return UpOptions{}, nil, fmt.Errorf("invalid --wait-online %d (expected >= 0)", *flagWaitOnline)
 	}
+	if *flagMinFreeDiskGB < 0 {
+		return UpOptions{}, nil, fmt.Errorf("invalid --min-free-disk-gb %d (expected >= 0)", *flagMinFreeDiskGB)
+	}
+	if *flagKeepAwake && *flagNoKeepAwake {
+		return UpOptions{}, nil, errors.New("--keep-awake and --no-keep-awake cannot both be set")
+	}
+	if *flagAquaWatchdog && *flagNoAquaWatchdog {
+		return UpOptions{}, nil, errors.New("--aqua-watchdog and --no-aqua-watchdog cannot both be set")
+	}
+	if strings.TrimSpace(*flagQoS) != "" {
+		if _, qosErr := NormalizeRunnerQoS(*flagQoS); qosErr != nil {
+			return UpOptions{}, nil, qosErr
+		}
+	}
+	jobHooksExplicit := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "no-job-hooks" {
+			jobHooksExplicit = true
+		}
+	})
 	env, err := parseRunnerEnvFlags(envFlags)
 	if err != nil {
 		return UpOptions{}, nil, err
 	}
 	return UpOptions{
-		URL:           rawURL,
-		RemoteName:    *flagRemoteName,
-		ID:            *flagID,
-		Name:          *flagName,
-		Labels:        labels,
-		RunnerGroup:   *flagRunnerGroup,
-		WorkFolder:    *flagWork,
-		Dir:           *flagDir,
-		SessionType:   *flagSessionType,
-		Ephemeral:     *flagEphemeral,
-		Replace:       *flagReplace,
-		DisableUpdate: *flagDisableUpdate,
-		ExtraPaths:    extraPaths,
-		Env:           env,
-		TokenOptions:  runnerTokenOptions(*flagToken, *flagTokenStdin),
-		Version:       *flagVersion,
-		NoAdopt:       *flagNoAdopt,
-		NoConnect:     *flagNoConnect,
-		NoIsolateDirs: *flagNoIsolateDirs,
-		WaitOnlineSec: *flagWaitOnline,
-		DryRun:        *flagDryRun,
+		URL:              rawURL,
+		RemoteName:       *flagRemoteName,
+		ID:               *flagID,
+		Name:             *flagName,
+		Labels:           labels,
+		RunnerGroup:      *flagRunnerGroup,
+		WorkFolder:       *flagWork,
+		Dir:              *flagDir,
+		SessionType:      *flagSessionType,
+		QoS:              *flagQoS,
+		Ephemeral:        *flagEphemeral,
+		Replace:          *flagReplace,
+		DisableUpdate:    *flagDisableUpdate,
+		ExtraPaths:       extraPaths,
+		Env:              env,
+		TokenOptions:     runnerTokenOptions(*flagToken, *flagTokenStdin),
+		Version:          *flagVersion,
+		NoAdopt:          *flagNoAdopt,
+		NoConnect:        *flagNoConnect,
+		NoIsolateDirs:    *flagNoIsolateDirs,
+		NoJobHooks:       *flagNoJobHooks,
+		JobHooksExplicit: jobHooksExplicit,
+		MinFreeDiskGB:    *flagMinFreeDiskGB,
+		KeepAwake:        resolveTriBoolFlag(*flagKeepAwake, *flagNoKeepAwake),
+		AquaWatchdog:     resolveTriBoolFlag(*flagAquaWatchdog, *flagNoAquaWatchdog),
+		NotifyCmd:        strings.TrimSpace(*flagNotifyCmd),
+		WaitOnlineSec:    *flagWaitOnline,
+		DryRun:           *flagDryRun,
 	}, common, nil
 }
 
@@ -603,15 +655,23 @@ func runRunnerPlan(argv []string) int {
 	fs.SetOutput(os.Stderr)
 	common := addRunnerCommonFlags(fs, cfgPath)
 	var (
-		flagURL         = fs.String("url", "", "GitHub repository/org/enterprise URL to plan for")
-		flagID          = fs.String("id", "", "Runner id (default derived from URL)")
-		flagName        = fs.String("name", "", "Runner name shown in GitHub (default: id)")
-		flagRunnerGroup = fs.String("runner-group", "", "Runner group name")
-		flagWork        = fs.String("work", "", "Runner work folder (default: _work)")
-		flagDir         = fs.String("dir", "", "Runner install directory")
-		flagSessionType = fs.String("session-type", "", "LaunchAgent session type: Aqua or Background")
-		flagEphemeral   = fs.Bool("ephemeral", false, "Register an ephemeral runner")
-		labels          stringList
+		flagURL            = fs.String("url", "", "GitHub repository/org/enterprise URL to plan for")
+		flagID             = fs.String("id", "", "Runner id (default derived from URL)")
+		flagName           = fs.String("name", "", "Runner name shown in GitHub (default: id)")
+		flagRunnerGroup    = fs.String("runner-group", "", "Runner group name")
+		flagWork           = fs.String("work", "", "Runner work folder (default: _work)")
+		flagDir            = fs.String("dir", "", "Runner install directory")
+		flagSessionType    = fs.String("session-type", "", "LaunchAgent session type: Aqua or Background")
+		flagQoS            = fs.String("qos", "", "LaunchAgent QoS priority: default, utility, or background")
+		flagEphemeral      = fs.Bool("ephemeral", false, "Register an ephemeral runner")
+		flagNoJobHooks     = fs.Bool("no-job-hooks", false, "Disable automatic Pre/Post-Job hygiene hooks in .env")
+		flagMinFreeDiskGB  = fs.Int("min-free-disk-gb", 0, "Free disk GiB warning threshold for Pre-Job hook (default: 30)")
+		flagKeepAwake      = fs.Bool("keep-awake", false, "Plan idle sleep prevention (caffeinate -i) via primary-user watchdog")
+		flagNoKeepAwake    = fs.Bool("no-keep-awake", false, "Plan disabling idle sleep prevention in watchdog")
+		flagAquaWatchdog   = fs.Bool("aqua-watchdog", false, "Plan Aqua screen-lock auto-drain/resume watchdog")
+		flagNoAquaWatchdog = fs.Bool("no-aqua-watchdog", false, "Plan disabling Aqua screen-lock watchdog")
+		flagNotifyCmd      = fs.String("notify-cmd", "", "Optional shell command invoked once when watchdog pauses an Aqua runner")
+		labels             stringList
 	)
 	fs.Var(&labels, "labels", "Additional runner labels (comma-separated, repeatable)")
 	positional, err := parseRunnerFlags(fs, argv)
@@ -625,17 +685,31 @@ func runRunnerPlan(argv []string) int {
 		fmt.Fprintln(os.Stderr, "[aquarun] ERROR: unexpected positional arguments for plan")
 		return 2
 	}
+	if *flagKeepAwake && *flagNoKeepAwake {
+		fmt.Fprintln(os.Stderr, "[aquarun] ERROR: --keep-awake and --no-keep-awake cannot both be set")
+		return 2
+	}
+	if *flagAquaWatchdog && *flagNoAquaWatchdog {
+		fmt.Fprintln(os.Stderr, "[aquarun] ERROR: --aqua-watchdog and --no-aqua-watchdog cannot both be set")
+		return 2
+	}
 	mgr, _ := common.manager()
 	rec, err := mgr.Plan(PlanOptions{
-		URL:         *flagURL,
-		ID:          *flagID,
-		Name:        *flagName,
-		Labels:      labels,
-		RunnerGroup: *flagRunnerGroup,
-		WorkFolder:  *flagWork,
-		Dir:         *flagDir,
-		SessionType: *flagSessionType,
-		Ephemeral:   *flagEphemeral,
+		URL:           *flagURL,
+		ID:            *flagID,
+		Name:          *flagName,
+		Labels:        labels,
+		RunnerGroup:   *flagRunnerGroup,
+		WorkFolder:    *flagWork,
+		Dir:           *flagDir,
+		SessionType:   *flagSessionType,
+		QoS:           *flagQoS,
+		Ephemeral:     *flagEphemeral,
+		NoJobHooks:    *flagNoJobHooks,
+		MinFreeDiskGB: *flagMinFreeDiskGB,
+		KeepAwake:     resolveTriBoolFlag(*flagKeepAwake, *flagNoKeepAwake),
+		AquaWatchdog:  resolveTriBoolFlag(*flagAquaWatchdog, *flagNoAquaWatchdog),
+		NotifyCmd:     strings.TrimSpace(*flagNotifyCmd),
 	})
 	return printRunnerReceipt(rec, *common.json, err, false)
 }
@@ -646,24 +720,32 @@ func runRunnerAdd(argv []string) int {
 	fs.SetOutput(os.Stderr)
 	common := addRunnerCommonFlags(fs, cfgPath)
 	var (
-		flagURL           = fs.String("url", "", "GitHub repository/org/enterprise URL")
-		flagID            = fs.String("id", "", "Runner id (default derived from URL)")
-		flagName          = fs.String("name", "", "Runner name shown in GitHub (default: id)")
-		flagRunnerGroup   = fs.String("runner-group", "", "Runner group name")
-		flagWork          = fs.String("work", "", "Runner work folder (default: _work)")
-		flagDir           = fs.String("dir", "", "Runner install directory")
-		flagSessionType   = fs.String("session-type", "", "LaunchAgent session type: Aqua or Background")
-		flagEphemeral     = fs.Bool("ephemeral", false, "Register an ephemeral runner")
-		flagReplace       = fs.Bool("replace", false, "Replace an existing runner with the same name on GitHub")
-		flagDisableUpdate = fs.Bool("disable-update", false, "Disable actions/runner self-update (passes --disableupdate)")
-		flagVersion       = fs.String("version", "", "actions/runner release version (default: latest)")
-		flagNoIsolateDirs = fs.Bool("no-isolate-dirs", false, "Disable per-runner isolated TMPDIR/RUNNER_TEMP/XDG_CACHE_HOME directories")
-		flagDryRun        = fs.Bool("dry-run", false, "Preview planned actions without changing host state")
-		flagToken         = fs.String("token", "", "Runner registration token (prefer --token-stdin or AQUARUN_RUNNER_TOKEN)")
-		flagTokenStdin    = fs.Bool("token-stdin", false, "Read runner registration token from stdin")
-		labels            stringList
-		extraPaths        stringList
-		envFlags          stringList
+		flagURL            = fs.String("url", "", "GitHub repository/org/enterprise URL")
+		flagID             = fs.String("id", "", "Runner id (default derived from URL)")
+		flagName           = fs.String("name", "", "Runner name shown in GitHub (default: id)")
+		flagRunnerGroup    = fs.String("runner-group", "", "Runner group name")
+		flagWork           = fs.String("work", "", "Runner work folder (default: _work)")
+		flagDir            = fs.String("dir", "", "Runner install directory")
+		flagSessionType    = fs.String("session-type", "", "LaunchAgent session type: Aqua or Background")
+		flagQoS            = fs.String("qos", "", "LaunchAgent QoS priority: default, utility, or background")
+		flagEphemeral      = fs.Bool("ephemeral", false, "Register an ephemeral runner")
+		flagReplace        = fs.Bool("replace", false, "Replace an existing runner with the same name on GitHub")
+		flagDisableUpdate  = fs.Bool("disable-update", false, "Disable actions/runner self-update (passes --disableupdate)")
+		flagVersion        = fs.String("version", "", "actions/runner release version (default: latest)")
+		flagNoIsolateDirs  = fs.Bool("no-isolate-dirs", false, "Disable per-runner isolated TMPDIR/RUNNER_TEMP/XDG_CACHE_HOME directories")
+		flagNoJobHooks     = fs.Bool("no-job-hooks", false, "Disable automatic Pre/Post-Job hygiene hooks in .env")
+		flagMinFreeDiskGB  = fs.Int("min-free-disk-gb", 0, "Free disk GiB warning threshold for Pre-Job hook (default: 30)")
+		flagKeepAwake      = fs.Bool("keep-awake", false, "Enable idle sleep prevention (caffeinate -i) via primary-user watchdog")
+		flagNoKeepAwake    = fs.Bool("no-keep-awake", false, "Disable idle sleep prevention in watchdog")
+		flagAquaWatchdog   = fs.Bool("aqua-watchdog", false, "Enable Aqua screen-lock auto-drain/resume watchdog")
+		flagNoAquaWatchdog = fs.Bool("no-aqua-watchdog", false, "Disable Aqua screen-lock auto-drain/resume watchdog")
+		flagNotifyCmd      = fs.String("notify-cmd", "", "Optional shell command invoked once when watchdog pauses an Aqua runner")
+		flagDryRun         = fs.Bool("dry-run", false, "Preview planned actions without changing host state")
+		flagToken          = fs.String("token", "", "Runner registration token (prefer --token-stdin or AQUARUN_RUNNER_TOKEN)")
+		flagTokenStdin     = fs.Bool("token-stdin", false, "Read runner registration token from stdin")
+		labels             stringList
+		extraPaths         stringList
+		envFlags           stringList
 	)
 	fs.Var(&labels, "labels", "Additional runner labels (comma-separated, repeatable)")
 	fs.Var(&extraPaths, "extra-path", "Additional PATH entry for the LaunchAgent (repeatable)")
@@ -677,6 +759,14 @@ func runRunnerAdd(argv []string) int {
 	}
 	if len(positional) > 0 {
 		fmt.Fprintln(os.Stderr, "[aquarun] ERROR: unexpected positional arguments for add")
+		return 2
+	}
+	if *flagKeepAwake && *flagNoKeepAwake {
+		fmt.Fprintln(os.Stderr, "[aquarun] ERROR: --keep-awake and --no-keep-awake cannot both be set")
+		return 2
+	}
+	if *flagAquaWatchdog && *flagNoAquaWatchdog {
+		fmt.Fprintln(os.Stderr, "[aquarun] ERROR: --aqua-watchdog and --no-aqua-watchdog cannot both be set")
 		return 2
 	}
 	env, envErr := parseRunnerEnvFlags(envFlags)
@@ -694,8 +784,14 @@ func runRunnerAdd(argv []string) int {
 		WorkFolder:    *flagWork,
 		Dir:           *flagDir,
 		SessionType:   *flagSessionType,
+		QoS:           *flagQoS,
 		Ephemeral:     *flagEphemeral,
 		NoIsolateDirs: *flagNoIsolateDirs,
+		NoJobHooks:    *flagNoJobHooks,
+		MinFreeDiskGB: *flagMinFreeDiskGB,
+		KeepAwake:     resolveTriBoolFlag(*flagKeepAwake, *flagNoKeepAwake),
+		AquaWatchdog:  resolveTriBoolFlag(*flagAquaWatchdog, *flagNoAquaWatchdog),
+		NotifyCmd:     strings.TrimSpace(*flagNotifyCmd),
 		Replace:       *flagReplace,
 		DisableUpdate: *flagDisableUpdate,
 		ExtraPaths:    extraPaths,
@@ -717,10 +813,13 @@ func runRunnerAdopt(argv []string) int {
 		flagAll           = fs.Bool("all-discovered", false, "Adopt every discovered unmanaged legacy runner")
 		flagID            = fs.String("id", "", "Runner id for the adopted runner")
 		flagSession       = fs.String("session-type", "", "LaunchAgent session type: Aqua or Background")
+		flagQoS           = fs.String("qos", "", "LaunchAgent QoS priority: default, utility, or background")
 		flagWait          = fs.Int("wait", 0, "Seconds to wait for an active Runner.Worker to drain before adopting")
 		flagForce         = fs.Bool("force", false, "Adopt even if a job is running")
 		flagNoStart       = fs.Bool("no-start", false, "Write configuration but do not bootstrap the LaunchAgent")
 		flagNoIsolateDirs = fs.Bool("no-isolate-dirs", false, "Disable per-runner isolated TMPDIR/RUNNER_TEMP/XDG_CACHE_HOME directories")
+		flagNoJobHooks    = fs.Bool("no-job-hooks", false, "Disable automatic Pre/Post-Job hygiene hooks in .env")
+		flagMinFreeDiskGB = fs.Int("min-free-disk-gb", 0, "Free disk GiB warning threshold for Pre-Job hook (default: 30)")
 		flagDryRun        = fs.Bool("dry-run", false, "Preview planned actions without changing host state")
 		extraPaths        stringList
 		envFlags          stringList
@@ -769,12 +868,15 @@ func runRunnerAdopt(argv []string) int {
 		AllDiscovered: *flagAll,
 		ID:            *flagID,
 		SessionType:   *flagSession,
+		QoS:           *flagQoS,
 		ExtraPaths:    extraPaths,
 		Env:           env,
 		WaitSec:       *flagWait,
 		Force:         *flagForce,
 		NoStart:       *flagNoStart,
 		NoIsolateDirs: *flagNoIsolateDirs,
+		NoJobHooks:    *flagNoJobHooks,
+		MinFreeDiskGB: *flagMinFreeDiskGB,
 		DryRun:        *flagDryRun,
 	})
 	return printRunnerReceipt(rec, *common.json, err, false)

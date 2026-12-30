@@ -86,6 +86,14 @@
       "source": "internal/aquarun/ghrunner_host.go"
     },
     {
+      "id": "runner_watchdog",
+      "zone": "host_desktop",
+      "kind": "launch_agent",
+      "label_prefix": "local.aquarun.watchdog",
+      "session_type": "Aqua",
+      "source": "internal/aquarun/ghrunner_watchdog.go"
+    },
+    {
       "id": "github_api",
       "zone": "external_github",
       "kind": "external_service",
@@ -208,6 +216,30 @@
       ]
     },
     {
+      "id": "watchdog_host_launchd",
+      "from": "aquarun_cli",
+      "to": "runner_watchdog",
+      "protocol": "launchctl-gui-domain",
+      "bind_scope": "local_ipc",
+      "security_controls": [
+        "LimitLoadToSessionType=Aqua",
+        "caffeinate-idle-only"
+      ]
+    },
+    {
+      "id": "watchdog_offscreen_control",
+      "from": "runner_watchdog",
+      "to": "github_runner_offscreen",
+      "protocol": "launchctl-over-loopback-ssh",
+      "bind_scope": "loopback",
+      "host": "127.0.0.1",
+      "port": 22,
+      "security_controls": [
+        "ioreg-screen-lock-probe",
+        "drain-before-stop"
+      ]
+    },
+    {
       "id": "github_api_https",
       "from": "aquarun_cli",
       "to": "github_api",
@@ -309,6 +341,24 @@
       "zone": "host_desktop",
       "path": "~/.cache/aquarun/actions-runner",
       "sha256_verified": true,
+      "format": "directory"
+    },
+    {
+      "id": "runner_watchdog_state",
+      "zone": "host_desktop",
+      "path": "~/.local/share/aquarun/watchdog-state.json",
+      "perm": "0600",
+      "format": "json"
+    },
+    {
+      "id": "runner_job_hooks",
+      "zone": "offscreen_aqua",
+      "path": "<runner_dir>/_aquarun/hooks",
+      "perm": "0700",
+      "env_keys": [
+        "ACTIONS_RUNNER_HOOK_JOB_STARTED",
+        "ACTIONS_RUNNER_HOOK_JOB_COMPLETED"
+      ],
       "format": "directory"
     }
   ],

@@ -656,6 +656,32 @@ func TestTopologyBidirectionalVerification(t *testing.T) {
 		}
 	}
 
+	watchdogNode := nodes["runner_watchdog"]
+	if watchdogNode.LabelPrefix != "local.aquarun.watchdog" || watchdogNode.SessionType != "Aqua" {
+		t.Fatalf("unexpected runner_watchdog node: %+v", watchdogNode)
+	}
+	mustContainFile(t, root, "internal/aquarun/ghrunner_watchdog.go", watchdogNode.LabelPrefix, "<string>Aqua</string>", `"-i"`)
+	for _, control := range links["watchdog_host_launchd"].SecurityControls {
+		switch control {
+		case "LimitLoadToSessionType=Aqua":
+			mustContainFile(t, root, "internal/aquarun/ghrunner_watchdog.go", "LimitLoadToSessionType", "<string>Aqua</string>")
+		case "caffeinate-idle-only":
+			mustContainFile(t, root, "internal/aquarun/ghrunner_watchdog.go", "BuildCaffeinateArgs", `"-i"`)
+		default:
+			t.Fatalf("unmapped watchdog host control %q", control)
+		}
+	}
+	for _, control := range links["watchdog_offscreen_control"].SecurityControls {
+		switch control {
+		case "ioreg-screen-lock-probe":
+			mustContainFile(t, root, "internal/aquarun/ghrunner_watchdog_engine.go", "AquaProbeFn", "RunnerStatePausedScreenLocked")
+		case "drain-before-stop":
+			mustContainFile(t, root, "internal/aquarun/ghrunner_watchdog_engine.go", "PendingDrain", "ErrRunnerBusy")
+		default:
+			t.Fatalf("unmapped watchdog offscreen control %q", control)
+		}
+	}
+
 	apiNode := nodes["github_api"]
 	relNode := nodes["github_releases"]
 	if apiNode.Host != "api.github.com" || relNode.Host != "github.com" {
@@ -738,6 +764,20 @@ func TestTopologyBidirectionalVerification(t *testing.T) {
 	}
 	mustContainFile(t, root, "internal/aquarun/ghrunner_store.go", `".cache"`, `"actions-runner"`)
 	mustContainFile(t, root, "internal/aquarun/ghrunner_github.go", "SHA-256 mismatch")
+
+	wdState := storage["runner_watchdog_state"]
+	if wdState.Perm != "0600" {
+		t.Fatalf("unexpected runner_watchdog_state perm %q", wdState.Perm)
+	}
+	mustContainFile(t, root, "internal/aquarun/ghrunner_watchdog.go", `"watchdog-state.json"`, "0o600")
+	jobHooks := storage["runner_job_hooks"]
+	if jobHooks.Perm != "0700" {
+		t.Fatalf("unexpected runner_job_hooks perm %q", jobHooks.Perm)
+	}
+	mustContainFile(t, root, "internal/aquarun/ghrunner_hooks.go", `"hooks"`, "0o700")
+	for _, key := range jobHooks.EnvKeys {
+		mustContainFile(t, root, "internal/aquarun/ghrunner_hooks.go", `"`+key+`"`)
+	}
 
 	mustContainFile(t, root, "install.sh", "--proto '=https' --tlsv1.2", "shasum -a 256")
 	mustContainFile(t, root, "internal/aquarun/auto.go", "DefaultUnavailableExitCode = 75", "GITHUB_OUTPUT", "mode=%s", `"unavailable-exit"`, `"fallback-foreground"`, `"preserve-path"`, `"sync-back"`, `"extra-path"`, `"stage-asset"`, `"timeout"`)
