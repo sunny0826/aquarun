@@ -120,6 +120,7 @@ func RunDoctorWithOptions(user, sshKey, sharedRoot string, asJSON bool) int {
 		if err == nil {
 			sshOK = true
 			checks = append(checks, DoctorCheck{Name: "Passwordless SSH", Status: "PASS", Detail: user + "@127.0.0.1 authenticated"})
+			checks = append(checks, CheckOffscreenScreensaverSSH(user, sshKey))
 		} else {
 			detail := strings.TrimSpace(string(out))
 			if detail == "" {
@@ -198,7 +199,7 @@ func RunDoctorWithOptions(user, sshKey, sharedRoot string, asJSON bool) int {
 			if conflicts > 0 {
 				detail += fmt.Sprintf(", %d legacy actions.runner plist conflict(s)", conflicts)
 			}
-			if summary.Degraded > 0 || summary.PendingAqua > 0 || conflicts > 0 {
+			if summary.Degraded > 0 || summary.PendingAqua > 0 || summary.PausedScreenLocked > 0 || conflicts > 0 {
 				checks = append(checks, DoctorCheck{Name: "GitHub runners", Status: "WARN", Detail: detail, Fix: "aquarun runner doctor"})
 			} else {
 				checks = append(checks, DoctorCheck{Name: "GitHub runners", Status: "PASS", Detail: detail})

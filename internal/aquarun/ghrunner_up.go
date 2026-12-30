@@ -275,6 +275,9 @@ func (m *RunnerManager) upExistingRunner(rec RunnerReceipt, matched RunnerView, 
 	if cfgChanged {
 		mergeUpReceipt(&rec, subCfg, cfgErr)
 		if cfgErr != nil {
+			if !opts.DryRun {
+				m.appendEvent(&rec, RunnerEvent{Action: "up", RunnerID: matched.ID, Mode: rec.Mode, User: rec.User, Status: "failed", Message: rec.Error})
+			}
 			return rec, cfgErr
 		}
 		if !opts.DryRun && rec.Runner != nil {
@@ -307,6 +310,16 @@ func (m *RunnerManager) upExistingRunner(rec RunnerReceipt, matched RunnerView, 
 			rec.Summary = fmt.Sprintf("dry-run: would start runner %q", matched.ID)
 		}
 		return rec, err
+	}
+	if cfgChanged && len(rec.Changes) > 0 {
+		m.appendEvent(&rec, RunnerEvent{
+			Action:   "up",
+			RunnerID: matched.ID,
+			Mode:     rec.Mode,
+			User:     rec.User,
+			Status:   matched.State,
+			Message:  fmt.Sprintf("Updated configuration for runner %q before start", matched.ID),
+		})
 	}
 	if normalizeRunnerSessionTypeValue(matched.SessionType) == RunnerSessionAqua && !rec.AquaReady && !opts.NoConnect {
 		if err := m.ensureAqua(rec.Mode, rec.User); err != nil {

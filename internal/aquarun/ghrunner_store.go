@@ -2,8 +2,6 @@ package aquarun
 
 import (
 	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -264,6 +262,7 @@ type RunnerRecord struct {
 	QoS                 string            `json:"qos,omitempty"`
 	NoJobHooks          bool              `json:"no_job_hooks,omitempty"`
 	MinFreeDiskGB       int               `json:"min_free_disk_gb,omitempty"`
+	ManualStopped       bool              `json:"manual_stopped,omitempty"`
 	CreatedAt           string            `json:"created_at"`
 }
 
@@ -405,9 +404,11 @@ func lockRunnerEventsFile(path string) (func(), error) {
 	if abs, err := filepath.Abs(clean); err == nil {
 		clean = abs
 	}
-	sum := sha256.Sum256([]byte(clean))
-	lockPath := filepath.Join("/tmp", fmt.Sprintf("aquarun-events-%d-%s.lock", os.Getuid(), hex.EncodeToString(sum[:8])))
-	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	dir := filepath.Dir(clean)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	f, err := os.Open(dir)
 	if err != nil {
 		return nil, err
 	}
@@ -564,6 +565,7 @@ type RunnerView struct {
 	PID                  int      `json:"pid,omitempty"`
 	WorkerPID            int      `json:"worker_pid,omitempty"`
 	Managed              bool     `json:"managed"`
+	ManualStopped        bool     `json:"manual_stopped,omitempty"`
 	Adopted              bool     `json:"adopted,omitempty"`
 	Ephemeral            bool     `json:"ephemeral,omitempty"`
 	IsolatedDirs         bool     `json:"isolated_dirs,omitempty"`

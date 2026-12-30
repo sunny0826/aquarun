@@ -954,7 +954,7 @@ func (m *RunnerManager) adoptOne(entry runnerHostEntry, opts AdoptOptions, dir s
 		}
 		for i := len(stopped) - 1; i >= 0; i-- {
 			if stopped[i].wasRunning {
-				_ = host.LaunchctlBootstrap(stopped[i].ref.Path)
+				_ = bootstrapLaunchAgentWithRetry(host, stopped[i].ref.Label, stopped[i].ref.Path, m.sleep)
 			}
 		}
 	}
@@ -1102,6 +1102,7 @@ func (m *RunnerManager) adoptOne(entry runnerHostEntry, opts AdoptOptions, dir s
 		NoIsolateDirs:       opts.NoIsolateDirs,
 		NoJobHooks:          opts.NoJobHooks,
 		MinFreeDiskGB:       minFreeGB,
+		ManualStopped:       opts.NoStart,
 		CreatedAt:           m.now().UTC().Format(time.RFC3339),
 	}
 	if writeErr := WriteRunnerRecord(host, home, record); writeErr != nil {
@@ -1119,7 +1120,7 @@ func (m *RunnerManager) adoptOne(entry runnerHostEntry, opts AdoptOptions, dir s
 		pendingAqua = true
 	default:
 		bootstrapAttempted = true
-		if bootErr := host.LaunchctlBootstrap(plistPath); bootErr != nil {
+		if bootErr := bootstrapLaunchAgentWithRetry(host, label, plistPath, m.sleep); bootErr != nil {
 			return abort(fmt.Errorf("bootstrap launch agent: %w", bootErr))
 		}
 		changes = append(changes, RunnerChange{Kind: "launchd", Action: "start", Target: label, Summary: "Bootstrapped LaunchAgent"})
@@ -1442,7 +1443,7 @@ func (m *RunnerManager) Detach(id string, opts DetachOptions) (RunnerReceipt, er
 		}
 		changes = append(changes, RunnerChange{Kind: "plist", Action: "restore", Target: restorePath, Summary: fmt.Sprintf("Restored legacy plist from %s", loc.record.LegacyPlistBackup)})
 		if loc.aquaReady {
-			if err := loc.entry.host.LaunchctlBootstrap(restorePath); err != nil {
+			if err := bootstrapLaunchAgentWithRetry(loc.entry.host, restoreLabel, restorePath, m.sleep); err != nil {
 				rec.Changes = changes
 				return m.failWithEvent(rec, fmt.Errorf("bootstrap restored legacy LaunchAgent: %w", err), 1)
 			}

@@ -437,19 +437,28 @@ func BuildRunnerRemoveCommand(id string) string {
 }
 
 func (m *RunnerManager) aquaNextAction(mode, user, id string) RunnerAction {
+	trimmedID := strings.TrimSpace(id)
 	if mode == RunnerModeOffscreen {
 		cmd := BuildConnectCommand(user, m.ConfigPath)
+		summary := fmt.Sprintf("Connect the offscreen Aqua desktop for %q (run 'aquarun connect')", user)
+		if trimmedID != "" {
+			summary = fmt.Sprintf("Connect the offscreen Aqua desktop for %q (run 'aquarun connect'), then start runner %q", user, trimmedID)
+		}
 		return RunnerAction{
 			ID:      "connect_aqua",
 			Kind:    "user_gui",
-			Summary: fmt.Sprintf("Connect the offscreen Aqua desktop for %q (run 'aquarun connect'), then start runner %q", user, id),
+			Summary: summary,
 			Command: cmd,
 		}
+	}
+	summary := fmt.Sprintf("Log into the macOS GUI session for %q so LaunchAgents can run", user)
+	if trimmedID != "" {
+		summary = fmt.Sprintf("Log into the macOS GUI session for %q so LaunchAgents can run, then run 'aquarun runner start --id %s'", user, FormatShellArg(trimmedID))
 	}
 	return RunnerAction{
 		ID:      "login_gui",
 		Kind:    "user_gui",
-		Summary: fmt.Sprintf("Log into the macOS GUI session for %q so LaunchAgents can run, then run 'aquarun runner start --id %s'", user, FormatShellArg(id)),
+		Summary: summary,
 	}
 }
 
@@ -518,17 +527,18 @@ func (m *RunnerManager) inspectRunner(entry runnerHostEntry, record RunnerRecord
 	sessionType := normalizeRunnerSessionTypeValue(record.SessionType)
 	qos := normalizeRunnerQoSValue(record.QoS)
 	view := RunnerView{
-		ID:           record.ID,
-		Dir:          record.Dir,
-		Mode:         entry.mode,
-		User:         entry.host.User(),
-		SessionType:  sessionType,
-		QoS:          qos,
-		Label:        label,
-		Managed:      true,
-		Adopted:      record.Adopted,
-		Ephemeral:    record.Ephemeral,
-		IsolatedDirs: !record.NoIsolateDirs,
+		ID:            record.ID,
+		Dir:           record.Dir,
+		Mode:          entry.mode,
+		User:          entry.host.User(),
+		SessionType:   sessionType,
+		QoS:           qos,
+		Label:         label,
+		Managed:       true,
+		ManualStopped: record.ManualStopped,
+		Adopted:       record.Adopted,
+		Ephemeral:     record.Ephemeral,
+		IsolatedDirs:  !record.NoIsolateDirs,
 	}
 	ws := m.InspectWatchdogStatus()
 	pausedLocked := false
@@ -613,6 +623,8 @@ func (m *RunnerManager) inspectRunner(entry runnerHostEntry, record RunnerRecord
 		view.State = RunnerStateDegraded
 	case launchStatus.Loaded && launchStatus.HasLastExit && launchStatus.LastExitCode != 0:
 		view.State = RunnerStateDegraded
+	case sessionType == RunnerSessionAqua && !aquaReady && record.ManualStopped:
+		view.State = RunnerStateStopped
 	case sessionType == RunnerSessionAqua && !aquaReady && pausedLocked:
 		view.State = RunnerStatePausedScreenLocked
 	case sessionType == RunnerSessionAqua && !aquaReady:
@@ -1187,7 +1199,7 @@ func (m *RunnerManager) Add(opts AddOptions) (RunnerReceipt, error) {
 	changes = append(changes, RunnerChange{Kind: "descriptor", Action: "write", Target: descriptorPath, Summary: "Wrote thin runner descriptor (0600)"})
 
 	if bootstrapPlanned {
-		if err := host.LaunchctlBootstrap(plistPath); err != nil {
+		if err := bootstrapLaunchAgentWithRetry(host, label, plistPath, m.sleep); err != nil {
 			return abort(fmt.Errorf("bootstrap launch agent: %w", err))
 		}
 		changes = append(changes, RunnerChange{Kind: "launchd", Action: "start", Target: label, Summary: "Bootstrapped LaunchAgent"})
@@ -1391,6 +1403,19 @@ func (m *RunnerManager) fillLocatedReceipt(rec *RunnerReceipt, loc locatedRunner
 	rec.Warnings = append(rec.Warnings, warnings...)
 }
 
+func (m *RunnerManager) setRunnerManualStopped(loc *locatedRunner, stopped bool) error {
+	if loc == nil || m.actor() == "watchdog" || loc.record.ManualStopped == stopped {
+		return nil
+	}
+	updated := loc.record
+	updated.ManualStopped = stopped
+	if err := WriteRunnerRecord(loc.entry.host, loc.home, updated); err != nil {
+		return fmt.Errorf("persist runner manual_stopped=%t: %w", stopped, err)
+	}
+	loc.record = updated
+	return nil
+}
+
 func (m *RunnerManager) forEachRunner(rec RunnerReceipt, fn func(mode, user, id string) (RunnerReceipt, error)) (RunnerReceipt, error) {
 	views, warnings, err := m.scanRunners(false)
 	rec.Warnings = append(rec.Warnings, warnings...)
@@ -1474,6 +1499,17 @@ func (m *RunnerManager) startRunnerOn(id, mode, user string, dryRun bool) (Runne
 		label = RunnerLabelForID(id)
 	}
 	plistPath := RunnerPlistPath(loc.home, id)
+	dirExists, isDir, dirErr := loc.entry.host.PathExists(loc.record.Dir)
+	if dirErr != nil {
+		rec.Warnings = append(rec.Warnings, fmt.Sprintf("stat runner dir: %s", firstLine(dirErr.Error())))
+	}
+	if !dirExists || !isDir {
+		view := m.inspectRunner(loc.entry, loc.record, loc.home, loc.aquaReady, false)
+		view.State = RunnerStateDegraded
+		rec.Runner = &view
+		rec.Status = RunnerStateDegraded
+		return m.failWithEvent(rec, fmt.Errorf("runner directory is missing: %s", loc.record.Dir), 1)
+	}
 	plistExists, _, plistErr := loc.entry.host.PathExists(plistPath)
 	if plistErr != nil {
 		rec.Warnings = append(rec.Warnings, fmt.Sprintf("stat plist: %s", firstLine(plistErr.Error())))
@@ -1483,6 +1519,11 @@ func (m *RunnerManager) startRunnerOn(id, mode, user string, dryRun bool) (Runne
 		rec.Warnings = append(rec.Warnings, fmt.Sprintf("launchctl print: %s", firstLine(printErr.Error())))
 	}
 	if status.Running() {
+		if !dryRun {
+			if err := m.setRunnerManualStopped(&loc, false); err != nil {
+				return m.failWithEvent(rec, err, 1)
+			}
+		}
 		view := m.inspectRunner(loc.entry, loc.record, loc.home, loc.aquaReady, false)
 		rec.OK = true
 		rec.ExitCode = 0
@@ -1501,6 +1542,11 @@ func (m *RunnerManager) startRunnerOn(id, mode, user string, dryRun bool) (Runne
 	}
 	sessionType := normalizeRunnerSessionTypeValue(loc.record.SessionType)
 	if sessionType == RunnerSessionAqua && !loc.aquaReady {
+		if !dryRun {
+			if err := m.setRunnerManualStopped(&loc, false); err != nil {
+				return m.failWithEvent(rec, err, 1)
+			}
+		}
 		rec.OK = false
 		rec.Code = "pending_aqua"
 		rec.ExitCode = 1
@@ -1542,12 +1588,15 @@ func (m *RunnerManager) startRunnerOn(id, mode, user string, dryRun bool) (Runne
 		}
 		change = RunnerChange{Kind: "launchd", Action: "kickstart", Target: label, Summary: "Kickstarted LaunchAgent"}
 	} else {
-		if err := loc.entry.host.LaunchctlBootstrap(plistPath); err != nil {
+		if err := bootstrapLaunchAgentWithRetry(loc.entry.host, label, plistPath, m.sleep); err != nil {
 			return m.failWithEvent(rec, err, 1)
 		}
 		change = RunnerChange{Kind: "launchd", Action: "start", Target: label, Summary: "Bootstrapped LaunchAgent"}
 	}
 	rec.Changes = []RunnerChange{change}
+	if err := m.setRunnerManualStopped(&loc, false); err != nil {
+		return m.failWithEvent(rec, err, 1)
+	}
 	rec.RollbackCommand = "aquarun runner stop --id " + FormatShellArg(id)
 	view := m.inspectRunner(loc.entry, loc.record, loc.home, loc.aquaReady, false)
 	rec.Runner = &view
@@ -1610,6 +1659,11 @@ func (m *RunnerManager) stopRunnerOn(id, mode, user string, waitSec int, force, 
 		}
 	}
 	if !status.Loaded && !status.Running() {
+		if !dryRun {
+			if err := m.setRunnerManualStopped(&loc, true); err != nil {
+				return m.failWithEvent(rec, err, 1)
+			}
+		}
 		view := m.inspectRunner(loc.entry, loc.record, loc.home, loc.aquaReady, false)
 		rec.Runner = &view
 		rec.Status = view.State
@@ -1661,6 +1715,9 @@ func (m *RunnerManager) stopRunnerOn(id, mode, user string, waitSec int, force, 
 	}
 	if after.Running() {
 		return m.failWithEvent(rec, fmt.Errorf("runner %q is still running after bootout", id), 1)
+	}
+	if err := m.setRunnerManualStopped(&loc, true); err != nil {
+		return m.failWithEvent(rec, err, 1)
 	}
 	view := m.inspectRunner(loc.entry, loc.record, loc.home, loc.aquaReady, false)
 	rec.Runner = &view
@@ -1784,11 +1841,18 @@ func (m *RunnerManager) restartRunnerOn(id, mode, user string, waitSec int, forc
 	}
 	changes = append(changes, RunnerChange{Kind: "plist", Action: "write", Target: plistPath, Summary: fmt.Sprintf("Re-rendered LaunchAgent plist (%s, %s)", sessionType, runnerPlistQoSSummary(qos))})
 
-	if status.Loaded || status.Running() {
-		if err := loc.entry.host.LaunchctlBootout(label, plistPath); err != nil {
-			return m.failWithEvent(rec, err, 1)
-		}
+	wasLoaded := status.Loaded || status.Running()
+	bootedOut, started, reErr := rebootstrapLaunchAgent(loc.entry.host, label, plistPath, wasLoaded, bootstrap, m.sleep)
+	if bootedOut {
 		changes = append(changes, RunnerChange{Kind: "launchd", Action: "stop", Target: label, Summary: "Booted out LaunchAgent"})
+	}
+	if reErr != nil {
+		rec.Changes = changes
+		return m.failWithEvent(rec, reErr, 1)
+	}
+	if err := m.setRunnerManualStopped(&loc, false); err != nil {
+		rec.Changes = changes
+		return m.failWithEvent(rec, err, 1)
 	}
 	if !bootstrap {
 		rec.Changes = changes
@@ -1806,10 +1870,9 @@ func (m *RunnerManager) restartRunnerOn(id, mode, user string, waitSec int, forc
 		m.appendEvent(&rec, RunnerEvent{Action: "restart", RunnerID: id, Mode: loc.entry.mode, User: loc.entry.host.User(), Status: RunnerStatePendingAqua, Message: rec.Error})
 		return rec, errors.New(rec.Error)
 	}
-	if err := loc.entry.host.LaunchctlBootstrap(plistPath); err != nil {
-		return m.failWithEvent(rec, err, 1)
+	if started {
+		changes = append(changes, RunnerChange{Kind: "launchd", Action: "start", Target: label, Summary: "Bootstrapped LaunchAgent"})
 	}
-	changes = append(changes, RunnerChange{Kind: "launchd", Action: "start", Target: label, Summary: "Bootstrapped LaunchAgent"})
 	rec.Changes = changes
 	rec.RollbackCommand = "aquarun runner start --id " + FormatShellArg(id)
 	view := m.inspectRunner(loc.entry, loc.record, loc.home, loc.aquaReady, false)

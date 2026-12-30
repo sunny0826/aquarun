@@ -192,6 +192,7 @@ func RunInit(argv []string) int {
 		}
 	}
 	fmt.Printf("[3/6] Passwordless loopback SSH ready (%s@127.0.0.1)\n", user)
+	_ = EnsureOffscreenScreensaverDisabled(user, sshKey)
 
 	cfg := existing
 	cfg.User = user
@@ -316,6 +317,7 @@ func connectVirtualDesktopTo(user, sshKey string, port, waitSeconds int, force b
 	if !force {
 		if raw, err := exec.Command("ioreg", "-n", "Root", "-d1", "-a").Output(); err == nil {
 			if ParseConsoleSession(raw, uid, user, caller) == nil {
+				_ = EnsureOffscreenScreensaverDisabled(user, sshKey)
 				fmt.Fprintf(out, "[aquarun] Already connected: user=%s uid=%d Aqua session is active and unlocked.\n", user, uid)
 				return 0
 			}
@@ -344,6 +346,8 @@ func connectVirtualDesktopTo(user, sshKey string, port, waitSeconds int, force b
 			return 1
 		}
 	}
+
+	_ = EnsureOffscreenScreensaverDisabled(user, sshKey)
 
 	vncURL := fmt.Sprintf("vnc://127.0.0.1:%d", port)
 	fmt.Fprintf(out, "[aquarun] Opening %s ...\n", vncURL)
