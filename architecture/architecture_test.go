@@ -579,6 +579,38 @@ func TestTopologyBidirectionalVerification(t *testing.T) {
 	mustContainFile(t, root, "internal/aquarun/setup_privileged.go", sshNode.AuthorizedKeyRestriction)
 	mustContainFile(t, root, "internal/aquarun/config.go", "@127.0.0.1", "BatchMode=yes", "StrictHostKeyChecking=accept-new")
 	mustContainFile(t, root, "internal/aquarun/sync.go", "BatchMode=yes", "StrictHostKeyChecking=accept-new", "@127.0.0.1")
+	for _, control := range links["loopback_ssh_control"].SecurityControls {
+		switch control {
+		case "BatchMode=yes", "StrictHostKeyChecking=accept-new":
+			mustContainFile(t, root, "internal/aquarun/config.go", control)
+		case `from="127.0.0.1,::1"`:
+			mustContainFile(t, root, "internal/aquarun/setup_privileged.go", control)
+		case "ControlMaster=auto", "ControlPersist=60":
+			mustContainFile(t, root, "internal/aquarun/runner.go", control)
+		default:
+			t.Fatalf("unmapped loopback_ssh_control control %q", control)
+		}
+	}
+	sshIPC := links["ssh_control_socket_ipc"]
+	if sshIPC.BindScope != "local_ipc" || sshIPC.Protocol != "ssh-control-unix-socket" {
+		t.Fatalf("unexpected ssh_control_socket_ipc link: %+v", sshIPC)
+	}
+	for _, control := range sshIPC.SecurityControls {
+		switch control {
+		case "ControlMaster=auto", "ControlPersist=60":
+			mustContainFile(t, root, "internal/aquarun/runner.go", control)
+		case "ControlPath=~/.cache/aquarun/ssh/cm-<hash>.sock":
+			mustContainFile(t, root, "internal/aquarun/runner.go", `"ControlPath="`, `".cache", "aquarun", "ssh"`, `"cm-"`, `".sock"`)
+		case "dir_perm=0700":
+			mustContainFile(t, root, "internal/aquarun/runner.go", "0o700")
+		case "user+ssh_key-sha256-isolation":
+			mustContainFile(t, root, "internal/aquarun/runner.go", "sha256.Sum256")
+		case "path_len<96":
+			mustContainFile(t, root, "internal/aquarun/runner.go", "len(sock) >= 96")
+		default:
+			t.Fatalf("unmapped ssh_control_socket_ipc control %q", control)
+		}
+	}
 
 	screens := nodes["macos_screensharing"]
 	if screens.Port != 5900 || screens.TunnelPort != 5901 {
@@ -735,6 +767,11 @@ func TestTopologyBidirectionalVerification(t *testing.T) {
 		t.Fatalf("unexpected ssh_authorized_keys contract: %+v", authKeys)
 	}
 	mustContainFile(t, root, "internal/aquarun/setup_privileged.go", `".ssh"`, `"authorized_keys"`, "0o600", "0o700", "O_NOFOLLOW")
+	sshSock := storage["ssh_control_socket"]
+	if sshSock.Zone != "host_desktop" || sshSock.DirPerm != "0700" || sshSock.Format != "unix_socket" {
+		t.Fatalf("unexpected ssh_control_socket contract: %+v", sshSock)
+	}
+	mustContainFile(t, root, "internal/aquarun/runner.go", `".cache", "aquarun", "ssh"`, `"cm-"`, `".sock"`, "0o700", "ControlMaster=auto", "ControlPersist=60", "ControlPath=")
 	descriptors := storage["runner_descriptors"]
 	if descriptors.Perm != "0600" {
 		t.Fatalf("unexpected runner_descriptors perm %q", descriptors.Perm)

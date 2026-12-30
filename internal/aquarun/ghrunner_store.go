@@ -262,6 +262,7 @@ type RunnerRecord struct {
 	QoS                 string            `json:"qos,omitempty"`
 	NoJobHooks          bool              `json:"no_job_hooks,omitempty"`
 	MinFreeDiskGB       int               `json:"min_free_disk_gb,omitempty"`
+	ManualStopped       bool              `json:"manual_stopped,omitempty"`
 	CreatedAt           string            `json:"created_at"`
 }
 
@@ -564,6 +565,7 @@ type RunnerView struct {
 	PID                  int      `json:"pid,omitempty"`
 	WorkerPID            int      `json:"worker_pid,omitempty"`
 	Managed              bool     `json:"managed"`
+	ManualStopped        bool     `json:"manual_stopped,omitempty"`
 	Adopted              bool     `json:"adopted,omitempty"`
 	Ephemeral            bool     `json:"ephemeral,omitempty"`
 	IsolatedDirs         bool     `json:"isolated_dirs,omitempty"`

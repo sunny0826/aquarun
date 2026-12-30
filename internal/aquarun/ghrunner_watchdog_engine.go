@@ -307,6 +307,17 @@ func (e *WatchdogEngine) Step() error {
 						e.logf("pause runner %s (%s/%s) failed: %v", v.ID, v.Mode, v.User, stopErr)
 					}
 				}
+			case v.State == RunnerStateDegraded:
+				rs.State = RunnerStateDegraded
+				rs.PendingAquaResume = false
+				rs.PausedScreenLocked = false
+				rs.PendingDrain = false
+			case v.ManualStopped:
+				rs.ManualStopped = true
+				rs.PendingAquaResume = false
+				rs.PausedScreenLocked = false
+				rs.PendingDrain = false
+				rs.State = v.State
 			case rs.PausedScreenLocked:
 				rs.State = RunnerStatePausedScreenLocked
 			case rs.PendingDrain && !isRunningState(v.State):
@@ -357,7 +368,28 @@ func (e *WatchdogEngine) Step() error {
 			continue
 		}
 
-		if (rs.PausedScreenLocked || rs.PendingAquaResume || v.State == RunnerStatePendingAqua) && !rs.ManualStopped && v.State != RunnerStateDegraded {
+		if v.State == RunnerStateDegraded {
+			rs.PausedScreenLocked = false
+			rs.PendingAquaResume = false
+			rs.PendingDrain = false
+			rs.NotifiedLocked = false
+			rs.State = RunnerStateDegraded
+			e.state.Runners[key] = rs
+			continue
+		}
+
+		if v.ManualStopped {
+			rs.ManualStopped = true
+			rs.PausedScreenLocked = false
+			rs.PendingAquaResume = false
+			rs.PendingDrain = false
+			rs.NotifiedLocked = false
+			rs.State = v.State
+			e.state.Runners[key] = rs
+			continue
+		}
+
+		if (rs.PausedScreenLocked || rs.PendingAquaResume || v.State == RunnerStatePendingAqua) && !rs.ManualStopped {
 			if startFn != nil {
 				rec, startErr := startFn(v.ID, v.Mode, v.User)
 				if startErr == nil && rec.OK {

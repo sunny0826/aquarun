@@ -1,9 +1,7 @@
 package aquarun
 
 import (
-	"encoding/json"
 	"fmt"
-	"os/exec"
 	"path/filepath"
 	"strings"
 )
@@ -15,17 +13,28 @@ type watchdogProbeResult struct {
 	detail string
 }
 
+type watchdogCachedRecord struct {
+	record      RunnerRecord
+	dirExists   bool
+	plistExists bool
+}
+
 type watchdogCachedHost struct {
 	entry   runnerHostEntry
 	home    string
-	records []RunnerRecord
+	records []watchdogCachedRecord
 }
 
 type watchdogBatchRunner struct {
-	Record     RunnerRecord
-	Launchd    LaunchdStatus
-	WorkerPID  int
-	WorkerBusy bool
+	Record       RunnerRecord
+	Launchd      LaunchdStatus
+	LaunchdErr   bool
+	DirExists    bool
+	DirChecked   bool
+	PlistExists  bool
+	PlistChecked bool
+	WorkerPID    int
+	WorkerBusy   bool
 }
 
 type watchdogBatchScanner interface {
@@ -101,20 +110,34 @@ func (e *WatchdogEngine) scanForTick() ([]RunnerView, map[string]watchdogProbeRe
 			if batchErr == nil {
 				probeMap[hk] = watchdogProbeResult{ready: ready, detail: detail}
 				if skipped {
-					for _, rec := range ch.records {
-						views = append(views, e.buildLockedCachedView(ch.entry, rec))
+					for _, cr := range ch.records {
+						views = append(views, e.buildLockedCachedView(ch.entry, cr))
 					}
 					continue
 				}
-				recs := make([]RunnerRecord, 0, len(batched))
+				recs := make([]watchdogCachedRecord, 0, len(batched))
 				for _, item := range batched {
 					rec := item.Record
 					rec.Mode = entry.mode
 					if strings.TrimSpace(rec.User) == "" {
 						rec.User = user
 					}
-					recs = append(recs, rec)
-					views = append(views, e.buildWatchdogView(entry, rec, ready, item.Launchd, item.WorkerPID, item.WorkerBusy))
+					dirExists := item.DirExists
+					if !item.DirChecked {
+						exists, isDir, _ := entry.host.PathExists(rec.Dir)
+						dirExists = exists && isDir
+					}
+					plistExists := item.PlistExists
+					if !item.PlistChecked {
+						exists, _, _ := entry.host.PathExists(RunnerPlistPath(ch.home, rec.ID))
+						plistExists = exists
+					}
+					recs = append(recs, watchdogCachedRecord{
+						record:      rec,
+						dirExists:   dirExists,
+						plistExists: plistExists,
+					})
+					views = append(views, e.buildWatchdogView(entry, rec, ready, item.Launchd, item.LaunchdErr, dirExists, plistExists, item.WorkerPID, item.WorkerBusy))
 				}
 				ch.records = recs
 				continue
@@ -126,18 +149,22 @@ func (e *WatchdogEngine) scanForTick() ([]RunnerView, map[string]watchdogProbeRe
 		probeMap[hk] = watchdogProbeResult{ready: ready, detail: detail}
 
 		if !ready && entry.mode == RunnerModeOffscreen && e.canReuseLockedOffscreenCache(ch, user) && !refreshHosts {
-			for _, rec := range ch.records {
-				views = append(views, e.buildLockedCachedView(ch.entry, rec))
+			for _, cr := range ch.records {
+				views = append(views, e.buildLockedCachedView(ch.entry, cr))
 			}
 			continue
 		}
 
-		if refreshHosts || len(ch.records) == 0 {
+		freshLoaded := false
+		if entry.mode == RunnerModeHost || refreshHosts || len(ch.records) == 0 {
 			recs, scanWarns := loadWatchdogHostRecords(entry, ch.home)
 			warnings = append(warnings, scanWarns...)
 			ch.records = recs
+			freshLoaded = true
 		}
-		for _, rec := range ch.records {
+		for i := range ch.records {
+			cr := &ch.records[i]
+			rec := cr.record
 			label := strings.TrimSpace(rec.Label)
 			if label == "" {
 				label = RunnerLabelForID(rec.ID)
@@ -146,12 +173,26 @@ func (e *WatchdogEngine) scanForTick() ([]RunnerView, map[string]watchdogProbeRe
 			if printErr != nil {
 				warnings = append(warnings, fmt.Sprintf("%s: launchctl print %s: %s", entry.mode, label, firstLine(printErr.Error())))
 			}
+			if !status.Running() && !freshLoaded {
+				if updated, readErr := ReadRunnerRecord(entry.host, ch.home, rec.ID); readErr == nil {
+					updated.Mode = entry.mode
+					if strings.TrimSpace(updated.User) == "" {
+						updated.User = user
+					}
+					rec = updated
+					cr.record = updated
+				}
+				dirExists, isDir, _ := entry.host.PathExists(rec.Dir)
+				plistExists, _, _ := entry.host.PathExists(RunnerPlistPath(ch.home, rec.ID))
+				cr.dirExists = dirExists && isDir
+				cr.plistExists = plistExists
+			}
 			workerPID := 0
 			busy := false
-			if status.Running() {
+			if status.Running() && cr.dirExists {
 				workerPID, busy = entry.host.DetectBusyWorker(rec.Dir)
 			}
-			views = append(views, e.buildWatchdogView(entry, rec, ready, status, workerPID, busy))
+			views = append(views, e.buildWatchdogView(entry, rec, ready, status, printErr != nil, cr.dirExists, cr.plistExists, workerPID, busy))
 		}
 	}
 	sortRunnerViews(views)
@@ -162,13 +203,16 @@ func (e *WatchdogEngine) canReuseLockedOffscreenCache(ch *watchdogCachedHost, us
 	if ch == nil || len(ch.records) == 0 {
 		return false
 	}
-	for _, rec := range ch.records {
-		if normalizeRunnerSessionTypeValue(rec.SessionType) != RunnerSessionAqua {
+	for _, cr := range ch.records {
+		if normalizeRunnerSessionTypeValue(cr.record.SessionType) != RunnerSessionAqua {
 			return false
 		}
-		key := WatchdogRunnerKey(ch.entry.mode, user, rec.ID)
+		if !cr.dirExists || !cr.plistExists {
+			return false
+		}
+		key := WatchdogRunnerKey(ch.entry.mode, user, cr.record.ID)
 		rs, ok := e.state.Runners[key]
-		if !ok || rs.PendingDrain || isRunningState(rs.State) {
+		if !ok || rs.PendingDrain || isRunningState(rs.State) || rs.State == RunnerStateDegraded {
 			return false
 		}
 		if !rs.PausedScreenLocked && !rs.PendingAquaResume && !rs.ManualStopped {
@@ -178,12 +222,18 @@ func (e *WatchdogEngine) canReuseLockedOffscreenCache(ch *watchdogCachedHost, us
 	return true
 }
 
-func (e *WatchdogEngine) buildLockedCachedView(entry runnerHostEntry, rec RunnerRecord) RunnerView {
+func (e *WatchdogEngine) buildLockedCachedView(entry runnerHostEntry, cr watchdogCachedRecord) RunnerView {
+	rec := cr.record
 	user := entry.host.User()
 	key := WatchdogRunnerKey(entry.mode, user, rec.ID)
 	rs := e.state.Runners[key]
 	state := RunnerStatePendingAqua
-	if rs.PausedScreenLocked {
+	switch {
+	case !cr.dirExists || !cr.plistExists:
+		state = RunnerStateDegraded
+	case rec.ManualStopped || rs.ManualStopped:
+		state = RunnerStateStopped
+	case rs.PausedScreenLocked:
 		state = RunnerStatePausedScreenLocked
 	}
 	label := strings.TrimSpace(rec.Label)
@@ -191,19 +241,22 @@ func (e *WatchdogEngine) buildLockedCachedView(entry runnerHostEntry, rec Runner
 		label = RunnerLabelForID(rec.ID)
 	}
 	return RunnerView{
-		ID:          rec.ID,
-		Dir:         rec.Dir,
-		Mode:        entry.mode,
-		User:        user,
-		SessionType: normalizeRunnerSessionTypeValue(rec.SessionType),
-		QoS:         normalizeRunnerQoSValue(rec.QoS),
-		Label:       label,
-		State:       state,
-		Managed:     true,
+		ID:            rec.ID,
+		Dir:           rec.Dir,
+		Mode:          entry.mode,
+		User:          user,
+		SessionType:   normalizeRunnerSessionTypeValue(rec.SessionType),
+		QoS:           normalizeRunnerQoSValue(rec.QoS),
+		Label:         label,
+		State:         state,
+		Managed:       true,
+		ManualStopped: rec.ManualStopped || rs.ManualStopped,
+		DirExists:     cr.dirExists,
+		PlistExists:   cr.plistExists,
 	}
 }
 
-func (e *WatchdogEngine) buildWatchdogView(entry runnerHostEntry, rec RunnerRecord, aquaReady bool, status LaunchdStatus, workerPID int, busy bool) RunnerView {
+func (e *WatchdogEngine) buildWatchdogView(entry runnerHostEntry, rec RunnerRecord, aquaReady bool, status LaunchdStatus, printFailed, dirExists, plistExists bool, workerPID int, busy bool) RunnerView {
 	user := entry.host.User()
 	label := strings.TrimSpace(rec.Label)
 	if label == "" {
@@ -214,42 +267,53 @@ func (e *WatchdogEngine) buildWatchdogView(entry runnerHostEntry, rec RunnerReco
 	pausedLocked := e.state.Runners[key].PausedScreenLocked
 	state := RunnerStateStopped
 	switch {
+	case !dirExists:
+		state = RunnerStateDegraded
 	case status.Running():
 		if busy {
 			state = RunnerStateRunningBusy
 		} else {
 			state = RunnerStateRunningIdle
 		}
+	case !plistExists:
+		state = RunnerStateDegraded
+	case printFailed:
+		state = RunnerStateDegraded
 	case status.Loaded && status.HasLastExit && status.LastExitCode != 0:
 		state = RunnerStateDegraded
+	case sessionType == RunnerSessionAqua && !aquaReady && rec.ManualStopped:
+		state = RunnerStateStopped
 	case sessionType == RunnerSessionAqua && !aquaReady && pausedLocked:
 		state = RunnerStatePausedScreenLocked
 	case sessionType == RunnerSessionAqua && !aquaReady:
 		state = RunnerStatePendingAqua
 	}
 	return RunnerView{
-		ID:          rec.ID,
-		Dir:         rec.Dir,
-		Mode:        entry.mode,
-		User:        user,
-		SessionType: sessionType,
-		QoS:         normalizeRunnerQoSValue(rec.QoS),
-		Label:       label,
-		State:       state,
-		PID:         status.PID,
-		WorkerPID:   workerPID,
-		Managed:     true,
+		ID:            rec.ID,
+		Dir:           rec.Dir,
+		Mode:          entry.mode,
+		User:          user,
+		SessionType:   sessionType,
+		QoS:           normalizeRunnerQoSValue(rec.QoS),
+		Label:         label,
+		State:         state,
+		PID:           status.PID,
+		WorkerPID:     workerPID,
+		Managed:       true,
+		ManualStopped: rec.ManualStopped,
+		DirExists:     dirExists,
+		PlistExists:   plistExists,
 	}
 }
 
-func loadWatchdogHostRecords(entry runnerHostEntry, home string) ([]RunnerRecord, []string) {
+func loadWatchdogHostRecords(entry runnerHostEntry, home string) ([]watchdogCachedRecord, []string) {
 	var warnings []string
 	pattern := filepath.Join(RunnerDescriptorsDir(home), "*.json")
 	paths, err := entry.host.Glob(pattern)
 	if err != nil {
 		return nil, []string{fmt.Sprintf("%s: list runners: %s", entry.mode, firstLine(err.Error()))}
 	}
-	recs := make([]RunnerRecord, 0, len(paths))
+	recs := make([]watchdogCachedRecord, 0, len(paths))
 	for _, path := range paths {
 		id := strings.TrimSuffix(filepath.Base(path), ".json")
 		if err := ValidateRunnerID(id); err != nil {
@@ -264,156 +328,13 @@ func loadWatchdogHostRecords(entry runnerHostEntry, home string) ([]RunnerRecord
 		if strings.TrimSpace(record.User) == "" {
 			record.User = entry.host.User()
 		}
-		recs = append(recs, record)
-	}
-	return recs, warnings
-}
-
-func (h *sshRunnerHost) BatchWatchdogScan(home string, skipRemoteWhenLocked bool) (bool, string, []watchdogBatchRunner, bool, error) {
-	consoleReady := true
-	consoleDetail := ""
-	rawIoreg, ioregErr := exec.Command("ioreg", "-n", "Root", "-d1", "-a").Output()
-	if ioregErr != nil {
-		consoleReady = false
-		consoleDetail = fmt.Sprintf("query ioreg console users: %v", ioregErr)
-	} else if parseErr := ParseConsoleSession(rawIoreg, h.uid, h.user, CurrentUsername()); parseErr != nil {
-		consoleReady = false
-		consoleDetail = firstLine(parseErr.Error())
-	}
-	if !consoleReady && skipRemoteWhenLocked {
-		return false, consoleDetail, nil, true, nil
-	}
-
-	descDir := RunnerDescriptorsDir(home)
-	inner := fmt.Sprintf(`dir=%s
-if launchctl print "gui/%d" >/dev/null 2>&1; then printf '===AQUA_OK===\n'; fi
-printf '===PS===\n'
-ps -axo pid=,command= || true
-if [ -d "$dir" ]; then
-  for f in "$dir"/*.json; do
-    [ -e "$f" ] || continue
-    printf '===REC_FILE===%%s\n' "$f"
-    cat "$f"
-    printf '\n===REC_END===\n'
-  done
-fi
-printf '===LAUNCHCTL_LIST===\n'
-if [ -d "$dir" ]; then
-  for f in "$dir"/*.json; do
-    [ -e "$f" ] || continue
-    base=$(basename "$f" .json)
-    lbl="local.aquarun.runner.$base"
-    printf '===LC_START===%%s\n' "$lbl"
-    launchctl print "gui/%d/$lbl" 2>&1 || true
-    printf '\n===LC_END===\n'
-  done
-fi`, ShellQuote(descDir), h.uid, h.uid)
-	out, err := sshRun(h.user, h.sshKey, "/bin/sh -c "+ShellQuote(inner), nil)
-	if err != nil {
-		return false, "", nil, false, fmt.Errorf("batch watchdog scan on %s: %w (%s)", h.user, err, firstLine(string(out)))
-	}
-	guiOK, items := parseWatchdogBatchOutput(string(out), h.user)
-	if !consoleReady {
-		return false, consoleDetail, items, false, nil
-	}
-	if !guiOK {
-		return false, fmt.Sprintf("gui/%d launchd domain unavailable for %s", h.uid, h.user), items, false, nil
-	}
-	return true, fmt.Sprintf("Aqua session active and unlocked for %s (gui/%d)", h.user, h.uid), items, false, nil
-}
-
-func parseWatchdogBatchOutput(raw, user string) (bool, []watchdogBatchRunner) {
-	guiOK := strings.Contains(raw, "===AQUA_OK===")
-	psText := ""
-	if idx := strings.Index(raw, "===PS===\n"); idx >= 0 {
-		rest := raw[idx+len("===PS===\n"):]
-		if end := strings.Index(rest, "===REC_FILE==="); end >= 0 {
-			psText = rest[:end]
-		} else if end := strings.Index(rest, "===LAUNCHCTL_LIST==="); end >= 0 {
-			psText = rest[:end]
-		}
-	}
-	launchdByLabel := map[string]LaunchdStatus{}
-	lcSection := raw
-	if idx := strings.Index(raw, "===LAUNCHCTL_LIST==="); idx >= 0 {
-		lcSection = raw[idx:]
-	}
-	for {
-		start := strings.Index(lcSection, "===LC_START===")
-		if start < 0 {
-			break
-		}
-		lcSection = lcSection[start+len("===LC_START==="):]
-		nl := strings.IndexByte(lcSection, '\n')
-		if nl < 0 {
-			break
-		}
-		lbl := strings.TrimSpace(lcSection[:nl])
-		lcSection = lcSection[nl+1:]
-		end := strings.Index(lcSection, "===LC_END===")
-		if end < 0 {
-			break
-		}
-		body := lcSection[:end]
-		lcSection = lcSection[end+len("===LC_END==="):]
-		if lbl != "" {
-			launchdByLabel[lbl] = ParseLaunchctlPrint(body)
-		}
-	}
-
-	var results []watchdogBatchRunner
-	recSection := raw
-	for {
-		start := strings.Index(recSection, "===REC_FILE===")
-		if start < 0 {
-			break
-		}
-		recSection = recSection[start+len("===REC_FILE==="):]
-		nl := strings.IndexByte(recSection, '\n')
-		if nl < 0 {
-			break
-		}
-		path := strings.TrimSpace(recSection[:nl])
-		recSection = recSection[nl+1:]
-		end := strings.Index(recSection, "===REC_END===")
-		if end < 0 {
-			break
-		}
-		body := strings.TrimSpace(recSection[:end])
-		recSection = recSection[end+len("===REC_END==="):]
-		id := strings.TrimSuffix(filepath.Base(path), ".json")
-		if err := ValidateRunnerID(id); err != nil {
-			continue
-		}
-		var rec RunnerRecord
-		if err := json.Unmarshal([]byte(body), &rec); err != nil {
-			continue
-		}
-		if strings.TrimSpace(rec.ID) == "" {
-			rec.ID = id
-		}
-		if strings.TrimSpace(rec.Label) == "" {
-			rec.Label = RunnerLabelForID(rec.ID)
-		}
-		if strings.TrimSpace(rec.SessionType) == "" {
-			rec.SessionType = RunnerSessionAqua
-		}
-		rec.Mode = RunnerModeOffscreen
-		if strings.TrimSpace(rec.User) == "" {
-			rec.User = user
-		}
-		status := launchdByLabel[rec.Label]
-		workerPID := 0
-		busy := false
-		if status.Running() {
-			workerPID, busy = parseBusyWorkerPS(psText, rec.Dir)
-		}
-		results = append(results, watchdogBatchRunner{
-			Record:     rec,
-			Launchd:    status,
-			WorkerPID:  workerPID,
-			WorkerBusy: busy,
+		dirExists, isDir, _ := entry.host.PathExists(record.Dir)
+		plistExists, _, _ := entry.host.PathExists(RunnerPlistPath(home, record.ID))
+		recs = append(recs, watchdogCachedRecord{
+			record:      record,
+			dirExists:   dirExists && isDir,
+			plistExists: plistExists,
 		})
 	}
-	return guiOK, results
+	return recs, warnings
 }

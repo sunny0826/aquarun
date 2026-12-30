@@ -34,6 +34,7 @@ func bootstrapLaunchAgentWithRetry(host RunnerHost, label, plistPath string, sle
 		500 * time.Millisecond,
 		750 * time.Millisecond,
 		1000 * time.Millisecond,
+		1500 * time.Millisecond,
 	}
 	var lastErr error
 	for attempt := 0; attempt <= len(delays); attempt++ {
@@ -44,11 +45,6 @@ func bootstrapLaunchAgentWithRetry(host RunnerHost, label, plistPath string, sle
 		lastErr = err
 		if !isTransientLaunchdBootstrapErr(err) {
 			return err
-		}
-		if strings.TrimSpace(label) != "" {
-			if status, printErr := host.LaunchctlPrint(label); printErr == nil && status.Running() {
-				return nil
-			}
 		}
 		if attempt < len(delays) {
 			sleepFn(delays[attempt])
@@ -67,10 +63,10 @@ func rebootstrapLaunchAgent(host RunnerHost, label, plistPath string, wasLoaded,
 			return false, false, err
 		}
 		bootedOut = true
-		if shouldStart && strings.TrimSpace(label) != "" {
-			for attempt := 0; attempt < 5; attempt++ {
+		if strings.TrimSpace(label) != "" {
+			for attempt := 0; attempt < 20; attempt++ {
 				status, err := host.LaunchctlPrint(label)
-				if err != nil || !status.Loaded {
+				if err != nil || (!status.Loaded && !status.Running()) {
 					break
 				}
 				sleepFn(150 * time.Millisecond)

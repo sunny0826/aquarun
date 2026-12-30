@@ -389,7 +389,7 @@ func (m *RunnerManager) reconcileUpExistingConfig(matched RunnerView, opts UpOpt
 		busyRec, busyErr := m.busyFailure(rec, matched.ID, loc, workerPID)
 		return true, busyRec, busyErr
 	}
-	changes := make([]RunnerChange, 0, 6)
+	rec.Changes = make([]RunnerChange, 0, 6)
 	loc.record.QoS = targetQoS
 	loc.record.NoJobHooks = targetNoHooks
 	loc.record.MinFreeDiskGB = targetMinGB
@@ -402,11 +402,12 @@ func (m *RunnerManager) reconcileUpExistingConfig(matched RunnerView, opts UpOpt
 		}
 		if targetNoHooks {
 			RemoveRunnerHookScripts(loc.entry.host, loc.record.Dir)
+			rec.Changes = append(rec.Changes, RunnerChange{Kind: "hook", Action: "delete", Target: RunnerHooksDir(loc.record.Dir), Summary: "Disabled Pre/Post-Job hygiene hooks"})
 			updatedEnv := RemoveDotEnvKeys(existingEnv, RunnerHookEnvKeys())
 			if writeErr := loc.entry.host.WriteFile(envPath, []byte(updatedEnv), 0o600); writeErr != nil {
 				return true, rec, fmt.Errorf("update .env: %w", writeErr)
 			}
-			changes = append(changes, RunnerChange{Kind: "hook", Action: "delete", Target: RunnerHooksDir(loc.record.Dir), Summary: "Disabled Pre/Post-Job hygiene hooks"})
+			rec.Changes = append(rec.Changes, RunnerChange{Kind: "file", Action: "write", Target: envPath, Summary: "Removed hook keys from .env (0600)"})
 		} else {
 			hookBin, binErr := resolveHookBinary(loc.entry.host, loc.record.Dir, m.AquarunBin)
 			if binErr != nil {
@@ -415,17 +416,18 @@ func (m *RunnerManager) reconcileUpExistingConfig(matched RunnerView, opts UpOpt
 			if hookErr := EnsureRunnerHookScripts(loc.entry.host, hookBin, matched.ID, loc.record.Dir, sessionType, targetMinGB); hookErr != nil {
 				return true, rec, hookErr
 			}
+			rec.Changes = append(rec.Changes, RunnerChange{Kind: "hook", Action: "write", Target: RunnerHooksDir(loc.record.Dir), Summary: "Updated Pre/Post-Job hygiene hook scripts (0755)"})
 			mergedEnv := MergeDotEnv(existingEnv, BuildRunnerHookEnv(matched.ID, loc.record.Dir, false))
 			if writeErr := loc.entry.host.WriteFile(envPath, []byte(mergedEnv), 0o600); writeErr != nil {
 				return true, rec, fmt.Errorf("update .env: %w", writeErr)
 			}
-			changes = append(changes, RunnerChange{Kind: "hook", Action: "write", Target: RunnerHooksDir(loc.record.Dir), Summary: "Updated Pre/Post-Job hygiene hook scripts (0755)"})
+			rec.Changes = append(rec.Changes, RunnerChange{Kind: "file", Action: "write", Target: envPath, Summary: "Updated hook keys in .env (0600)"})
 		}
 	}
 	if err := WriteRunnerRecord(loc.entry.host, loc.home, loc.record); err != nil {
 		return true, rec, fmt.Errorf("write runner descriptor: %w", err)
 	}
-	changes = append(changes, RunnerChange{Kind: "descriptor", Action: "write", Target: descriptorPath, Summary: fmt.Sprintf("Updated runner descriptor (qos=%s, job_hooks=%t)", targetQoS, !targetNoHooks)})
+	rec.Changes = append(rec.Changes, RunnerChange{Kind: "descriptor", Action: "write", Target: descriptorPath, Summary: fmt.Sprintf("Updated runner descriptor (qos=%s, job_hooks=%t)", targetQoS, !targetNoHooks)})
 	effectiveEnv := mergeEnvMaps(
 		BuildRunnerIsolatedEnv(loc.record.Dir, loc.record.Env, loc.record.NoIsolateDirs),
 		BuildRunnerHookEnv(matched.ID, loc.record.Dir, loc.record.NoJobHooks),
@@ -444,24 +446,22 @@ func (m *RunnerManager) reconcileUpExistingConfig(matched RunnerView, opts UpOpt
 	if err := loc.entry.host.WriteFile(plistPath, plistBytes, 0o644); err != nil {
 		return true, rec, fmt.Errorf("write LaunchAgent plist: %w", err)
 	}
-	changes = append(changes, RunnerChange{Kind: "plist", Action: "write", Target: plistPath, Summary: fmt.Sprintf("Re-rendered LaunchAgent plist (%s, %s)", sessionType, runnerPlistQoSSummary(targetQoS))})
+	rec.Changes = append(rec.Changes, RunnerChange{Kind: "plist", Action: "write", Target: plistPath, Summary: fmt.Sprintf("Re-rendered LaunchAgent plist (%s, %s)", sessionType, runnerPlistQoSSummary(targetQoS))})
 	status, _ := loc.entry.host.LaunchctlPrint(label)
 	if status.Loaded || status.Running() {
 		shouldStart := sessionType == RunnerSessionBackground || loc.aquaReady
 		bootedOut, started, err := rebootstrapLaunchAgent(loc.entry.host, label, plistPath, true, shouldStart, m.sleep)
 		if bootedOut {
-			changes = append(changes, RunnerChange{Kind: "launchd", Action: "stop", Target: label, Summary: "Booted out LaunchAgent to apply updated config"})
+			rec.Changes = append(rec.Changes, RunnerChange{Kind: "launchd", Action: "stop", Target: label, Summary: "Booted out LaunchAgent to apply updated config"})
 		}
 		if err != nil {
-			rec.Changes = changes
 			return true, rec, err
 		}
 		if started {
-			changes = append(changes, RunnerChange{Kind: "launchd", Action: "start", Target: label, Summary: "Bootstrapped updated LaunchAgent"})
+			rec.Changes = append(rec.Changes, RunnerChange{Kind: "launchd", Action: "start", Target: label, Summary: "Bootstrapped updated LaunchAgent"})
 		}
 	}
 	view := m.inspectRunner(loc.entry, loc.record, loc.home, loc.aquaReady, false)
-	rec.Changes = changes
 	rec.Runner = &view
 	rec.Status = view.State
 	rec.OK = true

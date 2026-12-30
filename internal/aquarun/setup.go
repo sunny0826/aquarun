@@ -317,6 +317,7 @@ func connectVirtualDesktopTo(user, sshKey string, port, waitSeconds int, force b
 	if !force {
 		if raw, err := exec.Command("ioreg", "-n", "Root", "-d1", "-a").Output(); err == nil {
 			if ParseConsoleSession(raw, uid, user, caller) == nil {
+				_ = EnsureOffscreenScreensaverDisabled(user, sshKey)
 				fmt.Fprintf(out, "[aquarun] Already connected: user=%s uid=%d Aqua session is active and unlocked.\n", user, uid)
 				return 0
 			}

@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 )
 
 func (m *RunnerManager) applyRemoteState(views []RunnerView) []string {
@@ -354,6 +355,7 @@ func (m *RunnerManager) updateRunnerOn(id, mode, user string, opts UpdateOptions
 		return m.failWithEvent(rec, fmt.Errorf("write LaunchAgent plist: %w", err), 1)
 	}
 	changes = append(changes, RunnerChange{Kind: "plist", Action: "write", Target: plistPath, Summary: fmt.Sprintf("Re-rendered LaunchAgent plist (%s, %s)", sessionType, runnerPlistQoSSummary(qos))})
+	m.setRunnerManualStopped(&loc, false, &rec)
 
 	bootstrap := sessionType == RunnerSessionBackground || loc.aquaReady
 	if !bootstrap {
@@ -1106,6 +1108,26 @@ func addRunnerStateToSummary(summary *RunnerStatusSummary, state string) {
 	}
 }
 
+func watchdogStateSnapshotFresh(st WatchdogState, now time.Time) bool {
+	if st.PID <= 0 || !defaultProcessAlive(st.PID) {
+		return false
+	}
+	ts, err := time.Parse(time.RFC3339, strings.TrimSpace(st.UpdatedAt))
+	if err != nil {
+		return false
+	}
+	interval := time.Duration(st.IntervalSec) * time.Second
+	if interval <= 0 {
+		interval = time.Duration(DefaultWatchdogIntervalSec) * time.Second
+	}
+	maxAge := 3 * interval
+	if maxAge < 2*time.Minute {
+		maxAge = 2 * time.Minute
+	}
+	age := now.Sub(ts)
+	return age >= -time.Minute && age <= maxAge
+}
+
 func quickLocalRunnerStatus(home string) (RunnerStatusSummary, bool) {
 	var summary RunnerStatusSummary
 	if strings.TrimSpace(home) == "" {
@@ -1136,7 +1158,7 @@ func quickLocalRunnerStatus(home string) (RunnerStatusSummary, bool) {
 			addRunnerStateToSummary(&summary, view.State)
 		}
 	}
-	if wdState, wdErr := ReadWatchdogState(WatchdogStatePath(home)); wdErr == nil && len(wdState.Runners) > 0 {
+	if wdState, wdErr := ReadWatchdogState(WatchdogStatePath(home)); wdErr == nil && len(wdState.Runners) > 0 && watchdogStateSnapshotFresh(wdState, time.Now()) {
 		for key, rs := range wdState.Runners {
 			if seenKeys[key] {
 				continue

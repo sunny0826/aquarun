@@ -133,7 +133,24 @@
       "security_controls": [
         "BatchMode=yes",
         "StrictHostKeyChecking=accept-new",
-        "from=\"127.0.0.1,::1\""
+        "from=\"127.0.0.1,::1\"",
+        "ControlMaster=auto",
+        "ControlPersist=60"
+      ]
+    },
+    {
+      "id": "ssh_control_socket_ipc",
+      "from": "aquarun_cli",
+      "to": "aquarun_cli",
+      "protocol": "ssh-control-unix-socket",
+      "bind_scope": "local_ipc",
+      "security_controls": [
+        "ControlMaster=auto",
+        "ControlPersist=60",
+        "ControlPath=~/.cache/aquarun/ssh/cm-<hash>.sock",
+        "dir_perm=0700",
+        "user+ssh_key-sha256-isolation",
+        "path_len<96"
       ]
     },
     {
@@ -303,6 +320,13 @@
       "dir_perm": "0700",
       "no_follow_symlink": true,
       "format": "openssh"
+    },
+    {
+      "id": "ssh_control_socket",
+      "zone": "host_desktop",
+      "path": "~/.cache/aquarun/ssh/cm-<hash>.sock",
+      "dir_perm": "0700",
+      "format": "unix_socket"
     },
     {
       "id": "runner_descriptors",

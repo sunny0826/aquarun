@@ -1102,6 +1102,7 @@ func (m *RunnerManager) adoptOne(entry runnerHostEntry, opts AdoptOptions, dir s
 		NoIsolateDirs:       opts.NoIsolateDirs,
 		NoJobHooks:          opts.NoJobHooks,
 		MinFreeDiskGB:       minFreeGB,
+		ManualStopped:       opts.NoStart,
 		CreatedAt:           m.now().UTC().Format(time.RFC3339),
 	}
 	if writeErr := WriteRunnerRecord(host, home, record); writeErr != nil {

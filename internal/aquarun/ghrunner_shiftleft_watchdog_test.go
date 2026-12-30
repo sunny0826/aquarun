@@ -314,19 +314,23 @@ func TestShiftLeftWatchdogRPCBudget(t *testing.T) {
 }
 
 func TestParseWatchdogBatchOutput(t *testing.T) {
-	raw := "===AQUA_OK===\n" +
-		"===PS===\n" +
+	prefix := "===AQB_TEST_"
+	raw := prefix + "AQUA_OK\n" +
+		prefix + "PS_START\n" +
+		"12345 /bin/sh -c P='===AQB_'; T='TEST'; if launchctl print gui/502; then printf AQUA_OK; fi\n" +
 		"99100 /Users/e2e/.local/share/aquarun/runners/aquarun/bin/Runner.Worker spawnclient\n" +
-		"===REC_FILE===/Users/e2e/.local/share/aquarun/runners.d/aquarun.json\n" +
+		prefix + "PS_END\n" +
+		prefix + "REC_START:/Users/e2e/.local/share/aquarun/runners.d/aquarun.json\n" +
 		`{"id":"aquarun","dir":"/Users/e2e/.local/share/aquarun/runners/aquarun","mode":"offscreen","user":"e2e","session_type":"Aqua","label":"local.aquarun.runner.aquarun"}` + "\n" +
-		"===REC_END===\n" +
-		"===LAUNCHCTL_LIST===\n" +
-		"===LC_START===local.aquarun.runner.aquarun\n" +
+		prefix + "REC_END\n" +
+		prefix + "LC_LIST\n" +
+		prefix + "LC_START:local.aquarun.runner.aquarun\t1\t1\n" +
 		"gui/502/local.aquarun.runner.aquarun = {\n\tstate = running\n\tpid = 49158\n}\n" +
-		"===LC_END===\n"
-	guiOK, items := parseWatchdogBatchOutput(raw, "e2e")
-	if !guiOK {
-		t.Fatal("expected guiOK=true when ===AQUA_OK=== marker is present")
+		prefix + "LC_END:0\n" +
+		prefix + "BATCH_END\n"
+	guiOK, items, framedOK := parseWatchdogBatchOutputWithPrefix(raw, "e2e", prefix)
+	if !framedOK || !guiOK {
+		t.Fatalf("expected framedOK=true guiOK=true, got framed=%t gui=%t", framedOK, guiOK)
 	}
 	if len(items) != 1 {
 		t.Fatalf("expected 1 batched runner, got %d", len(items))
@@ -334,13 +338,26 @@ func TestParseWatchdogBatchOutput(t *testing.T) {
 	if items[0].Record.ID != "aquarun" || !items[0].Launchd.Running() || items[0].Launchd.PID != 49158 {
 		t.Fatalf("unexpected batched launchd result: %+v", items[0])
 	}
+	if !items[0].DirChecked || !items[0].DirExists || !items[0].PlistChecked || !items[0].PlistExists || items[0].LaunchdErr {
+		t.Fatalf("unexpected batched health flags: %+v", items[0])
+	}
 	if !items[0].WorkerBusy || items[0].WorkerPID != 99100 {
 		t.Fatalf("expected busy worker pid 99100, got %+v", items[0])
 	}
 
-	guiOK2, _ := parseWatchdogBatchOutput("===PS===\n===LAUNCHCTL_LIST===\n", "e2e")
-	if guiOK2 {
-		t.Fatal("expected guiOK=false when ===AQUA_OK=== marker is absent")
+	rawNoGUI := prefix + "PS_START\n" +
+		"12345 /bin/sh -c printf '" + prefix + "AQUA_OK'\n" +
+		prefix + "PS_END\n" +
+		prefix + "LC_LIST\n" +
+		prefix + "BATCH_END\n"
+	guiOK2, _, framedOK2 := parseWatchdogBatchOutputWithPrefix(rawNoGUI, "e2e", prefix)
+	if !framedOK2 || guiOK2 {
+		t.Fatalf("expected framedOK=true guiOK=false when marker only appears inside ps line, got framed=%t gui=%t", framedOK2, guiOK2)
+	}
+
+	_, _, framedOK3 := parseWatchdogBatchOutputWithPrefix(prefix+"PS_START\n", "e2e", prefix)
+	if framedOK3 {
+		t.Fatal("expected framedOK=false for truncated batch output")
 	}
 }
 
