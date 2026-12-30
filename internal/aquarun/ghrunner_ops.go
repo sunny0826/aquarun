@@ -254,6 +254,7 @@ func (m *RunnerManager) updateRunnerOn(id, mode, user string, opts UpdateOptions
 		rec.Warnings = append(rec.Warnings, fmt.Sprintf("launchctl print: %s", firstLine(printErr.Error())))
 	}
 	sessionType := normalizeRunnerSessionTypeValue(loc.record.SessionType)
+	qos := normalizeRunnerQoSValue(loc.record.QoS)
 	versionPath := RunnerVersionFilePath(loc.record.Dir)
 	runsvcSrc := filepath.Join(loc.record.Dir, "bin", "runsvc.sh")
 	runsvcDst := filepath.Join(loc.record.Dir, "runsvc.sh")
@@ -270,7 +271,7 @@ func (m *RunnerManager) updateRunnerOn(id, mode, user string, opts UpdateOptions
 			{Kind: "runner_package", Action: "update", Target: loc.record.Dir, Summary: "Would download, SHA-256 verify, and extract " + asset.Name},
 			{Kind: "file", Action: "copy", Target: runsvcDst, Summary: "Would refresh runsvc.sh from bin/runsvc.sh (0755)"},
 			{Kind: "file", Action: "write", Target: versionPath, Summary: fmt.Sprintf("Would write .aquarun-version (%s)", targetVersion)},
-			{Kind: "plist", Action: "write", Target: plistPath, Summary: fmt.Sprintf("Would re-render LaunchAgent plist (%s, Interactive)", sessionType)},
+			{Kind: "plist", Action: "write", Target: plistPath, Summary: fmt.Sprintf("Would re-render LaunchAgent plist (%s, %s)", sessionType, runnerPlistQoSSummary(qos))},
 		}
 		if bootstrap {
 			planned = append(planned, RunnerChange{Kind: "launchd", Action: "start", Target: label, Summary: "Would bootstrap LaunchAgent"})
@@ -329,21 +330,30 @@ func (m *RunnerManager) updateRunnerOn(id, mode, user string, opts UpdateOptions
 		rec.Changes = changes
 		return m.failWithEvent(rec, fmt.Errorf("create LaunchAgents directory: %w", err), 1)
 	}
+	if !loc.record.NoJobHooks {
+		if hookBin, binErr := resolveHookBinary(loc.entry.host, loc.record.Dir, m.AquarunBin); binErr == nil {
+			_ = EnsureRunnerHookScripts(loc.entry.host, hookBin, id, loc.record.Dir, sessionType, loc.record.MinFreeDiskGB)
+		}
+	}
 	plistBytes := BuildRunnerLaunchAgentPlist(RunnerPlistSpec{
 		ID:          id,
 		Label:       label,
 		RunnerDir:   loc.record.Dir,
 		HomeDir:     loc.home,
 		SessionType: sessionType,
+		QoS:         qos,
 		ExtraPaths:  loc.record.ExtraPaths,
-		Env:         BuildRunnerIsolatedEnv(loc.record.Dir, loc.record.Env, loc.record.NoIsolateDirs),
-		LogPath:     filepath.Join(loc.record.Dir, "_diag", "aquarun-launchd.log"),
+		Env: mergeEnvMaps(
+			BuildRunnerIsolatedEnv(loc.record.Dir, loc.record.Env, loc.record.NoIsolateDirs),
+			BuildRunnerHookEnv(id, loc.record.Dir, loc.record.NoJobHooks),
+		),
+		LogPath: filepath.Join(loc.record.Dir, "_diag", "aquarun-launchd.log"),
 	})
 	if err := loc.entry.host.WriteFile(plistPath, plistBytes, 0o644); err != nil {
 		rec.Changes = changes
 		return m.failWithEvent(rec, fmt.Errorf("write LaunchAgent plist: %w", err), 1)
 	}
-	changes = append(changes, RunnerChange{Kind: "plist", Action: "write", Target: plistPath, Summary: fmt.Sprintf("Re-rendered LaunchAgent plist (%s, Interactive)", sessionType)})
+	changes = append(changes, RunnerChange{Kind: "plist", Action: "write", Target: plistPath, Summary: fmt.Sprintf("Re-rendered LaunchAgent plist (%s, %s)", sessionType, runnerPlistQoSSummary(qos))})
 
 	bootstrap := sessionType == RunnerSessionBackground || loc.aquaReady
 	if !bootstrap {
@@ -975,6 +985,39 @@ func (m *RunnerManager) Doctor(_ ...DoctorOptions) (RunnerDoctorReport, error) {
 		add("Disk space", "PASS", fmt.Sprintf("%.1f GiB free", float64(freeBytes)/(1<<30)), "")
 	}
 
+	if len(views) > 0 {
+		var qosSummary []string
+		hooksEnabled := 0
+		for _, v := range views {
+			qosSummary = append(qosSummary, fmt.Sprintf("%s=%s", v.ID, normalizeRunnerQoSValue(v.QoS)))
+			if v.JobHooks {
+				hooksEnabled++
+			}
+		}
+		add("Runner QoS & hooks", "PASS", fmt.Sprintf("qos=[%s], job_hooks=%d/%d enabled", strings.Join(qosSummary, ", "), hooksEnabled, len(views)), "")
+	}
+
+	hasOffscreenAqua := false
+	pausedCount := 0
+	for _, v := range views {
+		if v.Mode == RunnerModeOffscreen && normalizeRunnerSessionTypeValue(v.SessionType) == RunnerSessionAqua {
+			hasOffscreenAqua = true
+		}
+		if v.State == RunnerStatePausedScreenLocked {
+			pausedCount++
+		}
+	}
+	if ws := m.InspectWatchdogStatus(); ws != nil && (ws.Installed || ws.Running || hasOffscreenAqua) {
+		switch {
+		case pausedCount > 0:
+			add("Aqua watchdog", "WARN", fmt.Sprintf("running=%t keep_awake_active=%t paused_screen_locked=%d (%s)", ws.Running, ws.KeepAwakeActive, pausedCount, runnerDash(ws.LastTransitionReason)), "aquarun connect --wait 0")
+		case ws.Running:
+			add("Aqua watchdog", "PASS", fmt.Sprintf("running pid=%d keep_awake_active=%t aqua_watchdog=%t", ws.PID, ws.KeepAwakeActive, ws.AquaWatchdogEnabled), "")
+		default:
+			add("Aqua watchdog", "WARN", fmt.Sprintf("not running (installed=%t); offscreen Aqua runners will not auto-pause on screen lock", ws.Installed), "aquarun runner watchdog start --keep-awake --aqua-watchdog")
+		}
+	}
+
 	authTarget := GitHubTarget{Host: githubComHost, Kind: "org", Scheme: "https", WebBase: "https://github.com", APIBase: githubComAPIBase}
 	for _, v := range views {
 		if target, err := ParseGitHubRunnerURL(v.GitHubURL); err == nil {
@@ -1013,12 +1056,13 @@ func runnerPathExecutable(host RunnerHost, path string) bool {
 }
 
 type RunnerStatusSummary struct {
-	Total       int `json:"total"`
-	RunningIdle int `json:"running_idle"`
-	RunningBusy int `json:"running_busy"`
-	PendingAqua int `json:"pending_aqua"`
-	Stopped     int `json:"stopped"`
-	Degraded    int `json:"degraded"`
+	Total              int `json:"total"`
+	RunningIdle        int `json:"running_idle"`
+	RunningBusy        int `json:"running_busy"`
+	PendingAqua        int `json:"pending_aqua"`
+	PausedScreenLocked int `json:"paused_screen_locked"`
+	Stopped            int `json:"stopped"`
+	Degraded           int `json:"degraded"`
 }
 
 func (s RunnerStatusSummary) Compact() string {
@@ -1030,6 +1074,7 @@ func (s RunnerStatusSummary) Compact() string {
 	}
 	add("running_idle", s.RunningIdle)
 	add("running_busy", s.RunningBusy)
+	add("paused_screen_locked", s.PausedScreenLocked)
 	add("pending_aqua", s.PendingAqua)
 	add("degraded", s.Degraded)
 	add("stopped", s.Stopped)
@@ -1074,6 +1119,8 @@ func quickLocalRunnerStatus(home string) (RunnerStatusSummary, bool) {
 			summary.RunningBusy++
 		case RunnerStatePendingAqua:
 			summary.PendingAqua++
+		case RunnerStatePausedScreenLocked:
+			summary.PausedScreenLocked++
 		case RunnerStateDegraded:
 			summary.Degraded++
 		default:

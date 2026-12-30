@@ -40,11 +40,14 @@ type AdoptOptions struct {
 	AllDiscovered bool
 	ID            string
 	SessionType   string
+	QoS           string
 	Mode          string
 	User          string
 	ExtraPaths    []string
 	Env           map[string]string
 	NoIsolateDirs bool
+	NoJobHooks    bool
+	MinFreeDiskGB int
 	WaitSec       int
 	Force         bool
 	NoStart       bool
@@ -756,12 +759,23 @@ func (m *RunnerManager) adoptOne(entry runnerHostEntry, opts AdoptOptions, dir s
 	if err != nil {
 		return failRunnerReceipt(rec, err, 2)
 	}
+	qos, err := NormalizeRunnerQoS(opts.QoS)
+	if err != nil {
+		return failRunnerReceipt(rec, err, 2)
+	}
+	if opts.MinFreeDiskGB < 0 {
+		return failRunnerReceipt(rec, fmt.Errorf("invalid --min-free-disk-gb %d (expected >= 0)", opts.MinFreeDiskGB), 2)
+	}
+	minFreeGB := NormalizeHookMinFreeDiskGB(opts.MinFreeDiskGB)
 
 	aquaReady, aquaDetail := host.AquaSessionReady()
 	rec.AquaReady = aquaReady
 	rec.AquaDetail = aquaDetail
 	bootstrapPlanned := !opts.NoStart && (sessionType == RunnerSessionBackground || aquaReady)
-	effectiveEnv := BuildRunnerIsolatedEnv(dir, opts.Env, opts.NoIsolateDirs)
+	effectiveEnv := mergeEnvMaps(
+		BuildRunnerIsolatedEnv(dir, opts.Env, opts.NoIsolateDirs),
+		BuildRunnerHookEnv(id, dir, opts.NoJobHooks),
+	)
 
 	var workerPID int
 	var busy bool
@@ -885,11 +899,14 @@ func (m *RunnerManager) adoptOne(entry runnerHostEntry, opts AdoptOptions, dir s
 		if !opts.NoIsolateDirs {
 			planned = append(planned, RunnerChange{Kind: "dir", Action: "create", Target: RunnerIsolatedRootDir(dir), Summary: "Would create isolated tmp/cache directories (0700)"})
 		}
-		if len(opts.Env) > 0 || !opts.NoIsolateDirs {
+		if !opts.NoJobHooks {
+			planned = append(planned, RunnerChange{Kind: "hook", Action: "write", Target: RunnerHooksDir(dir), Summary: "Would write Pre/Post-Job hygiene hook scripts (0755)"})
+		}
+		if len(opts.Env) > 0 || !opts.NoIsolateDirs || !opts.NoJobHooks {
 			planned = append(planned, RunnerChange{Kind: "file", Action: "write", Target: filepath.Join(dir, ".env"), Summary: "Would preserve existing .env and merge --env overrides (0600)"})
 		}
 		planned = append(planned,
-			RunnerChange{Kind: "plist", Action: "write", Target: plistPath, Summary: fmt.Sprintf("Would write LaunchAgent plist (%s, Interactive)", sessionType)},
+			RunnerChange{Kind: "plist", Action: "write", Target: plistPath, Summary: fmt.Sprintf("Would write LaunchAgent plist (%s, %s)", sessionType, runnerPlistQoSSummary(qos))},
 			RunnerChange{Kind: "descriptor", Action: "write", Target: descriptorPath, Summary: "Would write thin runner descriptor (0600, adopted=true)"},
 		)
 		switch {
@@ -951,6 +968,16 @@ func (m *RunnerManager) adoptOne(entry runnerHostEntry, opts AdoptOptions, dir s
 			return abort(fmt.Errorf("create isolated runner directories: %w", err))
 		}
 		changes = append(changes, RunnerChange{Kind: "dir", Action: "create", Target: RunnerIsolatedRootDir(dir), Summary: "Created isolated tmp/cache directories (0700)"})
+	}
+	if !opts.NoJobHooks {
+		hookBin, binErr := resolveHookBinary(host, dir, m.AquarunBin)
+		if binErr != nil {
+			return abort(fmt.Errorf("resolve hook binary: %w", binErr))
+		}
+		if hookErr := EnsureRunnerHookScripts(host, hookBin, id, dir, sessionType, minFreeGB); hookErr != nil {
+			return abort(fmt.Errorf("write runner hook scripts: %w", hookErr))
+		}
+		changes = append(changes, RunnerChange{Kind: "hook", Action: "write", Target: RunnerHooksDir(dir), Summary: "Wrote Pre/Post-Job hygiene hook scripts (0755)"})
 	}
 
 	for _, plan := range plans {
@@ -1016,7 +1043,10 @@ func (m *RunnerManager) adoptOne(entry runnerHostEntry, opts AdoptOptions, dir s
 	if raw, readErr := host.ReadFile(envPath); readErr == nil {
 		existingEnv = string(raw)
 	}
-	envAdditions := AdoptIsolatedEnvAdditions(existingEnv, opts.Env, dir, opts.NoIsolateDirs)
+	envAdditions := mergeEnvMaps(
+		AdoptIsolatedEnvAdditions(existingEnv, opts.Env, dir, opts.NoIsolateDirs),
+		BuildRunnerHookEnv(id, dir, opts.NoJobHooks),
+	)
 	if existingEnv != "" || len(envAdditions) > 0 {
 		merged := MergeDotEnv(existingEnv, envAdditions)
 		if writeErr := host.WriteFile(envPath, []byte(merged), 0o600); writeErr != nil {
@@ -1044,6 +1074,7 @@ func (m *RunnerManager) adoptOne(entry runnerHostEntry, opts AdoptOptions, dir s
 		RunnerDir:   dir,
 		HomeDir:     home,
 		SessionType: sessionType,
+		QoS:         qos,
 		ExtraPaths:  opts.ExtraPaths,
 		Env:         effectiveEnv,
 		LogPath:     filepath.Join(dir, "_diag", "aquarun-launchd.log"),
@@ -1052,7 +1083,7 @@ func (m *RunnerManager) adoptOne(entry runnerHostEntry, opts AdoptOptions, dir s
 		return abort(fmt.Errorf("write LaunchAgent plist: %w", writeErr))
 	}
 	newPlistWritten = true
-	changes = append(changes, RunnerChange{Kind: "plist", Action: "write", Target: plistPath, Summary: fmt.Sprintf("Wrote LaunchAgent plist (%s, Interactive)", sessionType)})
+	changes = append(changes, RunnerChange{Kind: "plist", Action: "write", Target: plistPath, Summary: fmt.Sprintf("Wrote LaunchAgent plist (%s, %s)", sessionType, runnerPlistQoSSummary(qos))})
 
 	record := RunnerRecord{
 		ID:                  id,
@@ -1060,6 +1091,7 @@ func (m *RunnerManager) adoptOne(entry runnerHostEntry, opts AdoptOptions, dir s
 		Mode:                mode,
 		User:                host.User(),
 		SessionType:         sessionType,
+		QoS:                 qos,
 		Label:               label,
 		Adopted:             true,
 		LegacyPlistBackup:   legacyBackupPrimary,
@@ -1068,6 +1100,8 @@ func (m *RunnerManager) adoptOne(entry runnerHostEntry, opts AdoptOptions, dir s
 		ExtraPaths:          cleanExtraPaths(opts.ExtraPaths),
 		Env:                 opts.Env,
 		NoIsolateDirs:       opts.NoIsolateDirs,
+		NoJobHooks:          opts.NoJobHooks,
+		MinFreeDiskGB:       minFreeGB,
 		CreatedAt:           m.now().UTC().Format(time.RFC3339),
 	}
 	if writeErr := WriteRunnerRecord(host, home, record); writeErr != nil {

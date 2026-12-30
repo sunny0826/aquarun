@@ -9,32 +9,6 @@ import (
 	"strings"
 )
 
-func redactURLCredentials(raw string) string {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return raw
-	}
-	if idx := strings.Index(trimmed, "://"); idx >= 0 {
-		rest := trimmed[idx+3:]
-		if at := strings.Index(rest, "@"); at >= 0 {
-			if slash := strings.Index(rest, "/"); slash < 0 || at < slash {
-				return trimmed[:idx+3] + "[REDACTED]@" + rest[at+1:]
-			}
-		}
-		return trimmed
-	}
-	if at := strings.Index(trimmed, "@"); at > 0 {
-		rest := trimmed[at+1:]
-		if colon := strings.Index(rest, ":"); colon > 0 {
-			userinfo := trimmed[:at]
-			if userinfo != "git" || strings.Contains(userinfo, ":") {
-				return "[REDACTED]@" + rest
-			}
-		}
-	}
-	return trimmed
-}
-
 func urlParseReason(err error) error {
 	var ue *url.Error
 	if errors.As(err, &ue) && ue.Err != nil {
@@ -164,12 +138,15 @@ func ResolveGitRemoteURL(dir, remoteName string) (string, error) {
 }
 
 type UpOptions struct {
-	URL, RemoteName, ID, Name, RunnerGroup, WorkFolder, Dir, SessionType, Version string
-	Labels, ExtraPaths                                                            []string
-	Env                                                                           map[string]string
-	TokenOptions                                                                  TokenOptions
-	Ephemeral, Replace, DisableUpdate, NoAdopt, NoConnect, NoIsolateDirs, DryRun  bool
-	WaitOnlineSec                                                                 int
+	URL, RemoteName, ID, Name, RunnerGroup, WorkFolder, Dir, SessionType, QoS, Version, NotifyCmd string
+	Labels, ExtraPaths                                                                            []string
+	Env                                                                                           map[string]string
+	TokenOptions                                                                                  TokenOptions
+	Ephemeral, Replace, DisableUpdate, NoAdopt, NoConnect, NoIsolateDirs, NoJobHooks, DryRun      bool
+	JobHooksExplicit                                                                              bool
+	MinFreeDiskGB                                                                                 int
+	KeepAwake, AquaWatchdog                                                                       *bool
+	WaitOnlineSec                                                                                 int
 }
 
 func (m *RunnerManager) cwd() (string, error) {
@@ -220,6 +197,12 @@ func (m *RunnerManager) Up(opts UpOptions) (RunnerReceipt, error) {
 	sessionType, err := normalizeRunnerSessionType(opts.SessionType)
 	if err != nil {
 		return failRunnerReceipt(rec, err, 2)
+	}
+	if _, qosErr := NormalizeRunnerQoS(opts.QoS); qosErr != nil {
+		return failRunnerReceipt(rec, qosErr, 2)
+	}
+	if opts.MinFreeDiskGB < 0 {
+		return failRunnerReceipt(rec, fmt.Errorf("invalid --min-free-disk-gb %d (expected >= 0)", opts.MinFreeDiskGB), 2)
 	}
 	explicitID := strings.TrimSpace(opts.ID)
 	if explicitID != "" {
@@ -288,10 +271,29 @@ func (m *RunnerManager) resolveUpTarget(opts UpOptions) (GitHubTarget, error) {
 func (m *RunnerManager) upExistingRunner(rec RunnerReceipt, matched RunnerView, target GitHubTarget, opts UpOptions) (RunnerReceipt, error) {
 	rec.RunnerID = matched.ID
 	rec.Status = matched.State
+	cfgChanged, subCfg, cfgErr := m.reconcileUpExistingConfig(matched, opts)
+	if cfgChanged {
+		mergeUpReceipt(&rec, subCfg, cfgErr)
+		if cfgErr != nil {
+			return rec, cfgErr
+		}
+		if !opts.DryRun && rec.Runner != nil {
+			matched = *rec.Runner
+		}
+	}
+	m.applyUpWatchdog(&rec, opts)
 	if isRunningState(matched.State) {
 		rec.Runner = &matched
 		rec.OK, rec.ExitCode = true, 0
-		rec.Summary = fmt.Sprintf("Runner %q is already running (%s); no action needed", matched.ID, matched.State)
+		if cfgChanged || len(rec.Changes) > 0 || len(rec.PlannedChanges) > 0 {
+			if opts.DryRun {
+				rec.Summary = fmt.Sprintf("dry-run: would update configuration for runner %q", matched.ID)
+			} else {
+				rec.Summary = fmt.Sprintf("Runner %q updated and running (%s)", matched.ID, matched.State)
+			}
+		} else {
+			rec.Summary = fmt.Sprintf("Runner %q is already running (%s); no action needed", matched.ID, matched.State)
+		}
 		if !opts.DryRun && opts.WaitOnlineSec > 0 {
 			m.waitForRemoteOnline(&rec, target, opts.WaitOnlineSec, opts.TokenOptions)
 		}
@@ -386,13 +388,15 @@ func (m *RunnerManager) upLegacyRunner(rec RunnerReceipt, target GitHubTarget, o
 		}
 	}
 	sub, err := m.Adopt(AdoptOptions{
-		Dir: item.Dir, ID: opts.ID, SessionType: opts.SessionType, Mode: item.Mode, User: item.User,
-		ExtraPaths: opts.ExtraPaths, Env: opts.Env, NoIsolateDirs: opts.NoIsolateDirs, DryRun: opts.DryRun,
+		Dir: item.Dir, ID: opts.ID, SessionType: opts.SessionType, QoS: opts.QoS, Mode: item.Mode, User: item.User,
+		ExtraPaths: opts.ExtraPaths, Env: opts.Env, NoIsolateDirs: opts.NoIsolateDirs,
+		NoJobHooks: opts.NoJobHooks, MinFreeDiskGB: opts.MinFreeDiskGB, DryRun: opts.DryRun,
 	})
 	mergeUpReceipt(&rec, sub, err)
 	if err != nil {
 		return rec, true, err
 	}
+	m.applyUpWatchdog(&rec, opts)
 	if opts.DryRun {
 		if rec.Summary == "" {
 			rec.Summary = fmt.Sprintf("dry-run: would adopt legacy runner at %s", item.Dir)
@@ -449,8 +453,10 @@ func (m *RunnerManager) upNewRunner(rec RunnerReceipt, host RunnerHost, target G
 	sub, err := m.Add(AddOptions{
 		ID: id, URL: target.URL, Name: opts.Name, Labels: opts.Labels,
 		RunnerGroup: opts.RunnerGroup, WorkFolder: opts.WorkFolder, Dir: opts.Dir,
-		SessionType: sessionType, Ephemeral: opts.Ephemeral, NoIsolateDirs: opts.NoIsolateDirs, Replace: opts.Replace,
-		DisableUpdate: opts.DisableUpdate, ExtraPaths: opts.ExtraPaths, Env: opts.Env,
+		SessionType: sessionType, QoS: opts.QoS, Ephemeral: opts.Ephemeral,
+		NoIsolateDirs: opts.NoIsolateDirs, NoJobHooks: opts.NoJobHooks, MinFreeDiskGB: opts.MinFreeDiskGB,
+		KeepAwake: opts.KeepAwake, AquaWatchdog: opts.AquaWatchdog, NotifyCmd: opts.NotifyCmd,
+		Replace: opts.Replace, DisableUpdate: opts.DisableUpdate, ExtraPaths: opts.ExtraPaths, Env: opts.Env,
 		TokenOptions: opts.TokenOptions, DryRun: opts.DryRun, Version: opts.Version,
 	})
 	mergeUpReceipt(&rec, sub, err)

@@ -2,6 +2,8 @@ package aquarun
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +13,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 )
 
@@ -21,11 +25,12 @@ const (
 	RunnerSessionAqua       = "Aqua"
 	RunnerSessionBackground = "Background"
 
-	RunnerStateRunningIdle = "running_idle"
-	RunnerStateRunningBusy = "running_busy"
-	RunnerStateStopped     = "stopped"
-	RunnerStatePendingAqua = "pending_aqua"
-	RunnerStateDegraded    = "degraded"
+	RunnerStateRunningIdle        = "running_idle"
+	RunnerStateRunningBusy        = "running_busy"
+	RunnerStateStopped            = "stopped"
+	RunnerStatePendingAqua        = "pending_aqua"
+	RunnerStatePausedScreenLocked = "paused_screen_locked"
+	RunnerStateDegraded           = "degraded"
 
 	RunnerLabelPrefix = "local.aquarun.runner."
 	RunnerEventLimit  = 200
@@ -256,6 +261,9 @@ type RunnerRecord struct {
 	Env                 map[string]string `json:"env,omitempty"`
 	Ephemeral           bool              `json:"ephemeral,omitempty"`
 	NoIsolateDirs       bool              `json:"no_isolate_dirs,omitempty"`
+	QoS                 string            `json:"qos,omitempty"`
+	NoJobHooks          bool              `json:"no_job_hooks,omitempty"`
+	MinFreeDiskGB       int               `json:"min_free_disk_gb,omitempty"`
 	CreatedAt           string            `json:"created_at"`
 }
 
@@ -390,6 +398,29 @@ func sanitizeRunnerEvent(ev RunnerEvent) RunnerEvent {
 	return ev
 }
 
+var runnerEventsMu sync.Mutex
+
+func lockRunnerEventsFile(path string) (func(), error) {
+	clean := filepath.Clean(path)
+	if abs, err := filepath.Abs(clean); err == nil {
+		clean = abs
+	}
+	sum := sha256.Sum256([]byte(clean))
+	lockPath := filepath.Join("/tmp", fmt.Sprintf("aquarun-events-%d-%s.lock", os.Getuid(), hex.EncodeToString(sum[:8])))
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return func() {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		_ = f.Close()
+	}, nil
+}
+
 func AppendRunnerEvent(path string, ev RunnerEvent) error {
 	if strings.TrimSpace(path) == "" {
 		return errors.New("runner event path must not be empty")
@@ -397,6 +428,11 @@ func AppendRunnerEvent(path string, ev RunnerEvent) error {
 	ev = sanitizeRunnerEvent(ev)
 	if strings.TrimSpace(ev.Time) == "" {
 		ev.Time = time.Now().UTC().Format(time.RFC3339)
+	}
+	runnerEventsMu.Lock()
+	defer runnerEventsMu.Unlock()
+	if unlock, lockErr := lockRunnerEventsFile(path); lockErr == nil {
+		defer unlock()
 	}
 	events, err := ReadRunnerEvents(path, 0)
 	if err != nil {
@@ -448,14 +484,7 @@ func AppendRunnerEvent(path string, ev RunnerEvent) error {
 	return nil
 }
 
-func ReadRunnerEvents(path string, limit int) ([]RunnerEvent, error) {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
-		return nil, err
-	}
+func ParseRunnerEvents(raw []byte) []RunnerEvent {
 	var events []RunnerEvent
 	for _, line := range strings.Split(string(raw), "\n") {
 		line = strings.TrimSpace(line)
@@ -468,10 +497,44 @@ func ReadRunnerEvents(path string, limit int) ([]RunnerEvent, error) {
 		}
 		events = append(events, ev)
 	}
+	return events
+}
+
+func ReadRunnerEvents(path string, limit int) ([]RunnerEvent, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	events := ParseRunnerEvents(raw)
 	if limit > 0 && len(events) > limit {
 		events = events[len(events)-limit:]
 	}
 	return events, nil
+}
+
+func MergeRunnerEvents(groups [][]RunnerEvent, limit int) []RunnerEvent {
+	seen := map[string]bool{}
+	var merged []RunnerEvent
+	for _, group := range groups {
+		for _, ev := range group {
+			key := ev.Time + "\x00" + ev.Actor + "\x00" + ev.Action + "\x00" + ev.RunnerID + "\x00" + ev.Status + "\x00" + ev.Message
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			merged = append(merged, ev)
+		}
+	}
+	sort.SliceStable(merged, func(i, j int) bool {
+		return merged[i].Time < merged[j].Time
+	})
+	if limit > 0 && len(merged) > limit {
+		merged = merged[len(merged)-limit:]
+	}
+	return merged
 }
 
 type RunnerAction struct {
@@ -490,71 +553,81 @@ type RunnerChange struct {
 }
 
 type RunnerView struct {
-	ID               string   `json:"id"`
-	Dir              string   `json:"dir"`
-	Mode             string   `json:"mode"`
-	User             string   `json:"user,omitempty"`
-	SessionType      string   `json:"session_type,omitempty"`
-	Label            string   `json:"label,omitempty"`
-	State            string   `json:"state"`
-	PID              int      `json:"pid,omitempty"`
-	WorkerPID        int      `json:"worker_pid,omitempty"`
-	Managed          bool     `json:"managed"`
-	Adopted          bool     `json:"adopted,omitempty"`
-	Ephemeral        bool     `json:"ephemeral,omitempty"`
-	IsolatedDirs     bool     `json:"isolated_dirs,omitempty"`
-	DirExists        bool     `json:"dir_exists"`
-	PlistExists      bool     `json:"plist_exists"`
-	AgentName        string   `json:"agent_name,omitempty"`
-	GitHubURL        string   `json:"github_url,omitempty"`
-	WorkFolder       string   `json:"work_folder,omitempty"`
-	InstalledVersion string   `json:"installed_version,omitempty"`
-	RemoteStatus     string   `json:"remote_status,omitempty"`
-	RemoteBusy       *bool    `json:"remote_busy,omitempty"`
-	RemoteLabels     []string `json:"remote_labels,omitempty"`
-	LastExitCode     int      `json:"last_exit_code,omitempty"`
-	DiskBytes        int64    `json:"disk_bytes,omitempty"`
-	Warnings         []string `json:"warnings,omitempty"`
+	ID                   string   `json:"id"`
+	Dir                  string   `json:"dir"`
+	Mode                 string   `json:"mode"`
+	User                 string   `json:"user,omitempty"`
+	SessionType          string   `json:"session_type,omitempty"`
+	QoS                  string   `json:"qos,omitempty"`
+	Label                string   `json:"label,omitempty"`
+	State                string   `json:"state"`
+	PID                  int      `json:"pid,omitempty"`
+	WorkerPID            int      `json:"worker_pid,omitempty"`
+	Managed              bool     `json:"managed"`
+	Adopted              bool     `json:"adopted,omitempty"`
+	Ephemeral            bool     `json:"ephemeral,omitempty"`
+	IsolatedDirs         bool     `json:"isolated_dirs,omitempty"`
+	JobHooks             bool     `json:"job_hooks,omitempty"`
+	MinFreeDiskGB        int      `json:"min_free_disk_gb,omitempty"`
+	KeepAwakeActive      bool     `json:"keep_awake_active,omitempty"`
+	WatchdogActive       bool     `json:"watchdog_active,omitempty"`
+	LastTransitionReason string   `json:"last_transition_reason,omitempty"`
+	LastTransitionAt     string   `json:"last_transition_at,omitempty"`
+	DirExists            bool     `json:"dir_exists"`
+	PlistExists          bool     `json:"plist_exists"`
+	AgentName            string   `json:"agent_name,omitempty"`
+	GitHubURL            string   `json:"github_url,omitempty"`
+	WorkFolder           string   `json:"work_folder,omitempty"`
+	InstalledVersion     string   `json:"installed_version,omitempty"`
+	RemoteStatus         string   `json:"remote_status,omitempty"`
+	RemoteBusy           *bool    `json:"remote_busy,omitempty"`
+	RemoteLabels         []string `json:"remote_labels,omitempty"`
+	LastExitCode         int      `json:"last_exit_code,omitempty"`
+	DiskBytes            int64    `json:"disk_bytes,omitempty"`
+	Warnings             []string `json:"warnings,omitempty"`
 
 	agentID string
 }
 
 type RunnerReceipt struct {
-	OK               bool               `json:"ok"`
-	Action           string             `json:"action"`
-	DryRun           bool               `json:"dry_run,omitempty"`
-	Mode             string             `json:"mode,omitempty"`
-	User             string             `json:"user,omitempty"`
-	UID              int                `json:"uid,omitempty"`
-	HomeDir          string             `json:"home_dir,omitempty"`
-	Actor            string             `json:"actor,omitempty"`
-	RunnerID         string             `json:"runner_id,omitempty"`
-	Status           string             `json:"status,omitempty"`
-	Code             string             `json:"code,omitempty"`
-	ExitCode         int                `json:"exit_code"`
-	Summary          string             `json:"summary,omitempty"`
-	Error            string             `json:"error,omitempty"`
-	Warnings         []string           `json:"warnings,omitempty"`
-	AquaReady        bool               `json:"aqua_ready,omitempty"`
-	AquaDetail       string             `json:"aqua_detail,omitempty"`
-	Target           *GitHubTarget      `json:"target,omitempty"`
-	Auth             *AuthReadiness     `json:"auth,omitempty"`
-	Changes          []RunnerChange     `json:"changes,omitempty"`
-	PlannedChanges   []RunnerChange     `json:"planned_changes,omitempty"`
-	NextActions      []RunnerAction     `json:"next_actions,omitempty"`
-	RollbackCommand  string             `json:"rollback_command,omitempty"`
-	InstalledVersion string             `json:"installed_version,omitempty"`
-	TargetVersion    string             `json:"target_version,omitempty"`
-	UpdateAvailable  *bool              `json:"update_available,omitempty"`
-	ReleasedBytes    int64              `json:"released_bytes,omitempty"`
-	Runner           *RunnerView        `json:"runner,omitempty"`
-	Runners          []RunnerView       `json:"runners,omitempty"`
-	Discovered       []DiscoveredRunner `json:"discovered,omitempty"`
-	Events           []RunnerEvent      `json:"events,omitempty"`
-	LogPath          string             `json:"log_path,omitempty"`
-	LogLines         []string           `json:"log_lines,omitempty"`
-	TokenSource      string             `json:"token_source,omitempty"`
-	WorkerPID        int                `json:"worker_pid,omitempty"`
+	OK                   bool               `json:"ok"`
+	Action               string             `json:"action"`
+	DryRun               bool               `json:"dry_run,omitempty"`
+	Mode                 string             `json:"mode,omitempty"`
+	User                 string             `json:"user,omitempty"`
+	UID                  int                `json:"uid,omitempty"`
+	HomeDir              string             `json:"home_dir,omitempty"`
+	Actor                string             `json:"actor,omitempty"`
+	RunnerID             string             `json:"runner_id,omitempty"`
+	Status               string             `json:"status,omitempty"`
+	Code                 string             `json:"code,omitempty"`
+	ExitCode             int                `json:"exit_code"`
+	Summary              string             `json:"summary,omitempty"`
+	Error                string             `json:"error,omitempty"`
+	Warnings             []string           `json:"warnings,omitempty"`
+	AquaReady            bool               `json:"aqua_ready,omitempty"`
+	AquaDetail           string             `json:"aqua_detail,omitempty"`
+	Target               *GitHubTarget      `json:"target,omitempty"`
+	Auth                 *AuthReadiness     `json:"auth,omitempty"`
+	Changes              []RunnerChange     `json:"changes,omitempty"`
+	PlannedChanges       []RunnerChange     `json:"planned_changes,omitempty"`
+	NextActions          []RunnerAction     `json:"next_actions,omitempty"`
+	RollbackCommand      string             `json:"rollback_command,omitempty"`
+	InstalledVersion     string             `json:"installed_version,omitempty"`
+	TargetVersion        string             `json:"target_version,omitempty"`
+	UpdateAvailable      *bool              `json:"update_available,omitempty"`
+	ReleasedBytes        int64              `json:"released_bytes,omitempty"`
+	Runner               *RunnerView        `json:"runner,omitempty"`
+	Runners              []RunnerView       `json:"runners,omitempty"`
+	Discovered           []DiscoveredRunner `json:"discovered,omitempty"`
+	Events               []RunnerEvent      `json:"events,omitempty"`
+	LogPath              string             `json:"log_path,omitempty"`
+	LogLines             []string           `json:"log_lines,omitempty"`
+	TokenSource          string             `json:"token_source,omitempty"`
+	WorkerPID            int                `json:"worker_pid,omitempty"`
+	KeepAwakeActive      *bool              `json:"keep_awake_active,omitempty"`
+	LastTransitionReason string             `json:"last_transition_reason,omitempty"`
+	Watchdog             *WatchdogStatus    `json:"watchdog,omitempty"`
 }
 
 func sortRunnerViews(views []RunnerView) {

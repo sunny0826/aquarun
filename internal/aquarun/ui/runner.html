@@ -99,7 +99,7 @@ main{max-width:1040px;margin:0 auto;padding:18px 20px 52px;gap:16px}
 <body>
 <header class="topbar"><div class="topbar-in fx">
   <div class="brand fx"><span class="logo">aquarun</span><h1>GitHub Runner</h1><div class="env-tags" id="env-meta"></div><span class="tag warn" id="readonly-tag" hidden>只读</span></div>
-  <div class="top-right fx"><div class="aqua-chip muted" id="aqua-chip"></div><div class="seg" id="summary-seg"></div><button class="btn" type="button" id="btn-refresh">刷新</button><label class="check-ctl"><input type="checkbox" id="auto-refresh" checked> 自动 <span id="refresh-sec" class="mono"></span></label></div>
+  <div class="top-right fx"><div class="aqua-chip muted" id="aqua-chip"></div><div class="aqua-chip muted" id="watchdog-chip" hidden></div><div class="seg" id="summary-seg"></div><button class="btn" type="button" id="btn-refresh">刷新</button><label class="check-ctl"><input type="checkbox" id="auto-refresh" checked> 自动 <span id="refresh-sec" class="mono"></span></label></div>
 </div></header>
 <main class="g1">
   <div class="banner err" id="auth-banner" hidden>会话已失效，请重新打开终端中的访问链接。</div>
@@ -212,13 +212,14 @@ function fmtRepo(raw) {
 function stMeta(s) {
   if (s === 'running_idle') return { cls: 'idle', text: '空闲', tag: 'ok' };
   if (s === 'running_busy') return { cls: 'busy', text: '执行中', tag: 'busy' };
+  if (s === 'paused_screen_locked') return { cls: 'pending', text: '锁屏暂停', tag: 'warn' };
   if (s === 'pending_aqua') return { cls: 'pending', text: '等待 Aqua', tag: 'warn' };
   if (s === 'degraded' || s === 'failed' || s === 'busy') return { cls: 'degraded', text: s === 'busy' ? '任务忙碌' : s === 'failed' ? '失败' : '异常', tag: 'err' };
   if (s === 'detached') return { cls: 'pending', text: '已解除托管', tag: 'warn' };
   return { cls: 'stopped', text: '已停止', tag: '' };
 }
-const ACT = { add: '新增', adopt: '接管', detach: '解除托管', start: '启动', stop: '停止', restart: '重启', remove: '移除', update: '升级', clean: '清理' };
-const ACTOR = { agent: 'Agent', cli: 'CLI', ui: 'UI' };
+const ACT = { add: '新增', adopt: '接管', detach: '解除托管', start: '启动', stop: '停止', restart: '重启', remove: '移除', update: '升级', clean: '清理', hook_start: '前置钩子', hook_complete: '后置清理', watchdog_pause: '锁屏摘流', watchdog_resume: '解锁恢复', watchdog_start: '看门狗启', watchdog_stop: '看门狗停' };
+const ACTOR = { agent: 'Agent', cli: 'CLI', ui: 'UI', hook: 'Hook', watchdog: 'WD' };
 const KIND = { confirm_user: ['待确认', 'warn'], user_auth: ['需要鉴权', 'warn'], user_gui: ['需要 Aqua 会话', 'warn'], agent_auto: ['可执行', 'ok'] };
 const modeLbl = v => v.mode === 'offscreen' ? `offscreen (${v.user || '?'})` : (v.mode || 'host');
 const kv = (k, node) => E('div', { class: 'kv-row' }, S('kv-k', k), E('div', { class: 'kv-val' }, node));
@@ -241,8 +242,15 @@ function render() {
   chip.appendChild(S('', 'Aqua ' + (ready ? '就绪' : conf ? '未连接' : '未知')));
   if (a.user) chip.appendChild(S('mono', a.user));
   if (!ready) chip.appendChild(B('复制连接命令', () => copyText(a.connect_command || 'aquarun connect --wait 0'), 'tiny'));
+  const wd = overview.watchdog, wc = $('#watchdog-chip'); clear(wc);
+  wc.hidden = !(wd && (wd.installed || wd.running));
+  if (!wc.hidden) {
+    wc.className = 'aqua-chip ' + (wd.running ? 'ok' : 'warn');
+    if (wd.last_transition_reason) wc.title = wd.last_transition_reason;
+    wc.append(E('span', { class: 'dot ' + (wd.running ? 'idle' : 'pending') }), S('', 'WD ' + (wd.running ? '运行' : '已停')), wd.keep_awake_active ? S('tag ok', '防休眠') : '');
+  }
   const s = overview.summary || {}, seg = $('#summary-seg'); clear(seg);
-  [['总数', s.total], ['空闲', s.running_idle], ['执行中', s.running_busy], ['待连接', s.pending_aqua], ['异常', s.degraded]].forEach(([k, v]) => seg.appendChild(E('span', { class: 'seg-item' }, E('span', { text: k }), E('b', { text: String(v || 0) }))));
+  [['总数', s.total], ['空闲', s.running_idle], ['执行中', s.running_busy], ['锁屏停', s.paused_screen_locked], ['待连', s.pending_aqua], ['异常', s.degraded]].forEach(([k, v]) => seg.appendChild(E('span', { class: 'seg-item' }, E('span', { text: k }), E('b', { text: String(v || 0) }))));
   const disc = overview.discovered || [];
   renderRunners(overview.runners || [], ro); renderDiscovered(disc, ro); renderDoctor(overview.doctor_checks || [], disc.length > 0); renderEvents(overview, disc.length > 0);
 }
@@ -253,10 +261,10 @@ function renderRunners(list, ro) {
     const info = stMeta(v.state), running = v.state === 'running_idle' || v.state === 'running_busy', repo = fmtRepo(v.github_url);
     box.appendChild(E('article', { class: 'row-item g1' },
       E('div', { class: 'row-top fx' },
-        E('div', { class: 'row-title fx' }, E('span', { class: 'dot ' + info.cls }), E('strong', { class: 'runner-id', text: v.id }), S('st-lbl ' + info.cls, info.text), S('tag mode', modeLbl(v)), S('tag ' + (v.session_type === 'Background' ? 'busy' : 'ok'), v.session_type || 'Aqua'), v.installed_version ? S('tag ver', fmtVer(v.installed_version)) : null, v.adopted ? S('tag warn', '已接管') : null, v.ephemeral ? S('tag', 'Ephemeral') : null),
-        E('div', { class: 'row-actions fx' }, B('启动', () => runAction(v.id, 'start', {}, '启动'), 'sm', ro || running), B('停止', () => runAction(v.id, 'stop', {}, '停止'), 'sm', ro || v.state === 'stopped' || v.state === 'pending_aqua'), B('重启', () => runAction(v.id, 'restart', {}, '重启'), 'sm', ro || !v.dir_exists), B('日志', () => openLogs(v.id, 0), 'sm'), B('解除托管', () => openDetachModal(v), 'sm danger', ro), B('复制命令', () => copyText('aquarun runner status ' + v.id), 'sm ghost'))
+        E('div', { class: 'row-title fx' }, E('span', { class: 'dot ' + info.cls }), E('strong', { class: 'runner-id', text: v.id }), S('st-lbl ' + info.cls, info.text), S('tag mode', modeLbl(v)), S('tag ' + (v.session_type === 'Background' ? 'busy' : 'ok'), v.session_type || 'Aqua'), v.qos && v.qos !== 'default' ? S('tag mono', 'qos:' + v.qos) : null, v.job_hooks ? S('tag ok', 'hooks') : null, v.installed_version ? S('tag ver', fmtVer(v.installed_version)) : null, v.adopted ? S('tag warn', '已接管') : null, v.ephemeral ? S('tag', 'Ephemeral') : null),
+        E('div', { class: 'row-actions fx' }, B('启动', () => runAction(v.id, 'start', {}, '启动'), 'sm', ro || running), B('停止', () => runAction(v.id, 'stop', {}, '停止'), 'sm', ro || v.state === 'stopped' || v.state === 'pending_aqua' || v.state === 'paused_screen_locked'), B('重启', () => runAction(v.id, 'restart', {}, '重启'), 'sm', ro || !v.dir_exists), B('日志', () => openLogs(v.id, 0), 'sm'), B('解除托管', () => openDetachModal(v), 'sm danger', ro), B('复制命令', () => copyText('aquarun runner status ' + v.id), 'sm ghost'))
       ),
-      E('div', { class: 'kv-grid g1' }, kv('仓库', S('mono', repo.text, repo.full)), kv('目录', pathView(v.dir, true)), kv('运行', E('div', { class: 'metrics fx' }, metric('Runner 名称', v.agent_name || '—'), metric('PID', v.pid ? String(v.pid) : '—'), v.worker_pid ? metric('Worker PID', String(v.worker_pid)) : null, metric('_work', fmtBytes(v.disk_bytes)), v.last_exit_code ? metric('退出码', String(v.last_exit_code)) : null))),
+      E('div', { class: 'kv-grid g1' }, kv('仓库', S('mono', repo.text, repo.full)), kv('目录', pathView(v.dir, true)), v.last_transition_reason ? kv('状态切换', S('', compactPaths(v.last_transition_reason), v.last_transition_reason)) : null, kv('运行', E('div', { class: 'metrics fx' }, metric('Runner 名称', v.agent_name || '—'), metric('PID', v.pid ? String(v.pid) : '—'), v.worker_pid ? metric('Worker PID', String(v.worker_pid)) : null, metric('_work', fmtBytes(v.disk_bytes)), v.last_exit_code ? metric('退出码', String(v.last_exit_code)) : null))),
       (v.warnings && v.warnings.length) ? E('ul', { class: 'warn-lines g1' }, v.warnings.map(w => E('li', { text: compactPaths(w), title: w }))) : null
     ));
   });
