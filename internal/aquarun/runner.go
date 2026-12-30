@@ -51,8 +51,44 @@ type RunOptions struct {
 	NoGUILock     bool
 }
 
+func sshControlArgsForHome(home, user, sshKey string) []string {
+	home = strings.TrimSpace(home)
+	user = strings.TrimSpace(user)
+	if home == "" || user == "" {
+		return nil
+	}
+	dir := filepath.Join(home, ".cache", "aquarun", "ssh")
+	sum := sha256.Sum256([]byte(user + "\x00" + ExpandHome(sshKey)))
+	sock := filepath.Join(dir, "cm-"+hex.EncodeToString(sum[:6])+".sock")
+	if len(sock) >= 96 {
+		return nil
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil
+	}
+	_ = os.Chmod(dir, 0o700)
+	return []string{
+		"-o", "ControlMaster=auto",
+		"-o", "ControlPersist=60",
+		"-o", "ControlPath=" + sock,
+	}
+}
+
+func sshControlArgs(user, sshKey string) []string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil
+	}
+	return sshControlArgsForHome(home, user, sshKey)
+}
+
 func sshRun(user, sshKey, remoteCmd string, stdin []byte) ([]byte, error) {
-	args := append(SSHBaseArgs(user, sshKey), remoteCmd)
+	base := SSHBaseArgs(user, sshKey)
+	ctrl := sshControlArgs(user, sshKey)
+	args := make([]string, 0, len(ctrl)+len(base)+1)
+	args = append(args, ctrl...)
+	args = append(args, base...)
+	args = append(args, remoteCmd)
 	cmd := exec.Command("ssh", args...)
 	if stdin != nil {
 		cmd.Stdin = bytes.NewReader(stdin)

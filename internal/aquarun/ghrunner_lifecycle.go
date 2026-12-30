@@ -437,19 +437,28 @@ func BuildRunnerRemoveCommand(id string) string {
 }
 
 func (m *RunnerManager) aquaNextAction(mode, user, id string) RunnerAction {
+	trimmedID := strings.TrimSpace(id)
 	if mode == RunnerModeOffscreen {
 		cmd := BuildConnectCommand(user, m.ConfigPath)
+		summary := fmt.Sprintf("Connect the offscreen Aqua desktop for %q (run 'aquarun connect')", user)
+		if trimmedID != "" {
+			summary = fmt.Sprintf("Connect the offscreen Aqua desktop for %q (run 'aquarun connect'), then start runner %q", user, trimmedID)
+		}
 		return RunnerAction{
 			ID:      "connect_aqua",
 			Kind:    "user_gui",
-			Summary: fmt.Sprintf("Connect the offscreen Aqua desktop for %q (run 'aquarun connect'), then start runner %q", user, id),
+			Summary: summary,
 			Command: cmd,
 		}
+	}
+	summary := fmt.Sprintf("Log into the macOS GUI session for %q so LaunchAgents can run", user)
+	if trimmedID != "" {
+		summary = fmt.Sprintf("Log into the macOS GUI session for %q so LaunchAgents can run, then run 'aquarun runner start --id %s'", user, FormatShellArg(trimmedID))
 	}
 	return RunnerAction{
 		ID:      "login_gui",
 		Kind:    "user_gui",
-		Summary: fmt.Sprintf("Log into the macOS GUI session for %q so LaunchAgents can run, then run 'aquarun runner start --id %s'", user, FormatShellArg(id)),
+		Summary: summary,
 	}
 }
 
@@ -1187,7 +1196,7 @@ func (m *RunnerManager) Add(opts AddOptions) (RunnerReceipt, error) {
 	changes = append(changes, RunnerChange{Kind: "descriptor", Action: "write", Target: descriptorPath, Summary: "Wrote thin runner descriptor (0600)"})
 
 	if bootstrapPlanned {
-		if err := host.LaunchctlBootstrap(plistPath); err != nil {
+		if err := bootstrapLaunchAgentWithRetry(host, label, plistPath, m.sleep); err != nil {
 			return abort(fmt.Errorf("bootstrap launch agent: %w", err))
 		}
 		changes = append(changes, RunnerChange{Kind: "launchd", Action: "start", Target: label, Summary: "Bootstrapped LaunchAgent"})
@@ -1542,7 +1551,7 @@ func (m *RunnerManager) startRunnerOn(id, mode, user string, dryRun bool) (Runne
 		}
 		change = RunnerChange{Kind: "launchd", Action: "kickstart", Target: label, Summary: "Kickstarted LaunchAgent"}
 	} else {
-		if err := loc.entry.host.LaunchctlBootstrap(plistPath); err != nil {
+		if err := bootstrapLaunchAgentWithRetry(loc.entry.host, label, plistPath, m.sleep); err != nil {
 			return m.failWithEvent(rec, err, 1)
 		}
 		change = RunnerChange{Kind: "launchd", Action: "start", Target: label, Summary: "Bootstrapped LaunchAgent"}
@@ -1784,11 +1793,14 @@ func (m *RunnerManager) restartRunnerOn(id, mode, user string, waitSec int, forc
 	}
 	changes = append(changes, RunnerChange{Kind: "plist", Action: "write", Target: plistPath, Summary: fmt.Sprintf("Re-rendered LaunchAgent plist (%s, %s)", sessionType, runnerPlistQoSSummary(qos))})
 
-	if status.Loaded || status.Running() {
-		if err := loc.entry.host.LaunchctlBootout(label, plistPath); err != nil {
-			return m.failWithEvent(rec, err, 1)
-		}
+	wasLoaded := status.Loaded || status.Running()
+	bootedOut, started, reErr := rebootstrapLaunchAgent(loc.entry.host, label, plistPath, wasLoaded, bootstrap, m.sleep)
+	if bootedOut {
 		changes = append(changes, RunnerChange{Kind: "launchd", Action: "stop", Target: label, Summary: "Booted out LaunchAgent"})
+	}
+	if reErr != nil {
+		rec.Changes = changes
+		return m.failWithEvent(rec, reErr, 1)
 	}
 	if !bootstrap {
 		rec.Changes = changes
@@ -1806,10 +1818,9 @@ func (m *RunnerManager) restartRunnerOn(id, mode, user string, waitSec int, forc
 		m.appendEvent(&rec, RunnerEvent{Action: "restart", RunnerID: id, Mode: loc.entry.mode, User: loc.entry.host.User(), Status: RunnerStatePendingAqua, Message: rec.Error})
 		return rec, errors.New(rec.Error)
 	}
-	if err := loc.entry.host.LaunchctlBootstrap(plistPath); err != nil {
-		return m.failWithEvent(rec, err, 1)
+	if started {
+		changes = append(changes, RunnerChange{Kind: "launchd", Action: "start", Target: label, Summary: "Bootstrapped LaunchAgent"})
 	}
-	changes = append(changes, RunnerChange{Kind: "launchd", Action: "start", Target: label, Summary: "Bootstrapped LaunchAgent"})
 	rec.Changes = changes
 	rec.RollbackCommand = "aquarun runner start --id " + FormatShellArg(id)
 	view := m.inspectRunner(loc.entry, loc.record, loc.home, loc.aquaReady, false)

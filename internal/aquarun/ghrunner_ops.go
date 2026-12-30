@@ -303,7 +303,7 @@ func (m *RunnerManager) updateRunnerOn(id, mode, user string, opts UpdateOptions
 		}
 		changes = append(changes, RunnerChange{Kind: "dir", Action: "create", Target: RunnerIsolatedRootDir(loc.record.Dir), Summary: "Ensured isolated tmp/cache directories (0700)"})
 	}
-	if err := loc.entry.host.LaunchctlBootout(label, plistPath); err != nil {
+	if _, _, err := rebootstrapLaunchAgent(loc.entry.host, label, plistPath, true, false, m.sleep); err != nil {
 		return m.failWithEvent(rec, err, 1)
 	}
 	changes = append(changes, RunnerChange{Kind: "launchd", Action: "stop", Target: label, Summary: "Booted out LaunchAgent"})
@@ -371,7 +371,7 @@ func (m *RunnerManager) updateRunnerOn(id, mode, user string, opts UpdateOptions
 		m.appendEvent(&rec, RunnerEvent{Action: "update", RunnerID: id, Mode: loc.entry.mode, User: loc.entry.host.User(), Status: RunnerStatePendingAqua, Message: rec.Error})
 		return rec, errors.New(rec.Error)
 	}
-	if err := loc.entry.host.LaunchctlBootstrap(plistPath); err != nil {
+	if err := bootstrapLaunchAgentWithRetry(loc.entry.host, label, plistPath, m.sleep); err != nil {
 		rec.Changes = changes
 		return m.failWithEvent(rec, err, 1)
 	}
@@ -924,10 +924,14 @@ func (m *RunnerManager) Doctor(_ ...DoctorOptions) (RunnerDoctorReport, error) {
 		host, err := m.hostForMode(RunnerModeOffscreen)
 		if err != nil {
 			add("Offscreen session", "WARN", fmt.Sprintf("offscreen host %s unavailable: %s", runnerDash(user), firstLine(err.Error())), "aquarun init --user "+FormatShellArg(user))
-		} else if ready, detail := host.AquaSessionReady(); ready {
-			add("Offscreen session", "PASS", fmt.Sprintf("user=%s SSH ok, %s", host.User(), detail), "")
 		} else {
-			add("Offscreen session", "WARN", fmt.Sprintf("user=%s SSH ok but Aqua session offline: %s", host.User(), firstLine(detail)), "aquarun connect --wait 0")
+			if ready, detail := host.AquaSessionReady(); ready {
+				add("Offscreen session", "PASS", fmt.Sprintf("user=%s SSH ok, %s", host.User(), detail), "")
+			} else {
+				add("Offscreen session", "WARN", fmt.Sprintf("user=%s SSH ok but Aqua session offline: %s", host.User(), firstLine(detail)), "aquarun connect --wait 0")
+			}
+			ssCheck := CheckOffscreenScreensaverHost(host)
+			add(ssCheck.Name, ssCheck.Status, ssCheck.Detail, ssCheck.Fix)
 		}
 	}
 
@@ -1084,47 +1088,69 @@ func (s RunnerStatusSummary) Compact() string {
 	return strings.Join(parts, ", ")
 }
 
+func addRunnerStateToSummary(summary *RunnerStatusSummary, state string) {
+	summary.Total++
+	switch state {
+	case RunnerStateRunningIdle:
+		summary.RunningIdle++
+	case RunnerStateRunningBusy:
+		summary.RunningBusy++
+	case RunnerStatePendingAqua:
+		summary.PendingAqua++
+	case RunnerStatePausedScreenLocked:
+		summary.PausedScreenLocked++
+	case RunnerStateDegraded:
+		summary.Degraded++
+	default:
+		summary.Stopped++
+	}
+}
+
 func quickLocalRunnerStatus(home string) (RunnerStatusSummary, bool) {
 	var summary RunnerStatusSummary
 	if strings.TrimSpace(home) == "" {
 		return summary, false
 	}
 	host := &localRunnerHost{user: CurrentUsername(), uid: os.Getuid(), home: home}
+	seenKeys := map[string]bool{}
 	paths, err := host.Glob(filepath.Join(RunnerDescriptorsDir(home), "*.json"))
-	if err != nil || len(paths) == 0 {
-		return summary, false
+	if err == nil && len(paths) > 0 {
+		aquaReady, _ := host.AquaSessionReady()
+		mgr := &RunnerManager{GOOS: runtime.GOOS}
+		entry := runnerHostEntry{mode: RunnerModeHost, host: host}
+		for _, path := range paths {
+			id := strings.TrimSuffix(filepath.Base(path), ".json")
+			if err := ValidateRunnerID(id); err != nil {
+				continue
+			}
+			record, readErr := ReadRunnerRecord(host, home, id)
+			if readErr != nil {
+				continue
+			}
+			record.Mode = RunnerModeHost
+			if strings.TrimSpace(record.User) == "" {
+				record.User = host.User()
+			}
+			view := mgr.inspectRunner(entry, record, home, aquaReady, false)
+			seenKeys[WatchdogRunnerKey(RunnerModeHost, record.User, id)] = true
+			addRunnerStateToSummary(&summary, view.State)
+		}
 	}
-	aquaReady, _ := host.AquaSessionReady()
-	mgr := &RunnerManager{GOOS: runtime.GOOS}
-	entry := runnerHostEntry{mode: RunnerModeHost, host: host}
-	for _, path := range paths {
-		id := strings.TrimSuffix(filepath.Base(path), ".json")
-		if err := ValidateRunnerID(id); err != nil {
-			continue
-		}
-		record, readErr := ReadRunnerRecord(host, home, id)
-		if readErr != nil {
-			continue
-		}
-		record.Mode = RunnerModeHost
-		if strings.TrimSpace(record.User) == "" {
-			record.User = host.User()
-		}
-		view := mgr.inspectRunner(entry, record, home, aquaReady, false)
-		summary.Total++
-		switch view.State {
-		case RunnerStateRunningIdle:
-			summary.RunningIdle++
-		case RunnerStateRunningBusy:
-			summary.RunningBusy++
-		case RunnerStatePendingAqua:
-			summary.PendingAqua++
-		case RunnerStatePausedScreenLocked:
-			summary.PausedScreenLocked++
-		case RunnerStateDegraded:
-			summary.Degraded++
-		default:
-			summary.Stopped++
+	if wdState, wdErr := ReadWatchdogState(WatchdogStatePath(home)); wdErr == nil && len(wdState.Runners) > 0 {
+		for key, rs := range wdState.Runners {
+			if seenKeys[key] {
+				continue
+			}
+			normKey := WatchdogRunnerKey(rs.Mode, rs.User, rs.ID)
+			if seenKeys[normKey] {
+				continue
+			}
+			seenKeys[normKey] = true
+			state := rs.State
+			if rs.PausedScreenLocked {
+				state = RunnerStatePausedScreenLocked
+			}
+			addRunnerStateToSummary(&summary, state)
 		}
 	}
 	return summary, summary.Total > 0

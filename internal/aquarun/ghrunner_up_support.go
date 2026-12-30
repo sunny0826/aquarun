@@ -447,14 +447,16 @@ func (m *RunnerManager) reconcileUpExistingConfig(matched RunnerView, opts UpOpt
 	changes = append(changes, RunnerChange{Kind: "plist", Action: "write", Target: plistPath, Summary: fmt.Sprintf("Re-rendered LaunchAgent plist (%s, %s)", sessionType, runnerPlistQoSSummary(targetQoS))})
 	status, _ := loc.entry.host.LaunchctlPrint(label)
 	if status.Loaded || status.Running() {
-		if err := loc.entry.host.LaunchctlBootout(label, plistPath); err != nil {
+		shouldStart := sessionType == RunnerSessionBackground || loc.aquaReady
+		bootedOut, started, err := rebootstrapLaunchAgent(loc.entry.host, label, plistPath, true, shouldStart, m.sleep)
+		if bootedOut {
+			changes = append(changes, RunnerChange{Kind: "launchd", Action: "stop", Target: label, Summary: "Booted out LaunchAgent to apply updated config"})
+		}
+		if err != nil {
+			rec.Changes = changes
 			return true, rec, err
 		}
-		changes = append(changes, RunnerChange{Kind: "launchd", Action: "stop", Target: label, Summary: "Booted out LaunchAgent to apply updated config"})
-		if sessionType == RunnerSessionBackground || loc.aquaReady {
-			if err := loc.entry.host.LaunchctlBootstrap(plistPath); err != nil {
-				return true, rec, err
-			}
+		if started {
 			changes = append(changes, RunnerChange{Kind: "launchd", Action: "start", Target: label, Summary: "Bootstrapped updated LaunchAgent"})
 		}
 	}

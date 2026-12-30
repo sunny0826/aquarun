@@ -129,10 +129,8 @@ func (m *RunnerManager) WatchdogStart(opts WatchdogOptions) (RunnerReceipt, erro
 	}
 	changes = append(changes, RunnerChange{Kind: "plist", Action: "write", Target: plistPath, Summary: fmt.Sprintf("Wrote watchdog LaunchAgent plist (keep_awake=%t, aqua_watchdog=%t)", keepAwake, aquaWatchdog)})
 
-	if existingStatus.Loaded || existingStatus.Running() {
-		_ = host.LaunchctlBootout(WatchdogLabel, plistPath)
-	}
-	if err := host.LaunchctlBootstrap(plistPath); err != nil {
+	wasLoaded := existingStatus.Loaded || existingStatus.Running()
+	if _, _, err := rebootstrapLaunchAgent(host, WatchdogLabel, plistPath, wasLoaded, true, m.sleep); err != nil {
 		rec.Changes = changes
 		return m.failWithEvent(rec, fmt.Errorf("bootstrap watchdog LaunchAgent: %w", err), 1)
 	}

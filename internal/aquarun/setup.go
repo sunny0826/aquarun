@@ -192,6 +192,7 @@ func RunInit(argv []string) int {
 		}
 	}
 	fmt.Printf("[3/6] Passwordless loopback SSH ready (%s@127.0.0.1)\n", user)
+	_ = EnsureOffscreenScreensaverDisabled(user, sshKey)
 
 	cfg := existing
 	cfg.User = user
@@ -344,6 +345,8 @@ func connectVirtualDesktopTo(user, sshKey string, port, waitSeconds int, force b
 			return 1
 		}
 	}
+
+	_ = EnsureOffscreenScreensaverDisabled(user, sshKey)
 
 	vncURL := fmt.Sprintf("vnc://127.0.0.1:%d", port)
 	fmt.Fprintf(out, "[aquarun] Opening %s ...\n", vncURL)

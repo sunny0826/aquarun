@@ -404,6 +404,9 @@ func RunNonInteractiveInit(opts nonInteractiveInitOptions) int {
 	if planIn.UserExists && planIn.RemoteLoginOn {
 		if _, err := sshRun(opts.User, opts.SSHKey, "true", nil); err == nil {
 			planIn.PasswordlessSSHOK = true
+			if EnsureOffscreenScreensaverDisabled(opts.User, opts.SSHKey) {
+				report.AutoCompleted = append(report.AutoCompleted, InitAutoStep{Step: "offscreen_screensaver", Status: "disabled", Detail: opts.User + " idleTime=0"})
+			}
 		}
 	}
 	if !opts.SkipXCUITest {

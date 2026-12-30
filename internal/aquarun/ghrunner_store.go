@@ -2,8 +2,6 @@ package aquarun
 
 import (
 	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -405,9 +403,11 @@ func lockRunnerEventsFile(path string) (func(), error) {
 	if abs, err := filepath.Abs(clean); err == nil {
 		clean = abs
 	}
-	sum := sha256.Sum256([]byte(clean))
-	lockPath := filepath.Join("/tmp", fmt.Sprintf("aquarun-events-%d-%s.lock", os.Getuid(), hex.EncodeToString(sum[:8])))
-	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	dir := filepath.Dir(clean)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	f, err := os.Open(dir)
 	if err != nil {
 		return nil, err
 	}
