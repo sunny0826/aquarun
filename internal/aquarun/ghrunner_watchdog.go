@@ -43,6 +43,7 @@ type WatchdogRunnerState struct {
 	PausedScreenLocked   bool   `json:"paused_screen_locked,omitempty"`
 	PendingAquaResume    bool   `json:"pending_aqua_resume,omitempty"`
 	ManualStopped        bool   `json:"manual_stopped,omitempty"`
+	ExplicitManualStop   bool   `json:"explicit_manual_stop,omitempty"`
 	PendingDrain         bool   `json:"pending_drain,omitempty"`
 	NotifiedLocked       bool   `json:"notified_locked,omitempty"`
 	LastTransitionReason string `json:"last_transition_reason,omitempty"`

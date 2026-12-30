@@ -258,10 +258,19 @@ func (e *WatchdogEngine) Step() error {
 			rs.PausedScreenLocked = false
 			rs.PendingAquaResume = false
 			rs.ManualStopped = false
+			rs.ExplicitManualStop = false
 			rs.PendingDrain = false
 			rs.NotifiedLocked = false
 			e.state.Runners[key] = rs
 			continue
+		}
+
+		if !v.ManualStopped && rs.ExplicitManualStop {
+			rs.ExplicitManualStop = false
+			rs.ManualStopped = false
+			if !isRunningState(v.State) && v.State != RunnerStateDegraded {
+				rs.PendingAquaResume = true
+			}
 		}
 
 		ready, detail := probe(v.Mode, v.User)
@@ -270,6 +279,7 @@ func (e *WatchdogEngine) Step() error {
 			case v.State == RunnerStateRunningBusy:
 				rs.State = RunnerStateRunningBusy
 				rs.ManualStopped = false
+				rs.ExplicitManualStop = false
 				if !rs.PendingDrain {
 					rs.PendingDrain = true
 					rs.LastTransitionReason = "screen locked while job busy; draining before pause"
@@ -280,6 +290,7 @@ func (e *WatchdogEngine) Step() error {
 				}
 			case v.State == RunnerStateRunningIdle || (rs.PendingDrain && isRunningState(v.State)):
 				rs.ManualStopped = false
+				rs.ExplicitManualStop = false
 				if stopFn != nil {
 					rec, stopErr := stopFn(v.ID, v.Mode, v.User)
 					if errors.Is(stopErr, ErrRunnerBusy) || rec.Code == "runner_busy" {
@@ -314,6 +325,7 @@ func (e *WatchdogEngine) Step() error {
 				rs.PendingDrain = false
 			case v.ManualStopped:
 				rs.ManualStopped = true
+				rs.ExplicitManualStop = true
 				rs.PendingAquaResume = false
 				rs.PausedScreenLocked = false
 				rs.PendingDrain = false
@@ -354,6 +366,7 @@ func (e *WatchdogEngine) Step() error {
 
 		if isRunningState(v.State) {
 			rs.ManualStopped = false
+			rs.ExplicitManualStop = false
 			rs.PausedScreenLocked = false
 			rs.PendingAquaResume = false
 			if rs.PendingDrain || rs.NotifiedLocked {
@@ -380,6 +393,7 @@ func (e *WatchdogEngine) Step() error {
 
 		if v.ManualStopped {
 			rs.ManualStopped = true
+			rs.ExplicitManualStop = true
 			rs.PausedScreenLocked = false
 			rs.PendingAquaResume = false
 			rs.PendingDrain = false
@@ -396,6 +410,7 @@ func (e *WatchdogEngine) Step() error {
 					rs.PausedScreenLocked = false
 					rs.PendingAquaResume = false
 					rs.ManualStopped = false
+					rs.ExplicitManualStop = false
 					rs.PendingDrain = false
 					rs.NotifiedLocked = false
 					rs.State = RunnerStateRunningIdle

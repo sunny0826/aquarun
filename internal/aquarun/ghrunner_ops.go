@@ -355,7 +355,10 @@ func (m *RunnerManager) updateRunnerOn(id, mode, user string, opts UpdateOptions
 		return m.failWithEvent(rec, fmt.Errorf("write LaunchAgent plist: %w", err), 1)
 	}
 	changes = append(changes, RunnerChange{Kind: "plist", Action: "write", Target: plistPath, Summary: fmt.Sprintf("Re-rendered LaunchAgent plist (%s, %s)", sessionType, runnerPlistQoSSummary(qos))})
-	m.setRunnerManualStopped(&loc, false, &rec)
+	if err := m.setRunnerManualStopped(&loc, false); err != nil {
+		rec.Changes = changes
+		return m.failWithEvent(rec, err, 1)
+	}
 
 	bootstrap := sessionType == RunnerSessionBackground || loc.aquaReady
 	if !bootstrap {

@@ -376,3 +376,123 @@ func TestShiftLeftConnectAppliesScreensaverHygieneWhenAlreadyUnlocked(t *testing
 		t.Fatalf("already-connected path did not disable offscreen screensaver: %v", err)
 	}
 }
+
+func TestShiftLeftExplicitStartWhileLockedResumesOnUnlock(t *testing.T) {
+	for _, mode := range []string{RunnerModeHost, RunnerModeOffscreen} {
+		t.Run(mode, func(t *testing.T) {
+			home := t.TempDir()
+			user := "owner"
+			uid := 501
+			if mode == RunnerModeOffscreen {
+				user = "e2e"
+				uid = 502
+			}
+			h := newFakeHost(mode, user, uid, home)
+			local := h
+			hosts := map[string]*fakeRunnerHost{mode: h}
+			if mode == RunnerModeOffscreen {
+				local = newFakeHost(RunnerModeHost, "owner", 501, t.TempDir())
+				hosts[RunnerModeHost] = local
+			}
+			m, _ := newFakeManager(t, hosts, nil)
+			m.FlagMode = mode
+			if mode == RunnerModeOffscreen {
+				m.FlagUser = user
+			}
+			m.WatchdogHost = local
+			m.WatchdogStatePath = WatchdogStatePath(local.home)
+			m.Sleep = func(time.Duration) {}
+
+			seedFakeRunner(t, h, home, RunnerRecord{
+				ID:          "demo",
+				Dir:         RunnerInstallDir(home, "demo"),
+				Mode:        mode,
+				User:        user,
+				SessionType: RunnerSessionAqua,
+				NoJobHooks:  true,
+			}, seedRunnerOptions{
+				createDir:   true,
+				createPlist: true,
+				launchd:     &LaunchdStatus{Loaded: true, PID: 33, State: "running"},
+			})
+
+			e := &WatchdogEngine{
+				Manager:      m,
+				StatePath:    m.WatchdogStatePath,
+				EventsPath:   m.EventsPath,
+				KeepAwake:    &fakeKeepAwake{},
+				AquaWatchdog: true,
+				NotifyFn:     func(RunnerView, string, string) error { return nil },
+			}
+			_ = e.Step()
+			if r, err := m.Stop("demo", false, 0, false, false); err != nil || !r.OK {
+				t.Fatalf("Stop failed: err=%v rec=%+v", err, r)
+			}
+			h.aquaReady = false
+			h.aquaDetail = "locked"
+			_ = e.Step()
+
+			r, err := m.Start("demo", false, false)
+			if err == nil || r.Status != RunnerStatePendingAqua {
+				t.Fatalf("expected pending_aqua Start while locked, got err=%v rec=%+v", err, r)
+			}
+			_ = e.Step()
+			if len(h.bootstrapped)+len(h.kickstarts) != 0 {
+				t.Fatal("must not start while locked")
+			}
+
+			h.aquaReady = true
+			_ = e.Step()
+			if len(h.bootstrapped)+len(h.kickstarts) != 1 {
+				t.Fatalf("explicit Start while locked must resume on unlock: starts=%d", len(h.bootstrapped)+len(h.kickstarts))
+			}
+		})
+	}
+}
+
+func TestShiftLeftStopFailsClosedWhenDescriptorWriteDenied(t *testing.T) {
+	home := t.TempDir()
+	h := newFakeHost(RunnerModeHost, "owner", 501, home)
+	m, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeHost: h}, nil)
+	m.FlagMode = RunnerModeHost
+	m.WatchdogHost = h
+	m.WatchdogStatePath = WatchdogStatePath(home)
+	m.Sleep = func(time.Duration) {}
+
+	seedFakeRunner(t, h, home, RunnerRecord{
+		ID:          "demo",
+		Dir:         RunnerInstallDir(home, "demo"),
+		Mode:        RunnerModeHost,
+		User:        "owner",
+		SessionType: RunnerSessionAqua,
+		NoJobHooks:  true,
+	}, seedRunnerOptions{
+		createDir:   true,
+		createPlist: true,
+		launchd:     &LaunchdStatus{Loaded: true, PID: 33, State: "running"},
+	})
+	h.writeErrs[RunnerDescriptorPath(home, "demo")] = os.ErrPermission
+
+	rec, err := m.Stop("demo", false, 0, false, false)
+	if err == nil || rec.OK {
+		t.Fatalf("Stop must fail closed when manual_stopped persistence fails: err=%v rec=%+v", err, rec)
+	}
+	if len(rec.Changes) == 0 || rec.Changes[0].Kind != "launchd" {
+		t.Fatalf("failed Stop receipt must retain applied launchd stop change: %+v", rec.Changes)
+	}
+	events, _ := ReadRunnerEvents(m.EventsPath, 0)
+	foundFailed := false
+	for _, ev := range events {
+		if ev.Action == "stop" && ev.Status == "failed" && len(ev.Changes) > 0 {
+			foundFailed = true
+		}
+	}
+	if !foundFailed {
+		t.Fatalf("expected failed stop audit event with applied changes, got %+v", events)
+	}
+
+	alreadyRec, alreadyErr := m.Stop("demo", false, 0, false, false)
+	if alreadyErr == nil || alreadyRec.OK {
+		t.Fatalf("already-stopped Stop must also fail closed when descriptor write fails: err=%v rec=%+v", alreadyErr, alreadyRec)
+	}
+}
