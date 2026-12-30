@@ -387,7 +387,7 @@ func cleanRunnerLabels(raw []string) []string {
 	return out
 }
 
-func buildRunnerAddCommand(target GitHubTarget, id, name string, labels []string, sessionType, qos string, ephemeral, noJobHooks bool) string {
+func buildRunnerAddCommand(target GitHubTarget, id, name string, labels []string, sessionType, qos string, opts PlanOptions) string {
 	parts := []string{
 		"aquarun", "runner", "add",
 		"--url", FormatShellArg(target.URL),
@@ -403,11 +403,31 @@ func buildRunnerAddCommand(target GitHubTarget, id, name string, labels []string
 	if normQoS := normalizeRunnerQoSValue(qos); normQoS != RunnerQoSDefault {
 		parts = append(parts, "--qos", normQoS)
 	}
-	if ephemeral {
+	if opts.Ephemeral {
 		parts = append(parts, "--ephemeral")
 	}
-	if noJobHooks {
+	if opts.NoJobHooks {
 		parts = append(parts, "--no-job-hooks")
+	}
+	if opts.MinFreeDiskGB > 0 {
+		parts = append(parts, "--min-free-disk-gb", fmt.Sprintf("%d", opts.MinFreeDiskGB))
+	}
+	if opts.KeepAwake != nil {
+		if *opts.KeepAwake {
+			parts = append(parts, "--keep-awake")
+		} else {
+			parts = append(parts, "--no-keep-awake")
+		}
+	}
+	if opts.AquaWatchdog != nil {
+		if *opts.AquaWatchdog {
+			parts = append(parts, "--aqua-watchdog")
+		} else {
+			parts = append(parts, "--no-aqua-watchdog")
+		}
+	}
+	if cmd := strings.TrimSpace(opts.NotifyCmd); cmd != "" {
+		parts = append(parts, "--notify-cmd", FormatShellArg(cmd))
 	}
 	return strings.Join(parts, " ")
 }
@@ -864,7 +884,7 @@ func (m *RunnerManager) Plan(opts PlanOptions) (RunnerReceipt, error) {
 		ID:      "runner_add",
 		Kind:    "agent_auto",
 		Summary: fmt.Sprintf("Add and register runner %q with %s", id, target.URL),
-		Command: buildRunnerAddCommand(target, id, name, labels, sessionType, qos, opts.Ephemeral, opts.NoJobHooks),
+		Command: buildRunnerAddCommand(target, id, name, labels, sessionType, qos, opts),
 		URL:     target.NewRunnerWebURL(),
 	})
 	rec.OK = true

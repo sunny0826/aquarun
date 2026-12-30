@@ -7,6 +7,32 @@ import (
 	"time"
 )
 
+func redactURLCredentials(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return raw
+	}
+	if idx := strings.Index(trimmed, "://"); idx >= 0 {
+		rest := trimmed[idx+3:]
+		if at := strings.Index(rest, "@"); at >= 0 {
+			if slash := strings.Index(rest, "/"); slash < 0 || at < slash {
+				return trimmed[:idx+3] + "[REDACTED]@" + rest[at+1:]
+			}
+		}
+		return trimmed
+	}
+	if at := strings.Index(trimmed, "@"); at > 0 {
+		rest := trimmed[at+1:]
+		if colon := strings.Index(rest, ":"); colon > 0 {
+			userinfo := trimmed[:at]
+			if userinfo != "git" || strings.Contains(userinfo, ":") {
+				return "[REDACTED]@" + rest
+			}
+		}
+	}
+	return trimmed
+}
+
 type upResolveError struct{ error }
 
 func (e upResolveError) Unwrap() error { return e.error }
@@ -271,12 +297,33 @@ func mergeUpReceipt(rec *RunnerReceipt, sub RunnerReceipt, err error) {
 	rec.Action = "up"
 }
 
+func (m *RunnerManager) applyUpWatchdog(rec *RunnerReceipt, opts UpOptions) {
+	if opts.KeepAwake == nil && opts.AquaWatchdog == nil && strings.TrimSpace(opts.NotifyCmd) == "" {
+		return
+	}
+	wdRec, wdErr := m.WatchdogStart(WatchdogOptions{
+		KeepAwake:    opts.KeepAwake,
+		AquaWatchdog: opts.AquaWatchdog,
+		NotifyCmd:    opts.NotifyCmd,
+		DryRun:       opts.DryRun,
+	})
+	if wdErr != nil {
+		rec.Warnings = append(rec.Warnings, fmt.Sprintf("watchdog: %s", firstLine(wdErr.Error())))
+		return
+	}
+	rec.Changes = append(rec.Changes, wdRec.Changes...)
+	rec.PlannedChanges = append(rec.PlannedChanges, wdRec.PlannedChanges...)
+	rec.Watchdog = wdRec.Watchdog
+	rec.KeepAwakeActive = wdRec.KeepAwakeActive
+}
+
 func (m *RunnerManager) reconcileUpExistingConfig(matched RunnerView, opts UpOptions) (bool, RunnerReceipt, error) {
 	rec := RunnerReceipt{Action: "up", DryRun: opts.DryRun, Actor: m.actor(), RunnerID: matched.ID}
 	wantQoSExplicit := strings.TrimSpace(opts.QoS) != ""
 	wantMinGBExplicit := opts.MinFreeDiskGB > 0
 	watchdogRequested := opts.KeepAwake != nil || opts.AquaWatchdog != nil || strings.TrimSpace(opts.NotifyCmd) != ""
-	if !wantQoSExplicit && !opts.JobHooksExplicit && !wantMinGBExplicit && !watchdogRequested {
+	stopped := !isRunningState(matched.State)
+	if !stopped && !wantQoSExplicit && !opts.JobHooksExplicit && !wantMinGBExplicit && !watchdogRequested {
 		return false, rec, nil
 	}
 	loc, warnings, err := m.locateRunnerOn(matched.ID, matched.Mode, matched.User)

@@ -334,3 +334,106 @@ func TestWatchdogObservabilityInStatusPlanDoctorAndUI(t *testing.T) {
 		t.Fatal("WatchdogStop must remove watchdog plist")
 	}
 }
+
+func TestWatchdogPreservesPausedStateAcrossTransientScanFailure(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "watchdog-state.json")
+	eventsPath := filepath.Join(t.TempDir(), "events.jsonl")
+	ka := &fakeKeepAwake{}
+
+	aquaUnlocked := false
+	sshDrop := false
+	aquaState := RunnerStateRunningIdle
+	stops := 0
+	starts := 0
+
+	engine := &WatchdogEngine{
+		Interval:         30 * time.Second,
+		KeepAwakeEnabled: true,
+		AquaWatchdog:     true,
+		StatePath:        statePath,
+		EventsPath:       eventsPath,
+		KeepAwake:        ka,
+		ScanRunnersFn: func() ([]RunnerView, []string, error) {
+			if sshDrop {
+				return nil, []string{"offscreen mode unavailable: ssh timeout"}, nil
+			}
+			return []RunnerView{
+				{ID: "gui-slot", Mode: RunnerModeOffscreen, User: "e2e", SessionType: RunnerSessionAqua, State: aquaState},
+			}, nil, nil
+		},
+		AquaProbeFn: func(mode, user string) (bool, string) {
+			if aquaUnlocked {
+				return true, "unlocked"
+			}
+			return false, "locked"
+		},
+		StopRunnerFn: func(id, mode, user string) (RunnerReceipt, error) {
+			stops++
+			aquaState = RunnerStateStopped
+			return RunnerReceipt{OK: true, Status: RunnerStateStopped}, nil
+		},
+		StartRunnerFn: func(id, mode, user string) (RunnerReceipt, error) {
+			starts++
+			aquaState = RunnerStateRunningIdle
+			return RunnerReceipt{OK: true, Status: RunnerStateRunningIdle}, nil
+		},
+		NotifyFn: func(RunnerView, string, string) error { return nil },
+	}
+
+	_ = engine.Step()
+	if stops != 1 {
+		t.Fatalf("expected 1 pause stop, got %d", stops)
+	}
+
+	sshDrop = true
+	_ = engine.Step()
+	key := WatchdogRunnerKey(RunnerModeOffscreen, "e2e", "gui-slot")
+	if !engine.State().Runners[key].PausedScreenLocked || !ka.Active() {
+		t.Fatalf("transient ssh warning must preserve paused state and keep_awake: state=%+v ka=%+v", engine.State(), ka)
+	}
+
+	sshDrop = false
+	aquaUnlocked = true
+	_ = engine.Step()
+	if starts != 1 || aquaState != RunnerStateRunningIdle {
+		t.Fatalf("runner must still auto-resume after transient ssh recovery: starts=%d state=%s", starts, aquaState)
+	}
+}
+
+func TestPlanRunnerAddCommandPreservesV04Flags(t *testing.T) {
+	home := "/Users/e2e"
+	host := newFakeHost(RunnerModeOffscreen, "e2e", 502, home)
+	localHost := newFakeHost(RunnerModeHost, "xd", 501, "/Users/xd")
+	mgr, _ := newFakeManager(t, map[string]*fakeRunnerHost{
+		RunnerModeOffscreen: host,
+		RunnerModeHost:      localHost,
+	}, nil)
+	mgr.FlagMode = RunnerModeOffscreen
+	mgr.FlagUser = "e2e"
+	mgr.WatchdogHost = localHost
+
+	keepTrue := true
+	wdTrue := true
+	rec, err := mgr.Plan(PlanOptions{
+		URL:           "https://github.com/acme/demo",
+		QoS:           RunnerQoSUtility,
+		MinFreeDiskGB: 45,
+		KeepAwake:     &keepTrue,
+		AquaWatchdog:  &wdTrue,
+		NotifyCmd:     "echo locked",
+	})
+	if err != nil || !rec.OK {
+		t.Fatalf("plan failed: err=%v rec=%+v", err, rec)
+	}
+	var addCmd string
+	for _, a := range rec.NextActions {
+		if a.ID == "runner_add" {
+			addCmd = a.Command
+		}
+	}
+	for _, want := range []string{"--qos utility", "--min-free-disk-gb 45", "--keep-awake", "--aqua-watchdog", "--notify-cmd"} {
+		if !strings.Contains(addCmd, want) {
+			t.Fatalf("plan runner_add command missing %q: %s", want, addCmd)
+		}
+	}
+}

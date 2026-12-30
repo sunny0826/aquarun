@@ -2,12 +2,14 @@ package aquarun
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -95,17 +97,18 @@ func TestContractRunnerJobHooksSafety(t *testing.T) {
 			{PID: 900, PPID: 1, UID: 501, Command: runnerDir + "/_work/tool", EnvText: "AQUARUN_JOB_TAG=inferyard-123"},
 			{PID: 501, PPID: 1, UID: 502, Command: runnerDir + "/_work/repo/inferyardd --serve"},
 			{PID: 502, PPID: 1, UID: 502, Command: "/Users/e2e/.cache/llama-server --port 8080", EnvText: "PATH=/usr/bin AQUARUN_JOB_TAG=inferyard-123"},
-			{PID: 503, PPID: 1, UID: 502, Command: "/tmp/orphan-daemon", EnvText: "GITHUB_RUN_ID=9988"},
+			{PID: 503, PPID: 1, UID: 502, Command: "/tmp/matrix-sibling-job", EnvText: "GITHUB_RUN_ID=9988 AQUARUN_RUNNER_ID=other AQUARUN_JOB_TAG=other-456"},
 			{PID: 504, PPID: 1, UID: 502, Command: "/tmp/cwd-orphan", CWD: runnerDir + "/_aquarun/tmp/sub"},
-			{PID: 505, PPID: 1, UID: 502, Command: "/tmp/runner-env-orphan", EnvText: "AQUARUN_RUNNER_ID=inferyard"},
+			{PID: 505, PPID: 1, UID: 502, Command: "/tmp/runner-env-orphan", EnvText: "AQUARUN_RUNNER_ID=inferyard GITHUB_RUN_ID=9988"},
 			{PID: 506, PPID: 1, UID: 502, Command: "/usr/bin/sleep 60", EnvText: "HOME=/Users/e2e"},
+			{PID: 507, PPID: 1, UID: 502, Command: "/tmp/matrix-untagged-sibling", EnvText: "GITHUB_RUN_ID=9988"},
 		}
 		victims := SelectOrphanProcesses(procs, 400, 502, "inferyard", runnerDir, "inferyard-123", "9988")
 		gotPIDs := make([]int, 0, len(victims))
 		for _, v := range victims {
 			gotPIDs = append(gotPIDs, v.PID)
 		}
-		wantPIDs := []int{505, 504, 503, 502, 501}
+		wantPIDs := []int{505, 504, 502, 501}
 		if !slices.Equal(gotPIDs, wantPIDs) {
 			t.Fatalf("victims=%v want %v", gotPIDs, wantPIDs)
 		}
@@ -331,13 +334,35 @@ func TestAddRegistersHooksAndHistoryMergesOffscreenEvents(t *testing.T) {
 	}
 }
 
+func TestHookEnvProbeHelper(t *testing.T) {
+	if os.Getenv("AQUARUN_TEST_SLEEP_HELPER") == "1" {
+		time.Sleep(30 * time.Second)
+		return
+	}
+	if target := os.Getenv("AQUARUN_TEST_EVENT_FILE"); target != "" {
+		if err := AppendRunnerEvent(target, RunnerEvent{
+			Actor:    "hook",
+			Action:   "hook_start",
+			RunnerID: os.Getenv("AQUARUN_TEST_EVENT_ID"),
+			Status:   "ok",
+			Message:  "concurrent write " + os.Getenv("AQUARUN_TEST_EVENT_ID"),
+		}); err != nil {
+			t.Fatalf("helper append event: %v", err)
+		}
+	}
+}
+
 func TestDefaultListHookProcessesReadsEnvOnMacOS(t *testing.T) {
 	if runtime.GOOS != "darwin" {
 		t.Skip("macOS ps -Eww test")
 	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
 	tag := "aquarun-ps-env-probe-tag"
-	cmd := exec.Command("/bin/sh", "-c", "sleep 30")
-	cmd.Env = append(os.Environ(), EnvAquarunJobTag+"="+tag)
+	cmd := exec.Command(exe, "-test.run=^TestHookEnvProbeHelper$")
+	cmd.Env = append(os.Environ(), "AQUARUN_TEST_SLEEP_HELPER=1", EnvAquarunJobTag+"="+tag, EnvAquarunRunnerID+"=probe-slot")
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start child: %v", err)
 	}
@@ -345,21 +370,58 @@ func TestDefaultListHookProcessesReadsEnvOnMacOS(t *testing.T) {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
 	}()
-	time.Sleep(150 * time.Millisecond)
-
-	procs, err := defaultListHookProcesses(os.Getuid())
-	if err != nil {
-		t.Fatalf("defaultListHookProcesses: %v", err)
-	}
-	victims := SelectOrphanProcesses(procs, os.Getpid(), os.Getuid(), "", "", tag, "")
-	found := false
-	for _, v := range victims {
-		if v.PID == cmd.Process.Pid {
-			found = true
-			break
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		procs, err := defaultListHookProcesses(os.Getuid())
+		if err != nil {
+			t.Fatalf("defaultListHookProcesses: %v", err)
 		}
+		victims := SelectOrphanProcesses(procs, os.Getpid(), os.Getuid(), "probe-slot", "", tag, "")
+		for _, v := range victims {
+			if v.PID == cmd.Process.Pid {
+				return
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected child pid %d with %s=%s to be detected via ps -Eww", cmd.Process.Pid, EnvAquarunJobTag, tag)
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
-	if !found {
-		t.Fatalf("expected child pid %d with %s=%s to be detected via ps -Eww", cmd.Process.Pid, EnvAquarunJobTag, tag)
+}
+
+func TestAppendRunnerEventConcurrentCrossProcessSafe(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	eventsPath := filepath.Join(t.TempDir(), "runner-events.jsonl")
+	const workers = 8
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			cmd := exec.Command(exe, "-test.run=^TestHookEnvProbeHelper$")
+			cmd.Env = append(os.Environ(),
+				"AQUARUN_TEST_EVENT_FILE="+eventsPath,
+				fmt.Sprintf("AQUARUN_TEST_EVENT_ID=slot-%d", idx),
+			)
+			if out, runErr := cmd.CombinedOutput(); runErr != nil {
+				errs <- fmt.Errorf("worker %d: %v (%s)", idx, runErr, string(out))
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for runErr := range errs {
+		t.Fatal(runErr)
+	}
+	events, err := ReadRunnerEvents(eventsPath, 0)
+	if err != nil {
+		t.Fatalf("read events: %v", err)
+	}
+	if len(events) != workers {
+		t.Fatalf("lost concurrent audit events: got %d want %d (%+v)", len(events), workers, events)
 	}
 }

@@ -155,15 +155,22 @@ func (e *WatchdogEngine) Step() error {
 		}
 	}
 	var views []RunnerView
+	scanHealthy := true
 	if scanFn != nil {
-		scanned, _, scanErr := scanFn()
-		if scanErr == nil {
-			views = scanned
+		scanned, scanWarnings, scanErr := scanFn()
+		if scanErr != nil {
+			scanHealthy = false
+			e.saveState()
+			return nil
 		}
+		if len(scanWarnings) > 0 {
+			scanHealthy = false
+		}
+		views = scanned
 	}
 
 	ka := e.keepAwake()
-	if e.KeepAwakeEnabled && len(views) > 0 {
+	if e.KeepAwakeEnabled && (len(views) > 0 || (!scanHealthy && len(e.state.Runners) > 0)) {
 		pid, err := ka.EnsureRunning()
 		if err == nil && pid > 0 {
 			e.state.KeepAwakeActive = true
@@ -326,9 +333,11 @@ func (e *WatchdogEngine) Step() error {
 		e.state.Runners[key] = rs
 	}
 
-	for key := range e.state.Runners {
-		if !activeKeys[key] {
-			delete(e.state.Runners, key)
+	if scanHealthy {
+		for key := range e.state.Runners {
+			if !activeKeys[key] {
+				delete(e.state.Runners, key)
+			}
 		}
 	}
 	e.saveState()

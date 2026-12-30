@@ -220,3 +220,42 @@ func TestParseRunnerUpV04Flags(t *testing.T) {
 		t.Fatal("conflicting keep-awake flags must fail parsing")
 	}
 }
+
+func TestRunnerUpPlainBackfillsHooksOnStoppedLegacyRunner(t *testing.T) {
+	home := "/Users/e2e"
+	host := newFakeHost(RunnerModeOffscreen, "e2e", 502, home)
+	mgr, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeOffscreen: host}, nil)
+	mgr.FlagMode = RunnerModeOffscreen
+	mgr.FlagUser = "e2e"
+	mgr.AquarunBin = "/usr/local/bin/aquarun"
+
+	dir := RunnerInstallDir(home, "legacy-slot")
+	seedFakeRunner(t, host, home, RunnerRecord{
+		ID:          "legacy-slot",
+		Dir:         dir,
+		Mode:        RunnerModeOffscreen,
+		User:        "e2e",
+		SessionType: RunnerSessionAqua,
+		Label:       RunnerLabelForID("legacy-slot"),
+	}, seedRunnerOptions{
+		createDir:   true,
+		createPlist: true,
+		dotRunner:   opsDotRunner("11", "legacy-slot", "https://github.com/acme/demo"),
+	})
+
+	dry, err := mgr.Up(UpOptions{URL: "acme/demo", ID: "legacy-slot", DryRun: true, WaitOnlineSec: 0})
+	if err != nil || !dry.OK {
+		t.Fatalf("dry-run plain up failed: err=%v rec=%+v", err, dry)
+	}
+	if !hasChange(dry.PlannedChanges, "hook", "write", "") || !hasChange(dry.PlannedChanges, "launchd", "bootstrap", "") {
+		t.Fatalf("stopped pre-v0.4 dry-run up must plan hook backfill and bootstrap: %+v", dry.PlannedChanges)
+	}
+
+	live, err := mgr.Up(UpOptions{URL: "acme/demo", ID: "legacy-slot", WaitOnlineSec: 0})
+	if err != nil || !live.OK {
+		t.Fatalf("live plain up failed: err=%v rec=%+v", err, live)
+	}
+	if !host.hasFile(RunnerStartHookScriptPath(dir)) || !host.hasFile(RunnerCompleteHookScriptPath(dir)) || len(host.bootstrapped) != 1 {
+		t.Fatalf("stopped pre-v0.4 live up must backfill hooks and bootstrap once: bootstraps=%d", len(host.bootstrapped))
+	}
+}

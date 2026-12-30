@@ -9,32 +9,6 @@ import (
 	"strings"
 )
 
-func redactURLCredentials(raw string) string {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return raw
-	}
-	if idx := strings.Index(trimmed, "://"); idx >= 0 {
-		rest := trimmed[idx+3:]
-		if at := strings.Index(rest, "@"); at >= 0 {
-			if slash := strings.Index(rest, "/"); slash < 0 || at < slash {
-				return trimmed[:idx+3] + "[REDACTED]@" + rest[at+1:]
-			}
-		}
-		return trimmed
-	}
-	if at := strings.Index(trimmed, "@"); at > 0 {
-		rest := trimmed[at+1:]
-		if colon := strings.Index(rest, ":"); colon > 0 {
-			userinfo := trimmed[:at]
-			if userinfo != "git" || strings.Contains(userinfo, ":") {
-				return "[REDACTED]@" + rest
-			}
-		}
-	}
-	return trimmed
-}
-
 func urlParseReason(err error) error {
 	var ue *url.Error
 	if errors.As(err, &ue) && ue.Err != nil {
@@ -307,27 +281,7 @@ func (m *RunnerManager) upExistingRunner(rec RunnerReceipt, matched RunnerView, 
 			matched = *rec.Runner
 		}
 	}
-	watchdogRequested := opts.KeepAwake != nil || opts.AquaWatchdog != nil || strings.TrimSpace(opts.NotifyCmd) != ""
-	if watchdogRequested {
-		wdRec, wdErr := m.WatchdogStart(WatchdogOptions{
-			KeepAwake:    opts.KeepAwake,
-			AquaWatchdog: opts.AquaWatchdog,
-			NotifyCmd:    opts.NotifyCmd,
-			DryRun:       opts.DryRun,
-		})
-		if wdErr != nil {
-			rec.Warnings = append(rec.Warnings, fmt.Sprintf("watchdog: %s", firstLine(wdErr.Error())))
-		} else {
-			rec.Changes = append(rec.Changes, wdRec.Changes...)
-			rec.PlannedChanges = append(rec.PlannedChanges, wdRec.PlannedChanges...)
-			rec.Watchdog = wdRec.Watchdog
-			rec.KeepAwakeActive = wdRec.KeepAwakeActive
-		}
-	}
-	if opts.DryRun && cfgChanged {
-		rec.Summary = fmt.Sprintf("dry-run: would update configuration for runner %q", matched.ID)
-		return rec, nil
-	}
+	m.applyUpWatchdog(&rec, opts)
 	if isRunningState(matched.State) {
 		rec.Runner = &matched
 		rec.OK, rec.ExitCode = true, 0
@@ -442,21 +396,7 @@ func (m *RunnerManager) upLegacyRunner(rec RunnerReceipt, target GitHubTarget, o
 	if err != nil {
 		return rec, true, err
 	}
-	if opts.KeepAwake != nil || opts.AquaWatchdog != nil || strings.TrimSpace(opts.NotifyCmd) != "" {
-		if wdRec, wdErr := m.WatchdogStart(WatchdogOptions{
-			KeepAwake:    opts.KeepAwake,
-			AquaWatchdog: opts.AquaWatchdog,
-			NotifyCmd:    opts.NotifyCmd,
-			DryRun:       opts.DryRun,
-		}); wdErr == nil {
-			rec.Changes = append(rec.Changes, wdRec.Changes...)
-			rec.PlannedChanges = append(rec.PlannedChanges, wdRec.PlannedChanges...)
-			rec.Watchdog = wdRec.Watchdog
-			rec.KeepAwakeActive = wdRec.KeepAwakeActive
-		} else {
-			rec.Warnings = append(rec.Warnings, fmt.Sprintf("watchdog: %s", firstLine(wdErr.Error())))
-		}
-	}
+	m.applyUpWatchdog(&rec, opts)
 	if opts.DryRun {
 		if rec.Summary == "" {
 			rec.Summary = fmt.Sprintf("dry-run: would adopt legacy runner at %s", item.Dir)

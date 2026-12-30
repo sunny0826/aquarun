@@ -2,6 +2,8 @@ package aquarun
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +13,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 )
 
@@ -394,6 +398,29 @@ func sanitizeRunnerEvent(ev RunnerEvent) RunnerEvent {
 	return ev
 }
 
+var runnerEventsMu sync.Mutex
+
+func lockRunnerEventsFile(path string) (func(), error) {
+	clean := filepath.Clean(path)
+	if abs, err := filepath.Abs(clean); err == nil {
+		clean = abs
+	}
+	sum := sha256.Sum256([]byte(clean))
+	lockPath := filepath.Join("/tmp", fmt.Sprintf("aquarun-events-%d-%s.lock", os.Getuid(), hex.EncodeToString(sum[:8])))
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return func() {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		_ = f.Close()
+	}, nil
+}
+
 func AppendRunnerEvent(path string, ev RunnerEvent) error {
 	if strings.TrimSpace(path) == "" {
 		return errors.New("runner event path must not be empty")
@@ -401,6 +428,11 @@ func AppendRunnerEvent(path string, ev RunnerEvent) error {
 	ev = sanitizeRunnerEvent(ev)
 	if strings.TrimSpace(ev.Time) == "" {
 		ev.Time = time.Now().UTC().Format(time.RFC3339)
+	}
+	runnerEventsMu.Lock()
+	defer runnerEventsMu.Unlock()
+	if unlock, lockErr := lockRunnerEventsFile(path); lockErr == nil {
+		defer unlock()
 	}
 	events, err := ReadRunnerEvents(path, 0)
 	if err != nil {

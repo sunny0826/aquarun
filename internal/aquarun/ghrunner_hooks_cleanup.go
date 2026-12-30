@@ -76,26 +76,37 @@ func isProtectedHookProcess(cmd string) bool {
 	return false
 }
 
-func envContainsKeyValue(envText, key, value string) bool {
-	if strings.TrimSpace(envText) == "" || strings.TrimSpace(key) == "" || strings.TrimSpace(value) == "" {
-		return false
+func extractEnvValue(envText, key string) (string, bool) {
+	if strings.TrimSpace(envText) == "" || strings.TrimSpace(key) == "" {
+		return "", false
 	}
-	needle := key + "=" + value
-	for offset := 0; offset <= len(envText)-len(needle); {
-		idx := strings.Index(envText[offset:], needle)
+	prefix := key + "="
+	for offset := 0; offset <= len(envText)-len(prefix); {
+		idx := strings.Index(envText[offset:], prefix)
 		if idx < 0 {
-			return false
+			return "", false
 		}
 		start := offset + idx
-		end := start + len(needle)
 		prevOK := start == 0 || envText[start-1] == ' ' || envText[start-1] == '\t' || envText[start-1] == '\n' || envText[start-1] == '\x00'
-		nextOK := end == len(envText) || envText[end] == ' ' || envText[end] == '\t' || envText[end] == '\n' || envText[end] == '\x00'
-		if prevOK && nextOK {
-			return true
+		if prevOK {
+			valStart := start + len(prefix)
+			valEnd := valStart
+			for valEnd < len(envText) && envText[valEnd] != ' ' && envText[valEnd] != '\t' && envText[valEnd] != '\n' && envText[valEnd] != '\x00' {
+				valEnd++
+			}
+			return envText[valStart:valEnd], true
 		}
 		offset = start + 1
 	}
-	return false
+	return "", false
+}
+
+func envContainsKeyValue(envText, key, value string) bool {
+	if strings.TrimSpace(value) == "" {
+		return false
+	}
+	got, ok := extractEnvValue(envText, key)
+	return ok && got == value
 }
 
 func BuildProtectedPIDSet(procs []HookProcessInfo, selfPID int) map[int]bool {
@@ -148,11 +159,19 @@ func SelectOrphanProcesses(procs []HookProcessInfo, selfPID, targetUID int, runn
 		if p.UID != targetUID {
 			continue
 		}
+		if runnerID != "" {
+			if otherID, hasID := extractEnvValue(p.EnvText, EnvAquarunRunnerID); hasID && otherID != "" && otherID != runnerID {
+				continue
+			}
+		}
+		if jobTag != "" {
+			if otherTag, hasTag := extractEnvValue(p.EnvText, EnvAquarunJobTag); hasTag && otherTag != "" && otherTag != jobTag {
+				continue
+			}
+		}
 		matched := false
 		switch {
 		case jobTag != "" && envContainsKeyValue(p.EnvText, EnvAquarunJobTag, jobTag):
-			matched = true
-		case githubRunID != "" && envContainsKeyValue(p.EnvText, "GITHUB_RUN_ID", githubRunID):
 			matched = true
 		case runnerID != "" && envContainsKeyValue(p.EnvText, EnvAquarunRunnerID, runnerID):
 			matched = true
