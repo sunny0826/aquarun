@@ -385,3 +385,47 @@ func TestSSHControlArgsSecurityAndBounds(t *testing.T) {
 		t.Fatalf("expected nil control args when socket path exceeds limit, got %v", got)
 	}
 }
+
+func TestShiftLeftInferredOffscreenStopNotPromotedByLockCache(t *testing.T) {
+	home := t.TempDir()
+	h := newFakeHost(RunnerModeOffscreen, "e2e", 502, home)
+	local := newFakeHost(RunnerModeHost, "owner", 501, t.TempDir())
+	m, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeOffscreen: h, RunnerModeHost: local}, nil)
+	m.FlagMode = RunnerModeOffscreen
+	m.FlagUser = "e2e"
+	m.WatchdogHost = local
+	m.WatchdogStatePath = WatchdogStatePath(local.home)
+
+	seedFakeRunner(t, h, home, RunnerRecord{
+		ID:          "demo",
+		Dir:         RunnerInstallDir(home, "demo"),
+		Mode:        RunnerModeOffscreen,
+		User:        "e2e",
+		SessionType: RunnerSessionAqua,
+		NoJobHooks:  true,
+	}, seedRunnerOptions{
+		createDir:   true,
+		createPlist: true,
+		launchd:     &LaunchdStatus{Loaded: true, PID: 33, State: "running"},
+	})
+	if err := h.LaunchctlBootout(RunnerLabelForID("demo"), RunnerPlistPath(home, "demo")); err != nil {
+		t.Fatal(err)
+	}
+	e := &WatchdogEngine{
+		Manager:      m,
+		StatePath:    m.WatchdogStatePath,
+		EventsPath:   m.EventsPath,
+		KeepAwake:    &fakeKeepAwake{},
+		AquaWatchdog: true,
+		NotifyFn:     func(RunnerView, string, string) error { return nil },
+	}
+	for _, ready := range []bool{true, false, true} {
+		h.aquaReady = ready
+		if err := e.Step(); err != nil {
+			t.Fatal(err)
+		}
+		if len(h.bootstrapped)+len(h.kickstarts) != 0 {
+			t.Fatalf("unmarked stopped offscreen runner resurrected at ready=%t: bootstraps=%d kickstarts=%d", ready, len(h.bootstrapped), len(h.kickstarts))
+		}
+	}
+}

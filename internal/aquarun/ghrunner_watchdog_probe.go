@@ -250,7 +250,7 @@ func (e *WatchdogEngine) buildLockedCachedView(entry runnerHostEntry, cr watchdo
 		Label:         label,
 		State:         state,
 		Managed:       true,
-		ManualStopped: rec.ManualStopped || rs.ManualStopped,
+		ManualStopped: rec.ManualStopped,
 		DirExists:     cr.dirExists,
 		PlistExists:   cr.plistExists,
 	}
