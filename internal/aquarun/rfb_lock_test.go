@@ -330,6 +330,37 @@ func TestPreflightDelegatesOnlyToWatchdogManagedUsersAndRespectsCircuitBreaker(t
 	if !handled || !errors.Is(err, errOffscreenScreenLocked) || woke {
 		t.Fatalf("circuit-broken target user must fail fast without waking watchdog: handled=%t woke=%t err=%v", handled, woke, err)
 	}
+
+	prevVer := Version
+	Version = "dev"
+	defer func() { Version = prevVer }()
+	legacyWS := &WatchdogStatus{
+		Running:             true,
+		PID:                 4242,
+		BinaryVersion:       "v0.5.1",
+		AquaWatchdogEnabled: true,
+		HeadlessKeepalive: map[string]HeadlessKeepaliveStatus{
+			"legacy_user": {Active: false, State: HeadlessStateError},
+		},
+		Runners: map[string]WatchdogRunnerState{
+			"offscreen:legacy_user:demo": {Mode: RunnerModeOffscreen, User: "legacy_user"},
+		},
+	}
+	if watchdogSupportsSIGUSR2(legacyWS) {
+		t.Fatal("legacy watchdog without HeadlessUsers must not authorize SIGUSR2 even for dev CLI")
+	}
+	handled, err = tryWatchdogHeadlessUnlockWithStatus(
+		context.Background(),
+		legacyWS,
+		"legacy_user",
+		func(string) (bool, error) { return true, nil },
+		func(int) error { woke = true; return nil },
+		nil,
+		time.Millisecond,
+	)
+	if handled || err != nil || woke {
+		t.Fatalf("dev CLI must skip SIGUSR2 for legacy v0.5.1 watchdog and fall back immediately: handled=%t woke=%t err=%v", handled, woke, err)
+	}
 }
 
 func TestWatchdogSoftWakePreservesAuthFailureCircuitBreaker(t *testing.T) {

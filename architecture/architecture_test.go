@@ -807,7 +807,7 @@ func TestTopologyBidirectionalVerification(t *testing.T) {
 		softWakeRequired[control] = true
 		switch control {
 		case "sigusr2-version-and-pid-match":
-			mustContainFile(t, root, "internal/aquarun/preflight.go", "watchdogSupportsSIGUSR1", "watchdogManagesOffscreenUser")
+			mustContainFile(t, root, "internal/aquarun/preflight.go", "watchdogSupportsSIGUSR2", "watchdogManagesOffscreenUser")
 			mustContainFile(t, root, "internal/aquarun/setup.go", "signalRunningWatchdogSoftWake", "syscall.SIGUSR2")
 		case "same-uid-only":
 			mustContainFile(t, root, "internal/aquarun/setup.go", "signalRunningWatchdogSoftWake", "syscall.Kill")

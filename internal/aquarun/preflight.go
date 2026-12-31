@@ -52,6 +52,10 @@ func watchdogManagesOffscreenUser(ws *WatchdogStatus, user string) bool {
 	return false
 }
 
+func watchdogSupportsSIGUSR2(ws *WatchdogStatus) bool {
+	return watchdogSupportsSIGUSR1(ws) && len(ws.HeadlessUsers) > 0
+}
+
 func tryWatchdogHeadlessUnlockWithStatus(
 	ctx context.Context,
 	ws *WatchdogStatus,
@@ -62,7 +66,7 @@ func tryWatchdogHeadlessUnlockWithStatus(
 	pollInterval time.Duration,
 ) (bool, error) {
 	target := strings.TrimSpace(user)
-	if !watchdogSupportsSIGUSR1(ws) || !watchdogManagesOffscreenUser(ws, target) {
+	if !watchdogSupportsSIGUSR2(ws) || !watchdogManagesOffscreenUser(ws, target) {
 		return false, nil
 	}
 	if hs, ok := ws.HeadlessKeepalive[target]; ok && hs.State == HeadlessStateAuthErr {
