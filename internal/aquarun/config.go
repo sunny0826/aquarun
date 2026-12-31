@@ -38,14 +38,15 @@ type OffscreenUserConfig struct {
 }
 
 type Config struct {
-	User           string                `json:"user"`
-	SSHKey         string                `json:"ssh_key,omitempty"`
-	SharedRoot     string                `json:"shared_root"`
-	Timeout        int                   `json:"timeout"`
-	OffscreenUsers []OffscreenUserConfig `json:"offscreen_users,omitempty"`
-	PreservePaths  []string              `json:"preserve_paths,omitempty"`
-	Excludes       []string              `json:"excludes,omitempty"`
-	ExtraPaths     []string              `json:"extra_paths,omitempty"`
+	User            string                `json:"user"`
+	SSHKey          string                `json:"ssh_key,omitempty"`
+	SharedRoot      string                `json:"shared_root"`
+	Timeout         int                   `json:"timeout"`
+	MemoryAdmission string                `json:"memory_admission,omitempty"`
+	OffscreenUsers  []OffscreenUserConfig `json:"offscreen_users,omitempty"`
+	PreservePaths   []string              `json:"preserve_paths,omitempty"`
+	Excludes        []string              `json:"excludes,omitempty"`
+	ExtraPaths      []string              `json:"extra_paths,omitempty"`
 }
 
 func DefaultConfigPath() string {
@@ -58,9 +59,10 @@ func DefaultConfigPath() string {
 
 func DefaultConfig() Config {
 	return Config{
-		User:       "e2e",
-		SharedRoot: DefaultSharedRoot,
-		Timeout:    DefaultTimeout,
+		User:            "e2e",
+		SharedRoot:      DefaultSharedRoot,
+		Timeout:         DefaultTimeout,
+		MemoryAdmission: MemoryAdmissionCritical,
 	}
 }
 
@@ -118,6 +120,9 @@ func LoadConfig(path string) Config {
 	}
 	if parsed.Timeout > 0 {
 		cfg.Timeout = parsed.Timeout
+	}
+	if normalized, normErr := NormalizeMemoryAdmission(parsed.MemoryAdmission); normErr == nil {
+		cfg.MemoryAdmission = normalized
 	}
 	cfg.PreservePaths = cleanRelPaths(parsed.PreservePaths)
 	cfg.Excludes = cleanRelPaths(parsed.Excludes)

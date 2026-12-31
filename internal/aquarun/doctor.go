@@ -172,6 +172,7 @@ func runDoctorInternal(user, sshKey, sharedRoot string, asJSON bool, fixed []str
 		return printDoctorResultWithFixed(checks, fixed, asJSON)
 	}
 	checks = append(checks, DoctorCheck{Name: "macOS host", Status: "PASS", Detail: "darwin/" + runtime.GOARCH})
+	checks = append(checks, CheckMemoryPressureDoctor(readMemoryPressureFn))
 
 	initCmd := BuildInitRecheckCommand(user, "", false)
 	uid, uidErr := ResolveTargetUID(user, LookupUserID, os.Getuid())
@@ -194,6 +195,7 @@ func runDoctorInternal(user, sshKey, sharedRoot string, asJSON bool, fixed []str
 
 	if tcpListening(5900) {
 		checks = append(checks, DoctorCheck{Name: "Screen Sharing (VNC :5900)", Status: "PASS", Detail: "127.0.0.1:5900 listening"})
+		checks = append(checks, rfbCanaryCheckFn(DefaultHeadlessRFBAddr))
 	} else {
 		checks = append(checks, DoctorCheck{Name: "Screen Sharing (VNC :5900)", Status: "FAIL", Detail: "port 5900 not listening", Fix: "Enable System Settings -> General -> Sharing -> Screen Sharing"})
 	}
