@@ -624,6 +624,42 @@ func TestTopologyBidirectionalVerification(t *testing.T) {
 	for _, control := range vncLink.SecurityControls {
 		mustContainFile(t, root, "internal/aquarun/setup.go", control)
 	}
+	rfbLink := links["loopback_rfb_headless"]
+	if rfbLink.BindScope != "loopback" || rfbLink.Host != "127.0.0.1" || rfbLink.Port != screens.Port || rfbLink.Protocol != "rfb-003.889-dh-aes" {
+		t.Fatalf("unexpected loopback_rfb_headless link: %+v", rfbLink)
+	}
+	rfbRequired := map[string]bool{
+		"loopback-only-dial":           false,
+		"rfb-type30-dh":                false,
+		"aes128-cbc-record-layer":      false,
+		"macos-keychain-only":          false,
+		"auth-failure-circuit-breaker": false,
+	}
+	for _, control := range rfbLink.SecurityControls {
+		rfbRequired[control] = true
+		switch control {
+		case "loopback-only-dial":
+			mustContainFile(t, root, "internal/aquarun/rfb_headless.go", "ValidateLoopbackRFBAddr", "DefaultHeadlessRFBAddr")
+		case "rfb-type30-dh":
+			mustContainFile(t, root, "internal/aquarun/rfb_headless.go", "rfbSecurityTypeAppleDH", "rfbSealARDCredentials")
+		case "aes128-cbc-record-layer":
+			mustContainFile(t, root, "internal/aquarun/rfb_headless.go", "NewCBCEncrypter", "enableRecordEncryption")
+		case "macos-keychain-only":
+			mustContainFile(t, root, "internal/aquarun/keychain.go", `"/usr/bin/security"`, `"aquarun.offscreen.vnc"`)
+		case "auth-failure-circuit-breaker":
+			mustContainFile(t, root, "internal/aquarun/rfb_keepalive.go", "maxRFBAuthFailures", "ErrRFBAuthFailed")
+		default:
+			t.Fatalf("unmapped loopback_rfb_headless control %q", control)
+		}
+	}
+	for req, seen := range rfbRequired {
+		if !seen {
+			t.Fatalf("loopback_rfb_headless missing required security control %q", req)
+		}
+	}
+	if kc, ok := storage["offscreen_vnc_keychain"]; !ok || kc.Path != "keychain:aquarun.offscreen.vnc" {
+		t.Fatalf("unexpected offscreen_vnc_keychain storage contract: %+v", kc)
+	}
 
 	uiLink := links["runner_ui_loopback_http"]
 	uiControlSnippets := map[string][]string{
@@ -701,6 +737,34 @@ func TestTopologyBidirectionalVerification(t *testing.T) {
 			mustContainFile(t, root, "internal/aquarun/ghrunner_watchdog.go", "BuildCaffeinateArgs", `"-i"`)
 		default:
 			t.Fatalf("unmapped watchdog host control %q", control)
+		}
+	}
+	wakeLink := links["watchdog_wake_signal_ipc"]
+	if wakeLink.From != "aquarun_cli" || wakeLink.To != "runner_watchdog" || wakeLink.BindScope != "local_ipc" || wakeLink.Protocol != "posix-signal-sigusr1" {
+		t.Fatalf("unexpected watchdog_wake_signal_ipc link: %+v", wakeLink)
+	}
+	wakeRequired := map[string]bool{
+		"sigusr1-version-and-pid-match": false,
+		"same-uid-only":                 false,
+		"reset-backoff-and-rescan":      false,
+	}
+	for _, control := range wakeLink.SecurityControls {
+		wakeRequired[control] = true
+		switch control {
+		case "sigusr1-version-and-pid-match":
+			mustContainFile(t, root, "internal/aquarun/setup.go", "watchdogSupportsSIGUSR1", "syscall.SIGUSR1")
+			mustContainFile(t, root, "internal/aquarun/ghrunner_watchdog.go", "ldStatus.Running() && ldStatus.PID > 0 && st.PID == ldStatus.PID", "st.PID != status.PID")
+		case "same-uid-only":
+			mustContainFile(t, root, "internal/aquarun/setup.go", "signalRunningWatchdogWake", "syscall.Kill")
+		case "reset-backoff-and-rescan":
+			mustContainFile(t, root, "internal/aquarun/ghrunner_watchdog_engine.go", "syscall.SIGUSR1", "ResetBackoff")
+		default:
+			t.Fatalf("unmapped watchdog wake signal control %q", control)
+		}
+	}
+	for req, seen := range wakeRequired {
+		if !seen {
+			t.Fatalf("watchdog_wake_signal_ipc missing required security control %q", req)
 		}
 	}
 	for _, control := range links["watchdog_offscreen_control"].SecurityControls {

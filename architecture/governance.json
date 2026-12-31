@@ -180,6 +180,11 @@
       "id": "CTR-016",
       "name": "runner_status_tmp_lock_watchdog_log_and_plan_hygiene",
       "enforced_by": "TestShiftLeftObservabilityAndHygiene"
+    },
+    {
+      "id": "CTR-017",
+      "name": "headless_rfb_keepalive_and_seamless_ux_contracts",
+      "enforced_by": "TestContractHeadlessRFBAndSeamlessUX"
     }
   ]
 }

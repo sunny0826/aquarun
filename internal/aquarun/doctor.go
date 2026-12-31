@@ -53,6 +53,10 @@ func formatDoctorWithTTY(checks []DoctorCheck, tty bool) (int, string) {
 }
 
 func FormatDoctorJSON(checks []DoctorCheck) (int, string) {
+	return FormatDoctorJSONWithFixed(checks, nil)
+}
+
+func FormatDoctorJSONWithFixed(checks []DoctorCheck, fixed []string) (int, string) {
 	failed := false
 	for _, chk := range checks {
 		if chk.Status == "FAIL" {
@@ -60,9 +64,10 @@ func FormatDoctorJSON(checks []DoctorCheck) (int, string) {
 		}
 	}
 	payload := struct {
-		OK     bool          `json:"ok"`
-		Checks []DoctorCheck `json:"checks"`
-	}{OK: !failed, Checks: checks}
+		OK           bool          `json:"ok"`
+		Checks       []DoctorCheck `json:"checks"`
+		FixedActions []string      `json:"fixed_actions,omitempty"`
+	}{OK: !failed, Checks: checks, FixedActions: fixed}
 	raw, _ := json.MarshalIndent(payload, "", "  ")
 	if failed {
 		return 1, string(raw)
@@ -70,11 +75,90 @@ func FormatDoctorJSON(checks []DoctorCheck) (int, string) {
 	return 0, string(raw)
 }
 
+func RunDoctorFix(user, sshKey, sharedRoot string, asJSON bool) int {
+	return RunDoctorFixWithConfig(DefaultConfigPath(), user, sshKey, sharedRoot, asJSON)
+}
+
+func RunDoctorFixWithConfig(cfgPath, user, sshKey, sharedRoot string, asJSON bool) int {
+	if strings.TrimSpace(cfgPath) == "" {
+		cfgPath = DefaultConfigPath()
+	}
+	var fixed []string
+	if runtime.GOOS == "darwin" {
+		home, _ := os.UserHomeDir()
+		uid, uidErr := ResolveTargetUID(user, LookupUserID, os.Getuid())
+		if uidErr == nil {
+			if _, sErr := sshRun(user, sshKey, "id -u", nil); sErr == nil {
+				ssChk := CheckOffscreenScreensaverSSH(user, sshKey)
+				if ssChk.Status != "PASS" {
+					if EnsureOffscreenScreensaverDisabled(user, sshKey) {
+						fixed = append(fixed, fmt.Sprintf("Disabled offscreen screensaver auto-lock for %s (idleTime=0)", user))
+					}
+				}
+			}
+			raw, err := exec.Command("ioreg", "-n", "Root", "-d1", "-a").Output()
+			if (err != nil || ParseConsoleSession(raw, uid, user, CurrentUsername()) != nil) && HasOffscreenKeychainPassword(user) && tcpListening(5900) {
+				if _, wErr := wakeWatchdogRFBFn(cfgPath, user, sshKey, ioDiscardWriter{}); wErr == nil {
+					deadline := time.Now().Add(10 * time.Second)
+					for time.Now().Before(deadline) {
+						if r2, e2 := exec.Command("ioreg", "-n", "Root", "-d1", "-a").Output(); e2 == nil && ParseConsoleSession(r2, uid, user, CurrentUsername()) == nil {
+							fixed = append(fixed, fmt.Sprintf("Unlocked offscreen Aqua session headlessly for %s", user))
+							break
+						}
+						time.Sleep(500 * time.Millisecond)
+					}
+				}
+			}
+		}
+		if home != "" {
+			hasAgentHost := fileExists(filepath.Join(home, ".agents", "skills", "aquarun", "SKILL.md")) ||
+				dirExists(filepath.Join(home, ".gemini")) ||
+				dirExists(filepath.Join(home, ".codex")) ||
+				dirExists(filepath.Join(home, ".claude"))
+			if hasAgentHost {
+				if actions, err := InstallAgentIntegrations(home, false, false); err == nil {
+					refreshed := 0
+					for _, a := range actions {
+						if a.Status == "INSTALLED" || a.Status == "LINKED" {
+							refreshed++
+						}
+					}
+					if refreshed > 0 {
+						fixed = append(fixed, fmt.Sprintf("Updated %d AI agent skill/rule file(s)", refreshed))
+					}
+				}
+			}
+			mgr := &RunnerManager{
+				ConfigPath: cfgPath,
+				Config:     LoadConfig(cfgPath),
+				FlagUser:   user,
+				SSHKey:     sshKey,
+				Actor:      "doctor-fix",
+			}
+			wdStatus := mgr.InspectWatchdogStatus()
+			if summary, ok := quickLocalRunnerStatus(home); (ok && summary.Total > 0) || (wdStatus != nil && (wdStatus.Installed || wdStatus.Running)) {
+				if rpt, rErr := mgr.DoctorFix(); rErr == nil && len(rpt.Fixed) > 0 {
+					fixed = append(fixed, rpt.Fixed...)
+				}
+			}
+		}
+	}
+	return runDoctorInternal(user, sshKey, sharedRoot, asJSON, fixed)
+}
+
+type ioDiscardWriter struct{}
+
+func (ioDiscardWriter) Write(p []byte) (int, error) { return len(p), nil }
+
 func RunDoctor(user, sshKey, sharedRoot string) int {
 	return RunDoctorWithOptions(user, sshKey, sharedRoot, false)
 }
 
 func RunDoctorWithOptions(user, sshKey, sharedRoot string, asJSON bool) int {
+	return runDoctorInternal(user, sshKey, sharedRoot, asJSON, nil)
+}
+
+func runDoctorInternal(user, sshKey, sharedRoot string, asJSON bool, fixed []string) int {
 	var checks []DoctorCheck
 	caller := CurrentUsername()
 	keyHint := ExpandHome(sshKey)
@@ -85,7 +169,7 @@ func RunDoctorWithOptions(user, sshKey, sharedRoot string, asJSON bool) int {
 
 	if runtime.GOOS != "darwin" {
 		checks = append(checks, DoctorCheck{Name: "macOS host", Status: "FAIL", Detail: "unsupported platform: " + runtime.GOOS})
-		return printDoctorResult(checks, asJSON)
+		return printDoctorResultWithFixed(checks, fixed, asJSON)
 	}
 	checks = append(checks, DoctorCheck{Name: "macOS host", Status: "PASS", Detail: "darwin/" + runtime.GOARCH})
 
@@ -207,14 +291,25 @@ func RunDoctorWithOptions(user, sshKey, sharedRoot string, asJSON bool) int {
 		}
 	}
 
-	return printDoctorResult(checks, asJSON)
+	return printDoctorResultWithFixed(checks, fixed, asJSON)
 }
 
 func printDoctorResult(checks []DoctorCheck, asJSON bool) int {
+	return printDoctorResultWithFixed(checks, nil, asJSON)
+}
+
+func printDoctorResultWithFixed(checks []DoctorCheck, fixed []string, asJSON bool) int {
 	if asJSON {
-		rc, out := FormatDoctorJSON(checks)
+		rc, out := FormatDoctorJSONWithFixed(checks, fixed)
 		fmt.Println(out)
 		return rc
+	}
+	if len(fixed) > 0 {
+		fmt.Println("Applied fixes:")
+		for _, item := range fixed {
+			fmt.Printf("  + %s\n", item)
+		}
+		fmt.Println()
 	}
 	rc, out := formatDoctorWithTTY(checks, isTTY(os.Stdout))
 	fmt.Println(out)

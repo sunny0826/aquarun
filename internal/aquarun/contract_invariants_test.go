@@ -85,13 +85,13 @@ func contractAssertPrivilegedFlagIsolation(t *testing.T) {
 		if lit == nil {
 			t.Fatal("privileged branch must construct privilegedInitOptions")
 		}
-		if len(lit.Elts) != 3 {
-			t.Fatalf("privilegedInitOptions must declare exactly 3 fields, got %d", len(lit.Elts))
+		if len(lit.Elts) != 4 {
+			t.Fatalf("privilegedInitOptions must declare exactly 4 fields, got %d", len(lit.Elts))
 		}
-		wantKeys := map[string]bool{"User": true, "SSHPubKey": true, "SkipXCUITest": true}
+		wantKeys := map[string]bool{"User": true, "SSHPubKey": true, "SkipXCUITest": true, "SkipPower": true}
 		allowedIdents := map[string]bool{
 			"strings": true, "TrimSpace": true, "ExpandHome": true,
-			"flagUser": true, "flagSSHPubKey": true, "flagSkipXCUI": true,
+			"flagUser": true, "flagSSHPubKey": true, "flagSkipXCUI": true, "flagSkipPower": true,
 		}
 		for _, elt := range lit.Elts {
 			kv, ok := elt.(*ast.KeyValueExpr)

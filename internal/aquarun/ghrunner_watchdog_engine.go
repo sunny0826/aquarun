@@ -7,7 +7,9 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -22,12 +24,14 @@ type WatchdogEngine struct {
 	LogWriter        io.Writer
 	Now              func() time.Time
 	KeepAwake        KeepAwakeController
+	RFBKeepalive     *RFBKeepaliveManager
 	ScanRunnersFn    func() ([]RunnerView, []string, error)
 	AquaProbeFn      func(mode, user string) (bool, string)
 	StopRunnerFn     func(id, mode, user string) (RunnerReceipt, error)
 	StartRunnerFn    func(id, mode, user string) (RunnerReceipt, error)
 	NotifyFn         func(runner RunnerView, title, message string) error
 
+	runCtx     context.Context
 	state      WatchdogState
 	probeCache *watchdogProbeCache
 }
@@ -154,11 +158,47 @@ func (e *WatchdogEngine) Step() error {
 		intervalSec = DefaultWatchdogIntervalSec
 	}
 	e.state.PID = os.Getpid()
+	e.state.BinaryVersion = Version
 	e.state.UpdatedAt = nowStr
 	e.state.IntervalSec = intervalSec
 	e.state.KeepAwakeEnabled = e.KeepAwakeEnabled
 	e.state.AquaWatchdogEnabled = e.AquaWatchdog
 	e.state.NotifyCmd = strings.TrimSpace(e.NotifyCmd)
+
+	if e.Manager != nil && strings.TrimSpace(e.Manager.ConfigPath) != "" && fileExists(e.Manager.ConfigPath) {
+		e.Manager.Config = LoadConfig(e.Manager.ConfigPath)
+	}
+
+	if e.RFBKeepalive != nil && e.AquaWatchdog {
+		rfbCtx := e.runCtx
+		if rfbCtx == nil {
+			rfbCtx = context.Background()
+		}
+		clearedRetry := false
+		for u, hs := range e.state.HeadlessKeepalive {
+			if hs.State == HeadlessStateAuthErr && !e.RFBKeepalive.IsAuthBlocked(u) {
+				delete(e.state.HeadlessKeepalive, u)
+				clearedRetry = true
+			}
+		}
+		if clearedRetry {
+			e.saveState()
+		}
+		prevActive := map[string]bool{}
+		for u, st := range e.state.HeadlessKeepalive {
+			prevActive[u] = st.Active
+		}
+		nextKeepalive := e.RFBKeepalive.EnsureUsers(rfbCtx, e.offscreenKeepaliveUsers())
+		e.state.HeadlessKeepalive = nextKeepalive
+		for u, st := range nextKeepalive {
+			if st.Active && !prevActive[u] {
+				e.probeCache = nil
+				break
+			}
+		}
+	} else {
+		e.state.HeadlessKeepalive = nil
+	}
 
 	var views []RunnerView
 	var cachedProbes map[string]watchdogProbeResult
@@ -454,20 +494,52 @@ func (e *WatchdogEngine) Step() error {
 	return nil
 }
 
+func (e *WatchdogEngine) offscreenKeepaliveUsers() []string {
+	seen := map[string]bool{}
+	var users []string
+	add := func(u string) {
+		trimmed := strings.TrimSpace(u)
+		if trimmed == "" || seen[trimmed] || !isValidOffscreenKeepaliveUser(trimmed) {
+			return
+		}
+		seen[trimmed] = true
+		users = append(users, trimmed)
+	}
+	if e.Manager != nil {
+		add(e.Manager.offscreenUser())
+		for _, u := range e.Manager.Config.AllOffscreenUsers() {
+			add(u.User)
+		}
+		add(e.Manager.FlagUser)
+		add(e.Manager.EnvUser)
+	}
+	for _, rs := range e.state.Runners {
+		if rs.Mode == RunnerModeOffscreen {
+			add(rs.User)
+		}
+	}
+	return users
+}
+
 func (e *WatchdogEngine) Shutdown() {
+	if e.RFBKeepalive != nil {
+		e.RFBKeepalive.CloseAll()
+	}
 	if e.KeepAwake != nil {
 		_ = e.KeepAwake.Stop()
 	}
 	e.state.PID = 0
 	e.state.KeepAwakeActive = false
 	e.state.CaffeinatePID = 0
+	e.state.HeadlessKeepalive = nil
 	e.state.UpdatedAt = e.now().UTC().Format(time.RFC3339)
 	e.saveState()
 }
 
 func (e *WatchdogEngine) Run(ctx context.Context, once bool) error {
+	e.runCtx = ctx
 	e.LoadInitialState()
-	e.logf("started pid=%d interval=%ds keep_awake=%t aqua_watchdog=%t", os.Getpid(), int(e.Interval.Seconds()), e.KeepAwakeEnabled, e.AquaWatchdog)
+	e.logf("started pid=%d version=%s interval=%ds keep_awake=%t aqua_watchdog=%t", os.Getpid(), Version, int(e.Interval.Seconds()), e.KeepAwakeEnabled, e.AquaWatchdog)
 	defer func() {
 		e.logf("shutting down pid=%d", os.Getpid())
 		e.Shutdown()
@@ -480,12 +552,21 @@ func (e *WatchdogEngine) Run(ctx context.Context, once bool) error {
 	if interval <= 0 {
 		interval = time.Duration(DefaultWatchdogIntervalSec) * time.Second
 	}
+	wakeCh := make(chan os.Signal, 1)
+	signal.Notify(wakeCh, syscall.SIGUSR1)
+	defer signal.Stop(wakeCh)
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
+		case <-wakeCh:
+			if e.RFBKeepalive != nil {
+				e.RFBKeepalive.ResetBackoff()
+			}
+			e.probeCache = nil
+			_ = e.Step()
 		case <-ticker.C:
 			_ = e.Step()
 		}

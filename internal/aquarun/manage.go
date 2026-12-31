@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -244,6 +245,61 @@ func extractBinaryFromTarGz(archiveBytes []byte, targetName string) ([]byte, err
 	return nil, fmt.Errorf("binary %q not found in release archive", targetName)
 }
 
+var (
+	upgradeReloadWatchdogFn = defaultUpgradeReloadWatchdog
+	upgradeRefreshAgentFn   = defaultUpgradeRefreshAgent
+)
+
+func defaultUpgradeReloadWatchdog(out io.Writer) {
+	mgr := &RunnerManager{Actor: "upgrade"}
+	ws := mgr.InspectWatchdogStatus()
+	if ws == nil || !ws.Running {
+		return
+	}
+	oldPID := ws.PID
+	rec, err := mgr.WatchdogRestart(false)
+	if err != nil || !rec.OK {
+		if err == nil {
+			err = errors.New(rec.Summary)
+		}
+		fmt.Fprintf(os.Stderr, "[aquarun] WARN: watchdog reload failed (%v); run 'aquarun runner watchdog restart'\n", err)
+		return
+	}
+	newPID := 0
+	if rec.Watchdog != nil {
+		newPID = rec.Watchdog.PID
+	}
+	fmt.Fprintf(out, "[aquarun] Reloaded %s in place (pid %d -> %d)\n", WatchdogLabel, oldPID, newPID)
+}
+
+func defaultUpgradeRefreshAgent(exe string, out io.Writer) {
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return
+	}
+	skillPath := filepath.Join(home, ".agents", "skills", "aquarun", "SKILL.md")
+	if !fileExists(skillPath) {
+		return
+	}
+	cmd := exec.Command(exe, "install-agent")
+	if raw, runErr := cmd.CombinedOutput(); runErr != nil {
+		fmt.Fprintf(os.Stderr, "[aquarun] WARN: refresh agent hooks failed (%v: %s)\n", runErr, strings.TrimSpace(string(raw)))
+		return
+	}
+	fmt.Fprintln(out, "[aquarun] Refreshed installed AI agent skill & rules")
+}
+
+func postUpgradeReload(exe string, noReload bool, out io.Writer) {
+	if noReload {
+		return
+	}
+	if out == nil {
+		out = os.Stdout
+	}
+	upgradeReloadWatchdogFn(out)
+	upgradeRefreshAgentFn(exe, out)
+}
+
 func RunUpgrade(argv []string) int {
 	if runtime.GOOS != "darwin" {
 		fmt.Fprintln(os.Stderr, "[aquarun] ERROR: aquarun upgrade is supported on macOS")
@@ -252,8 +308,9 @@ func RunUpgrade(argv []string) int {
 	fs := flag.NewFlagSet("aquarun upgrade", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	var (
-		flagCheck   = fs.Bool("check", false, "Only check if a newer release is available")
-		flagVersion = fs.String("version", "", "Install a specific release tag (e.g. v0.2.0)")
+		flagCheck    = fs.Bool("check", false, "Only check if a newer release is available")
+		flagVersion  = fs.String("version", "", "Install a specific release tag (e.g. v0.2.0)")
+		flagNoReload = fs.Bool("no-reload", false, "Skip automatic Watchdog reload and agent hook refresh after upgrade")
 	)
 	if err := fs.Parse(argv); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -343,5 +400,6 @@ func RunUpgrade(argv []string) int {
 		return 1
 	}
 	fmt.Printf("[aquarun] Upgraded %s -> %s (%s)\n", Version, tag, exe)
+	postUpgradeReload(exe, *flagNoReload, os.Stdout)
 	return 0
 }

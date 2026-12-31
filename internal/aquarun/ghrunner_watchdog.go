@@ -51,36 +51,40 @@ type WatchdogRunnerState struct {
 }
 
 type WatchdogState struct {
-	PID                  int                            `json:"pid,omitempty"`
-	UpdatedAt            string                         `json:"updated_at,omitempty"`
-	IntervalSec          int                            `json:"interval_sec,omitempty"`
-	KeepAwakeEnabled     bool                           `json:"keep_awake_enabled"`
-	KeepAwakeActive      bool                           `json:"keep_awake_active"`
-	CaffeinatePID        int                            `json:"caffeinate_pid,omitempty"`
-	AquaWatchdogEnabled  bool                           `json:"aqua_watchdog_enabled"`
-	NotifyCmd            string                         `json:"notify_cmd,omitempty"`
-	LastTransitionReason string                         `json:"last_transition_reason,omitempty"`
-	LastTransitionAt     string                         `json:"last_transition_at,omitempty"`
-	Runners              map[string]WatchdogRunnerState `json:"runners,omitempty"`
+	PID                  int                                `json:"pid,omitempty"`
+	BinaryVersion        string                             `json:"binary_version,omitempty"`
+	UpdatedAt            string                             `json:"updated_at,omitempty"`
+	IntervalSec          int                                `json:"interval_sec,omitempty"`
+	KeepAwakeEnabled     bool                               `json:"keep_awake_enabled"`
+	KeepAwakeActive      bool                               `json:"keep_awake_active"`
+	CaffeinatePID        int                                `json:"caffeinate_pid,omitempty"`
+	AquaWatchdogEnabled  bool                               `json:"aqua_watchdog_enabled"`
+	NotifyCmd            string                             `json:"notify_cmd,omitempty"`
+	LastTransitionReason string                             `json:"last_transition_reason,omitempty"`
+	LastTransitionAt     string                             `json:"last_transition_at,omitempty"`
+	HeadlessKeepalive    map[string]HeadlessKeepaliveStatus `json:"headless_keepalive,omitempty"`
+	Runners              map[string]WatchdogRunnerState     `json:"runners,omitempty"`
 }
 
 type WatchdogStatus struct {
-	Installed            bool                           `json:"installed"`
-	Running              bool                           `json:"running"`
-	PID                  int                            `json:"pid,omitempty"`
-	Label                string                         `json:"label"`
-	PlistPath            string                         `json:"plist_path,omitempty"`
-	StatePath            string                         `json:"state_path,omitempty"`
-	IntervalSec          int                            `json:"interval_sec,omitempty"`
-	KeepAwakeEnabled     bool                           `json:"keep_awake_enabled"`
-	KeepAwakeActive      bool                           `json:"keep_awake_active"`
-	CaffeinatePID        int                            `json:"caffeinate_pid,omitempty"`
-	AquaWatchdogEnabled  bool                           `json:"aqua_watchdog_enabled"`
-	NotifyCmd            string                         `json:"notify_cmd,omitempty"`
-	LastTransitionReason string                         `json:"last_transition_reason,omitempty"`
-	LastTransitionAt     string                         `json:"last_transition_at,omitempty"`
-	UpdatedAt            string                         `json:"updated_at,omitempty"`
-	Runners              map[string]WatchdogRunnerState `json:"runners,omitempty"`
+	Installed            bool                               `json:"installed"`
+	Running              bool                               `json:"running"`
+	PID                  int                                `json:"pid,omitempty"`
+	BinaryVersion        string                             `json:"binary_version,omitempty"`
+	Label                string                             `json:"label"`
+	PlistPath            string                             `json:"plist_path,omitempty"`
+	StatePath            string                             `json:"state_path,omitempty"`
+	IntervalSec          int                                `json:"interval_sec,omitempty"`
+	KeepAwakeEnabled     bool                               `json:"keep_awake_enabled"`
+	KeepAwakeActive      bool                               `json:"keep_awake_active"`
+	CaffeinatePID        int                                `json:"caffeinate_pid,omitempty"`
+	AquaWatchdogEnabled  bool                               `json:"aqua_watchdog_enabled"`
+	NotifyCmd            string                             `json:"notify_cmd,omitempty"`
+	LastTransitionReason string                             `json:"last_transition_reason,omitempty"`
+	LastTransitionAt     string                             `json:"last_transition_at,omitempty"`
+	UpdatedAt            string                             `json:"updated_at,omitempty"`
+	HeadlessKeepalive    map[string]HeadlessKeepaliveStatus `json:"headless_keepalive,omitempty"`
+	Runners              map[string]WatchdogRunnerState     `json:"runners,omitempty"`
 }
 
 type WatchdogOptions struct {
@@ -410,6 +414,7 @@ func (m *RunnerManager) InspectWatchdogStatus() *WatchdogStatus {
 		Installed:            plistExists,
 		Running:              ldStatus.Running(),
 		PID:                  ldStatus.PID,
+		BinaryVersion:        st.BinaryVersion,
 		Label:                WatchdogLabel,
 		PlistPath:            plistPath,
 		StatePath:            statePath,
@@ -422,13 +427,22 @@ func (m *RunnerManager) InspectWatchdogStatus() *WatchdogStatus {
 		LastTransitionReason: st.LastTransitionReason,
 		LastTransitionAt:     st.LastTransitionAt,
 		UpdatedAt:            st.UpdatedAt,
+		HeadlessKeepalive:    st.HeadlessKeepalive,
 		Runners:              st.Runners,
 	}
+	launchdVerified := ldStatus.Running() && ldStatus.PID > 0 && st.PID == ldStatus.PID
 	if !status.Running && st.PID > 0 && m.WatchdogHost == nil && m.HostFactory == nil && m.HostFactoryForUser == nil {
 		if defaultProcessAlive(st.PID) {
 			status.Running = true
 			status.PID = st.PID
 		}
+	}
+	if !launchdVerified {
+		status.BinaryVersion = ""
+	}
+	if !status.Running || status.PID <= 0 || st.PID != status.PID {
+		status.BinaryVersion = ""
+		status.HeadlessKeepalive = nil
 	}
 	if !status.Running {
 		status.KeepAwakeActive = false

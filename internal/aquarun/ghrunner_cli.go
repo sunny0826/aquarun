@@ -1265,6 +1265,7 @@ func runRunnerDoctor(argv []string) int {
 	fs := flag.NewFlagSet("aquarun runner doctor", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	common := addRunnerCommonFlags(fs, cfgPath)
+	flagFix := fs.Bool("fix", false, "Automatically apply safe non-sudo fixes before re-checking")
 	positional, err := parseRunnerFlags(fs, argv)
 	if err != nil {
 		rc, ok := runnerParseError(fs, argv, err)
@@ -1277,7 +1278,12 @@ func runRunnerDoctor(argv []string) int {
 		return 2
 	}
 	mgr, _ := common.manager()
-	report, err := mgr.Doctor()
+	var report RunnerDoctorReport
+	if *flagFix {
+		report, err = mgr.DoctorFix()
+	} else {
+		report, err = mgr.Doctor()
+	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[aquarun] ERROR: %v\n", err)
 		return 1
@@ -1290,6 +1296,13 @@ func runRunnerDoctor(argv []string) int {
 		}
 		fmt.Println(string(raw))
 		return report.ExitCode()
+	}
+	if len(report.Fixed) > 0 {
+		fmt.Println("Applied fixes:")
+		for _, item := range report.Fixed {
+			fmt.Printf("  + %s\n", item)
+		}
+		fmt.Println()
 	}
 	_, out := formatDoctorWithTTY(report.Checks, isTTY(os.Stdout))
 	fmt.Println(out)

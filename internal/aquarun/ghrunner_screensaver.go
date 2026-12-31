@@ -70,3 +70,11 @@ func EnsureOffscreenScreensaverDisabled(user, sshKey string) bool {
 	_, err := sshRun(user, sshKey, screensaverWriteCmd, nil)
 	return err == nil
 }
+
+func EnsureOffscreenScreensaverDisabledHost(host RunnerHost) bool {
+	if host == nil || strings.TrimSpace(host.User()) == "" {
+		return false
+	}
+	_, err := host.Run(screensaverWriteCmd, nil)
+	return err == nil
+}
