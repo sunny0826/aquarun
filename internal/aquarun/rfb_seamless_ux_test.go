@@ -24,18 +24,23 @@ import (
 )
 
 type mockRFBServer struct {
-	ln           net.Listener
-	wantUser     string
-	wantPass     string
-	sessionOffer bool
-	locked       atomic.Bool
-	gotDisarm    atomic.Bool
-	gotClick     atomic.Bool
-	gotReturn    atomic.Bool
-	mu           sync.Mutex
-	typedRunes   []rune
-	serverErr    error
-	wg           sync.WaitGroup
+	ln             net.Listener
+	wantUser       string
+	wantPass       string
+	sessionOffer   bool
+	serverWidth    uint16
+	serverHeight   uint16
+	displayInfoFBU []byte
+	locked         atomic.Bool
+	gotDisarm      atomic.Bool
+	gotClick       atomic.Bool
+	gotReturn      atomic.Bool
+	mu             sync.Mutex
+	clickX         uint16
+	clickY         uint16
+	typedRunes     []rune
+	serverErr      error
+	wg             sync.WaitGroup
 }
 
 func startMockAppleRFBServer(t *testing.T, wantUser, wantPass string, startLocked, sessionOffer bool) *mockRFBServer {
@@ -200,8 +205,16 @@ func (s *mockRFBServer) handleConn(conn net.Conn) error {
 	copy(extName[22:], nameBytes)
 
 	serverInit := make([]byte, 24+len(extName))
-	binary.BigEndian.PutUint16(serverInit[0:2], 1920)
-	binary.BigEndian.PutUint16(serverInit[2:4], 1080)
+	sw := s.serverWidth
+	if sw == 0 {
+		sw = 1920
+	}
+	sh := s.serverHeight
+	if sh == 0 {
+		sh = 1080
+	}
+	binary.BigEndian.PutUint16(serverInit[0:2], sw)
+	binary.BigEndian.PutUint16(serverInit[2:4], sh)
 	binary.BigEndian.PutUint32(serverInit[20:24], uint32(len(extName)))
 	copy(serverInit[24:], extName)
 	if _, err := conn.Write(serverInit); err != nil {
@@ -293,6 +306,35 @@ func (s *mockRFBServer) handleConn(conn net.Conn) error {
 	if err != nil {
 		return err
 	}
+	if len(s.displayInfoFBU) > 0 {
+		encBlk, err := aes.NewCipher(recKey[:])
+		if err != nil {
+			return err
+		}
+		encMode := cipher.NewCBCEncrypter(encBlk, recIV[:])
+		baseLen := 2 + len(s.displayInfoFBU)
+		rem := (baseLen + 20) % 16
+		fillLen := 0
+		if rem != 0 {
+			fillLen = 16 - rem
+		}
+		plain := make([]byte, baseLen+fillLen+20)
+		binary.BigEndian.PutUint16(plain[0:2], uint16(len(s.displayInfoFBU)))
+		copy(plain[2:], s.displayInfoFBU)
+		mac := sha1.New()
+		var zeroSeq [4]byte
+		mac.Write(zeroSeq[:])
+		mac.Write(plain[:baseLen+fillLen])
+		copy(plain[baseLen+fillLen:], mac.Sum(nil))
+		ct := make([]byte, len(plain))
+		encMode.CryptBlocks(ct, plain)
+		frame := make([]byte, 2+len(ct))
+		binary.BigEndian.PutUint16(frame[0:2], uint16(len(ct)))
+		copy(frame[2:], ct)
+		if _, err := conn.Write(frame); err != nil {
+			return err
+		}
+	}
 	decMode := cipher.NewCBCDecrypter(recBlk, recIV[:])
 	var seq uint32
 
@@ -349,6 +391,10 @@ func (s *mockRFBServer) handleConn(conn net.Conn) error {
 			recBlk.Decrypt(dec[:], body[2:18])
 			if dec[10] == 0xff {
 				if dec[11] == 0x01 {
+					s.mu.Lock()
+					s.clickX = binary.BigEndian.Uint16(dec[12:14])
+					s.clickY = binary.BigEndian.Uint16(dec[14:16])
+					s.mu.Unlock()
 					s.gotClick.Store(true)
 				}
 			} else if dec[0] == 0xff {
