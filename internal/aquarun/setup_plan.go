@@ -70,6 +70,7 @@ type InitPlanInput struct {
 	DevToolsOK              bool
 	AutomationModeOK        bool
 	XcodeFirstLaunchPending bool
+	XcodeLicensePending     bool
 	AquaSessionOK           bool
 	AquaDetail              string
 }
@@ -217,11 +218,17 @@ func EvaluateInitPlan(in InitPlanInput) ([]InitCheck, []InitAction, bool) {
 		autoCheck,
 		aquaCheck,
 	}
-	if !in.SkipXCUITest && in.XcodeFirstLaunchPending {
+	if !in.SkipXCUITest && in.XcodeLicensePending {
+		checks = append(checks, InitCheck{
+			Name:   "xcode_license",
+			Status: "missing",
+			Detail: "Xcode license agreement not accepted (needed for XCUITest)",
+		})
+	} else if !in.SkipXCUITest && in.XcodeFirstLaunchPending {
 		checks = append(checks, InitCheck{
 			Name:   "xcode_first_launch",
 			Status: "missing",
-			Detail: "system components or license pending (needed for XCUITest)",
+			Detail: "system components pending (needed for XCUITest)",
 		})
 	}
 
@@ -230,7 +237,8 @@ func EvaluateInitPlan(in InitPlanInput) ([]InitCheck, []InitAction, bool) {
 	}
 
 	var actions []InitAction
-	needsXCUI := !in.SkipXCUITest && (!in.DevToolsOK || !in.AutomationModeOK || in.XcodeFirstLaunchPending)
+	needsXcodeComponents := !in.SkipXCUITest && !in.XcodeLicensePending && in.XcodeFirstLaunchPending
+	needsXCUI := !in.SkipXCUITest && (!in.DevToolsOK || !in.AutomationModeOK || needsXcodeComponents)
 	hasPrivilegedAction := false
 	if !in.UserExists || (in.RemoteLoginOn && !in.PasswordlessSSHOK) || needsXCUI {
 		var covers, desc []string
@@ -248,7 +256,7 @@ func EvaluateInitPlan(in InitPlanInput) ([]InitCheck, []InitAction, bool) {
 		if !in.SkipXCUITest && !in.AutomationModeOK {
 			covers = append(covers, "automation_mode")
 		}
-		if !in.SkipXCUITest && in.XcodeFirstLaunchPending {
+		if needsXcodeComponents {
 			covers = append(covers, "xcode_first_launch")
 		}
 		if needsXCUI {
@@ -263,6 +271,17 @@ func EvaluateInitPlan(in InitPlanInput) ([]InitCheck, []InitAction, bool) {
 			Command:          BuildPrivilegedInitCommand(in.ExecutablePath, in.User, in.SSHPubKeyPath, in.SkipXCUITest),
 			AgentInstruction: "Do not run sudo yourself or ask for passwords in chat. Give the user this exact command to run in their interactive terminal, wait for confirmation, then re-run recheck_command.",
 			Covers:           covers,
+		})
+	}
+	if !in.SkipXCUITest && in.XcodeLicensePending {
+		actions = append(actions, InitAction{
+			ID:               "xcode_license",
+			Kind:             "user_sudo",
+			Actor:            "user",
+			Summary:          "Accept the Xcode license agreement manually, then complete first-launch setup",
+			Command:          "sudo xcodebuild -license && sudo xcodebuild -runFirstLaunch",
+			AgentInstruction: "Do not run sudo or accept license agreements yourself. Give the user this exact command to review and accept the Xcode license in their interactive terminal, then re-run recheck_command.",
+			Covers:           []string{"xcode_license"},
 		})
 	}
 
@@ -314,7 +333,7 @@ func EvaluateInitPlan(in InitPlanInput) ([]InitCheck, []InitAction, bool) {
 		})
 	}
 
-	ready := in.UserExists && in.RemoteLoginOn && in.ScreenSharingOn && in.PasswordlessSSHOK && in.AquaSessionOK && !needsXCUI
+	ready := in.UserExists && in.RemoteLoginOn && in.ScreenSharingOn && in.PasswordlessSSHOK && in.AquaSessionOK && !needsXCUI && (in.SkipXCUITest || !in.XcodeLicensePending)
 	return checks, actions, ready
 }
 
@@ -423,7 +442,12 @@ func RunNonInteractiveInit(opts nonInteractiveInitOptions) int {
 	if !opts.SkipXCUITest {
 		planIn.DevToolsOK = isDevToolsSecurityEnabled()
 		planIn.AutomationModeOK = isAutomationModeEnabled()
-		planIn.XcodeFirstLaunchPending = needsXcodeFirstLaunch()
+		switch inspectXcodeFirstLaunch() {
+		case xcodeFirstLaunchComponentsPending:
+			planIn.XcodeFirstLaunchPending = true
+		case xcodeFirstLaunchLicensePending:
+			planIn.XcodeLicensePending = true
+		}
 	}
 	if planIn.UserExists {
 		raw, err := exec.Command("ioreg", "-n", "Root", "-d1", "-a").Output()

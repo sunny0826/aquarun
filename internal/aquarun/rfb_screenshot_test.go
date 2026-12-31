@@ -486,6 +486,7 @@ func TestContractXcodeDoctorPruneAndRFBScreenshot(t *testing.T) {
 	TestEvaluateXcodeFirstLaunchCheck(t)
 	TestApplyPrivilegedXcodeFirstLaunch(t)
 	TestEvaluateInitPlanXcodeFirstLaunchPending(t)
+	TestDefaultCheckXcodeFirstLaunchIgnoresCallerPATH(t)
 	TestPruneStaleRemoteBinariesShellSafety(t)
 	TestPruneStaleRemoteBinariesFailClosedOnUnreadablePlist(t)
 	TestCaptureHeadlessRFBScreenshotEndToEndEncrypted(t)
