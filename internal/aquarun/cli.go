@@ -61,7 +61,11 @@ func preScanConfigFlag(argv []string) string {
 
 func Main(argv []string) int {
 	if len(argv) >= 2 && argv[0] == "_exec" {
-		return ExecJobFile(argv[1])
+		fallbackExit := filepath.Join(filepath.Dir(argv[1]), "exit_code")
+		if len(argv) >= 3 && strings.TrimSpace(argv[2]) != "" {
+			fallbackExit = argv[2]
+		}
+		return ExecJobFile(argv[1], fallbackExit)
 	}
 	if len(argv) >= 1 {
 		switch argv[0] {

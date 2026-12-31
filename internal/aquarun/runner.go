@@ -14,7 +14,6 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -49,7 +48,20 @@ type RunOptions struct {
 	ExtraPaths    []string
 	Output        io.Writer
 	NoGUILock     bool
+	sshRunFn      func(user, sshKey, remoteCmd string, stdin []byte) ([]byte, error)
+	probeWorkerFn func(ctx context.Context, user, sshKey string, uid int, label string) (LaunchdStatus, error)
+	pollInterval  time.Duration
+	probeInterval time.Duration
+	nowFn         func() time.Time
 }
+
+type sshRunFunc func(user, sshKey, remoteCmd string, stdin []byte) ([]byte, error)
+
+const (
+	defaultWorkerPollInterval  = 250 * time.Millisecond
+	defaultWorkerProbeInterval = 2 * time.Second
+	workerDeadConfirmations    = 2
+)
 
 func sshControlArgsForHome(home, user, sshKey string) []string {
 	home = strings.TrimSpace(home)
@@ -83,20 +95,27 @@ func sshControlArgs(user, sshKey string) []string {
 }
 
 func sshRun(user, sshKey, remoteCmd string, stdin []byte) ([]byte, error) {
+	return sshRunContext(context.Background(), user, sshKey, remoteCmd, stdin)
+}
+
+func sshRunContext(ctx context.Context, user, sshKey, remoteCmd string, stdin []byte) ([]byte, error) {
 	base := SSHBaseArgs(user, sshKey)
 	ctrl := sshControlArgs(user, sshKey)
 	args := make([]string, 0, len(ctrl)+len(base)+1)
 	args = append(args, ctrl...)
 	args = append(args, base...)
 	args = append(args, remoteCmd)
-	cmd := exec.Command("ssh", args...)
+	cmd := exec.CommandContext(ctx, "ssh", args...)
 	if stdin != nil {
 		cmd.Stdin = bytes.NewReader(stdin)
 	}
 	return cmd.CombinedOutput()
 }
 
-func ensureRemoteBinary(user, sshKey, sharedRoot string) (string, error) {
+func ensureRemoteBinary(user, sshKey, sharedRoot string, runSSH sshRunFunc) (string, error) {
+	if runSSH == nil {
+		runSSH = sshRun
+	}
 	exe, err := os.Executable()
 	if err != nil {
 		return "", fmt.Errorf("resolve executable: %w", err)
@@ -112,7 +131,7 @@ func ensureRemoteBinary(user, sshKey, sharedRoot string) (string, error) {
 	binDir := filepath.Join(sharedRoot, "bin")
 	remoteBin := filepath.Join(binDir, "aquarun-"+hex.EncodeToString(sum[:6]))
 	checkCmd := fmt.Sprintf("[ -x %s ] && echo READY", ShellQuote(remoteBin))
-	if out, err := sshRun(user, sshKey, checkCmd, nil); err == nil && strings.Contains(string(out), "READY") {
+	if out, err := runSSH(user, sshKey, checkCmd, nil); err == nil && strings.Contains(string(out), "READY") {
 		return remoteBin, nil
 	}
 	tmpBin := fmt.Sprintf("%s.tmp.%d", remoteBin, time.Now().UnixNano())
@@ -121,7 +140,7 @@ func ensureRemoteBinary(user, sshKey, sharedRoot string) (string, error) {
 		ShellQuote(binDir), ShellQuote(sharedRoot), ShellQuote(binDir),
 		ShellQuote(tmpBin), ShellQuote(tmpBin), ShellQuote(tmpBin), ShellQuote(remoteBin),
 	)
-	if out, err := sshRun(user, sshKey, uploadCmd, data); err != nil {
+	if out, err := runSSH(user, sshKey, uploadCmd, data); err != nil {
 		return "", fmt.Errorf("stage aquarun binary for %s: %w (%s)", user, err, strings.TrimSpace(string(out)))
 	}
 	return remoteBin, nil
@@ -134,6 +153,26 @@ func randomHex(n int) string {
 }
 
 func RunInAquaSession(opts RunOptions) (int, error) {
+	runSSH := opts.sshRunFn
+	if runSSH == nil {
+		runSSH = sshRun
+	}
+	probeWorker := opts.probeWorkerFn
+	if probeWorker == nil {
+		probeWorker = probeLaunchAgentOverSSH
+	}
+	pollInterval := opts.pollInterval
+	if pollInterval <= 0 {
+		pollInterval = defaultWorkerPollInterval
+	}
+	probeInterval := opts.probeInterval
+	if probeInterval <= 0 {
+		probeInterval = defaultWorkerProbeInterval
+	}
+	nowFn := opts.nowFn
+	if nowFn == nil {
+		nowFn = time.Now
+	}
 	if !opts.NoGUILock {
 		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 		lock, lockErr := AcquireGUILock(ctx, GUILockOptions{
@@ -157,7 +196,7 @@ func RunInAquaSession(opts RunOptions) (int, error) {
 		}
 		defer func() { _ = lock.Release() }()
 	}
-	remoteBin, err := ensureRemoteBinary(opts.User, opts.SSHKey, opts.SharedRoot)
+	remoteBin, err := ensureRemoteBinary(opts.User, opts.SSHKey, opts.SharedRoot, runSSH)
 	if err != nil {
 		return 1, err
 	}
@@ -185,95 +224,64 @@ func RunInAquaSession(opts RunOptions) (int, error) {
 	if err != nil {
 		return 1, err
 	}
-	plistBytes := buildLaunchAgentPlist(label, []string{remoteBin, "_exec", jobPath}, DefaultPath, logPath)
+	plistBytes := buildLaunchAgentPlist(label, []string{remoteBin, "_exec", jobPath, exitFile}, DefaultPath, logPath)
 
 	prepCmd := fmt.Sprintf(
 		"mkdir -p %s && chmod 755 %s %s %s && : > %s && chmod 644 %s",
 		ShellQuote(runDir), ShellQuote(opts.SharedRoot), ShellQuote(filepath.Join(opts.SharedRoot, "runs")),
 		ShellQuote(runDir), ShellQuote(logPath), ShellQuote(logPath),
 	)
-	if out, err := sshRun(opts.User, opts.SSHKey, prepCmd, nil); err != nil {
+	if out, err := runSSH(opts.User, opts.SSHKey, prepCmd, nil); err != nil {
 		return 1, fmt.Errorf("prepare run dir: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
-	if out, err := sshRun(opts.User, opts.SSHKey, fmt.Sprintf("cat > %s && chmod 644 %s", ShellQuote(jobPath), ShellQuote(jobPath)), jobBytes); err != nil {
+	if out, err := runSSH(opts.User, opts.SSHKey, fmt.Sprintf("cat > %s && chmod 644 %s", ShellQuote(jobPath), ShellQuote(jobPath)), jobBytes); err != nil {
 		return 1, fmt.Errorf("write job spec: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
-	if out, err := sshRun(opts.User, opts.SSHKey, fmt.Sprintf("cat > %s && chmod 644 %s", ShellQuote(plistPath), ShellQuote(plistPath)), plistBytes); err != nil {
+	if out, err := runSSH(opts.User, opts.SSHKey, fmt.Sprintf("cat > %s && chmod 644 %s", ShellQuote(plistPath), ShellQuote(plistPath)), plistBytes); err != nil {
 		return 1, fmt.Errorf("write launch agent plist: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
 
 	bootCmd := fmt.Sprintf("launchctl bootout gui/%d/%s 2>/dev/null || true; launchctl bootstrap gui/%d %s", opts.UID, label, opts.UID, ShellQuote(plistPath))
-	if out, err := sshRun(opts.User, opts.SSHKey, bootCmd, nil); err != nil {
+	if out, err := runSSH(opts.User, opts.SSHKey, bootCmd, nil); err != nil {
 		return 1, fmt.Errorf("bootstrap gui/%d launch agent: %w (%s)", opts.UID, err, strings.TrimSpace(string(out)))
 	}
 
 	defer func() {
 		cleanup := fmt.Sprintf("launchctl bootout gui/%d/%s 2>/dev/null || true; rm -rf %s", opts.UID, label, ShellQuote(runDir))
-		_, _ = sshRun(opts.User, opts.SSHKey, cleanup, nil)
+		_, _ = runSSH(opts.User, opts.SSHKey, cleanup, nil)
 	}()
 
-	sigCh := make(chan os.Signal, 2)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-	defer signal.Stop(sigCh)
-
-	outWriter := opts.Output
-	if outWriter == nil {
-		outWriter = os.Stdout
-	}
-	var offset int64
-	drainLog := func() {
-		f, err := os.Open(logPath)
-		if err != nil {
-			return
-		}
-		defer f.Close()
-		if _, err := f.Seek(offset, io.SeekStart); err != nil {
-			return
-		}
-		n, _ := io.Copy(outWriter, f)
-		offset += n
-	}
-
-	deadline := time.Now().Add(time.Duration(opts.Timeout) * time.Second)
-	for {
-		drainLog()
-		if raw, err := os.ReadFile(exitFile); err == nil {
-			drainLog()
-			rc, parseErr := strconv.Atoi(strings.TrimSpace(string(raw)))
-			if parseErr != nil {
-				return 1, fmt.Errorf("invalid exit code %q", strings.TrimSpace(string(raw)))
-			}
-			return rc, nil
-		}
-		if time.Now().After(deadline) {
-			drainLog()
-			fmt.Fprintf(os.Stderr, "\n[aquarun] Timed out after %ds\n", opts.Timeout)
-			return 124, nil
-		}
-		select {
-		case <-sigCh:
-			drainLog()
-			fmt.Fprintln(os.Stderr, "\n[aquarun] Interrupted; stopping offscreen Aqua job...")
-			return 130, nil
-		case <-time.After(250 * time.Millisecond):
-		}
-	}
+	return waitForWorker(workerWaitOptions{
+		User:          opts.User,
+		SSHKey:        opts.SSHKey,
+		UID:           opts.UID,
+		Label:         label,
+		LogPath:       logPath,
+		ExitFile:      exitFile,
+		Timeout:       opts.Timeout,
+		Output:        opts.Output,
+		ProbeWorker:   probeWorker,
+		PollInterval:  pollInterval,
+		ProbeInterval: probeInterval,
+		Now:           nowFn,
+	})
 }
 
-func ExecJobFile(path string) int {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "[aquarun] read job spec: %v\n", err)
-		return 1
+func writeExitCode(exitFile string, rc int) error {
+	tmp := exitFile + ".tmp"
+	if err := os.WriteFile(tmp, []byte(fmt.Sprintf("%d\n", rc)), 0o644); err != nil {
+		return err
 	}
-	var spec JobSpec
-	if err := json.Unmarshal(raw, &spec); err != nil {
-		fmt.Fprintf(os.Stderr, "[aquarun] parse job spec: %v\n", err)
-		return 1
-	}
+	return os.Rename(tmp, exitFile)
+}
+
+func ExecJobFile(path, fallbackExitFile string) int {
+	exitFile := strings.TrimSpace(fallbackExitFile)
 	rc := 1
+	parsed := false
+	var spec JobSpec
 	defer func() {
-		if spec.WorkspaceRoot != "" && spec.CallerUser != "" {
+		if parsed && spec.WorkspaceRoot != "" && spec.CallerUser != "" {
 			acl := fmt.Sprintf("user:%s allow read,write,execute,delete,append,file_inherit,directory_inherit", spec.CallerUser)
 			aclPaths := cleanRelPaths(append(append([]string{}, spec.PreservePaths...), spec.SyncBackPaths...))
 			for _, rel := range aclPaths {
@@ -283,10 +291,24 @@ func ExecJobFile(path string) int {
 				}
 			}
 		}
-		if spec.ExitFile != "" {
-			_ = os.WriteFile(spec.ExitFile, []byte(fmt.Sprintf("%d\n", rc)), 0o644)
+		if exitFile != "" {
+			_ = writeExitCode(exitFile, rc)
 		}
 	}()
+
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[aquarun] read job spec: %v\n", err)
+		return 1
+	}
+	if err := json.Unmarshal(raw, &spec); err != nil {
+		fmt.Fprintf(os.Stderr, "[aquarun] parse job spec: %v\n", err)
+		return 1
+	}
+	parsed = true
+	if spec.ExitFile != "" {
+		exitFile = spec.ExitFile
+	}
 
 	home, _ := os.UserHomeDir()
 	pathEnv := BuildExecPath(home, spec.ExtraPaths)
@@ -327,6 +349,7 @@ func ExecJobFile(path string) int {
 
 	if len(spec.Command) == 0 {
 		fmt.Fprintln(os.Stderr, "[aquarun] empty command in job spec")
+		rc = 2
 		return 2
 	}
 	bin := spec.Command[0]

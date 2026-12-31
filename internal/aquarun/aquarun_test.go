@@ -159,7 +159,7 @@ func TestExecJobFileRunsCommandAndWritesExitCode(t *testing.T) {
 	if err := os.WriteFile(jobPath, raw, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if rc := ExecJobFile(jobPath); rc != 0 {
+	if rc := ExecJobFile(jobPath, ""); rc != 0 {
 		t.Fatalf("expected rc=0, got %d", rc)
 	}
 	got, err := os.ReadFile(exitFile)
