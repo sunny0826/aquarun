@@ -42,7 +42,11 @@ Use when the user asks to set up/init `aquarun`, `aquarun` is missing, or `aquar
    ```bash
    aquarun --stage-asset MODEL_PATH=/path/to/model.gguf -- pytest tests/ui/
    ```
-4. Skip `aquarun` for headless unit tests (`go test`, `vitest`, `pytest` without GUI) that do not open windows.
+4. Capture a zero-TCC PNG screenshot of the offscreen desktop directly via encrypted loopback RFB (requires `aquarun connect --save-keychain`, supports `--display main|all|<index>` and `--json`):
+   ```bash
+   aquarun screenshot -o offscreen.png
+   ```
+5. Skip `aquarun` for headless unit tests (`go test`, `vitest`, `pytest` without GUI) that do not open windows.
 
 ## Workflow 3: Manage macOS GitHub Runners (`aquarun runner`)
 

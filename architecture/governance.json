@@ -19,6 +19,7 @@
     "connect",
     "runner",
     "peek",
+    "screenshot",
     "auto",
     "status",
     "clean",
@@ -185,6 +186,11 @@
       "id": "CTR-017",
       "name": "headless_rfb_keepalive_and_seamless_ux_contracts",
       "enforced_by": "TestContractHeadlessRFBAndSeamlessUX"
+    },
+    {
+      "id": "CTR-018",
+      "name": "xcode_doctor_staged_bin_prune_and_rfb_screenshot_contracts",
+      "enforced_by": "TestContractXcodeDoctorPruneAndRFBScreenshot"
     }
   ]
 }

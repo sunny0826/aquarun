@@ -28,9 +28,10 @@ type mockRFBServer struct {
 	wantUser       string
 	wantPass       string
 	sessionOffer   bool
-	serverWidth    uint16
-	serverHeight   uint16
-	displayInfoFBU []byte
+	serverWidth      uint16
+	serverHeight     uint16
+	displayInfoFBU   []byte
+	onEncryptedReady func(conn net.Conn, encMode cipher.BlockMode) error
 	locked         atomic.Bool
 	gotDisarm      atomic.Bool
 	gotClick       atomic.Bool
@@ -309,6 +310,16 @@ func (s *mockRFBServer) handleConn(conn net.Conn) error {
 	recBlk, err := aes.NewCipher(recKey[:])
 	if err != nil {
 		return err
+	}
+	if s.onEncryptedReady != nil {
+		encBlk, err := aes.NewCipher(recKey[:])
+		if err != nil {
+			return err
+		}
+		encMode := cipher.NewCBCEncrypter(encBlk, recIV[:])
+		if err := s.onEncryptedReady(conn, encMode); err != nil {
+			return err
+		}
 	}
 	if len(s.displayInfoFBU) > 0 {
 		encBlk, err := aes.NewCipher(recKey[:])

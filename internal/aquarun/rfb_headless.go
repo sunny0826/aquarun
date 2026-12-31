@@ -322,6 +322,40 @@ func parseIoregUserLockState(raw []byte, user string) (bool, error) {
 }
 
 func DialHeadlessRFB(ctx context.Context, opts RFBClientOptions) (*RFBClient, error) {
+	client, err := dialHeadlessRFBBase(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	if err := client.sendMessage(rfbBuildSetPixelFormat()); err != nil {
+		_ = client.Close()
+		return nil, err
+	}
+	if err := client.sendMessage(rfbBuildSetEncodings()); err != nil {
+		_ = client.Close()
+		return nil, err
+	}
+	if err := client.sendMessage(rfbBuildAutoFramebufferUpdate(rfbArmIntervalUS, 0, 0, 64, 64)); err != nil {
+		_ = client.Close()
+		return nil, err
+	}
+
+	conn := client.conn
+	decMode := client.decMode
+	go func() {
+		consumeEncryptedRFBServerFrames(conn, decMode, func(body []byte) {
+			if pt, ok := parseRFBDisplayInfoClickPoint(body, client.width, client.height); ok {
+				client.mu.Lock()
+				client.displayClick = pt
+				client.hasDisplayClick = true
+				client.mu.Unlock()
+			}
+		})
+		close(client.done)
+	}()
+	return client, nil
+}
+
+func dialHeadlessRFBBase(ctx context.Context, opts RFBClientOptions) (*RFBClient, error) {
 	addr := strings.TrimSpace(opts.Addr)
 	if addr == "" {
 		addr = DefaultHeadlessRFBAddr
@@ -554,32 +588,6 @@ func DialHeadlessRFB(ctx context.Context, opts RFBClientOptions) (*RFBClient, er
 	}
 	stopCancel()
 	_ = conn.SetDeadline(time.Time{})
-
-	if err := client.sendMessage(rfbBuildSetPixelFormat()); err != nil {
-		_ = client.Close()
-		return nil, err
-	}
-	if err := client.sendMessage(rfbBuildSetEncodings()); err != nil {
-		_ = client.Close()
-		return nil, err
-	}
-	if err := client.sendMessage(rfbBuildAutoFramebufferUpdate(rfbArmIntervalUS, 0, 0, 64, 64)); err != nil {
-		_ = client.Close()
-		return nil, err
-	}
-
-	decMode := client.decMode
-	go func() {
-		consumeEncryptedRFBServerFrames(conn, decMode, func(body []byte) {
-			if pt, ok := parseRFBDisplayInfoClickPoint(body, client.width, client.height); ok {
-				client.mu.Lock()
-				client.displayClick = pt
-				client.hasDisplayClick = true
-				client.mu.Unlock()
-			}
-		})
-		close(client.done)
-	}()
 	return client, nil
 }
 
