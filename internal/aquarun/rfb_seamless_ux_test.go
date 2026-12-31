@@ -24,27 +24,27 @@ import (
 )
 
 type mockRFBServer struct {
-	ln             net.Listener
-	wantUser       string
-	wantPass       string
-	sessionOffer   bool
+	ln               net.Listener
+	wantUser         string
+	wantPass         string
+	sessionOffer     bool
 	serverWidth      uint16
 	serverHeight     uint16
 	displayInfoFBU   []byte
 	onEncryptedReady func(conn net.Conn, encMode cipher.BlockMode) error
-	locked         atomic.Bool
-	gotDisarm      atomic.Bool
-	gotClick       atomic.Bool
-	gotReturn      atomic.Bool
-	gotClearField  atomic.Bool
-	dialCount      atomic.Int32
-	mu             sync.Mutex
-	clickX         uint16
-	clickY         uint16
-	typedRunes     []rune
-	selectedAll    bool
-	serverErr      error
-	wg             sync.WaitGroup
+	locked           atomic.Bool
+	gotDisarm        atomic.Bool
+	gotClick         atomic.Bool
+	gotReturn        atomic.Bool
+	gotClearField    atomic.Bool
+	dialCount        atomic.Int32
+	mu               sync.Mutex
+	clickX           uint16
+	clickY           uint16
+	typedRunes       []rune
+	selectedAll      bool
+	serverErr        error
+	wg               sync.WaitGroup
 }
 
 func startMockAppleRFBServer(t *testing.T, wantUser, wantPass string, startLocked, sessionOffer bool) *mockRFBServer {

@@ -145,6 +145,56 @@ func TestPruneStaleRemoteBinariesFailClosedOnUnreadablePlist(t *testing.T) {
 	}
 }
 
+func TestPruneStaleRemoteBinariesZshEmptyRunsAndEmptyBin(t *testing.T) {
+	zshPath, err := exec.LookPath("zsh")
+	if err != nil {
+		t.Skip("zsh not installed")
+	}
+	root := filepath.Join(t.TempDir(), "R&D")
+	binDir := filepath.Join(root, "bin")
+	runsDir := filepath.Join(root, "runs")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(runsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	keepBin := filepath.Join(binDir, "aquarun-001122334455")
+	staleBin := filepath.Join(binDir, "aquarun-aabbccddeeff")
+	if err := os.WriteFile(keepBin, []byte("bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(staleBin, []byte("bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	pruneCmd := buildPruneStaleRemoteBinariesCmd(binDir, runsDir, keepBin, true)
+	checkCmd := "[ -x " + ShellQuote(keepBin) + " ] && { " + pruneCmd + "; echo READY; }"
+	out, runErr := exec.Command(zshPath, "-f", "-c", checkCmd).CombinedOutput()
+	if runErr != nil {
+		t.Fatalf("zsh -f -c failed on empty runs dir: %v (%s)", runErr, string(out))
+	}
+	if !strings.Contains(string(out), "READY") || parsePrunedCount(string(out)) != 1 {
+		t.Fatalf("unexpected zsh output: %q", string(out))
+	}
+	if _, err := os.Stat(staleBin); !os.IsNotExist(err) {
+		t.Fatalf("expected stale binary removed under zsh, stat err=%v", err)
+	}
+
+	emptyBin := filepath.Join(root, "empty-bin")
+	if err := os.MkdirAll(emptyBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	emptyCmd := buildPruneStaleRemoteBinariesCmd(emptyBin, runsDir, filepath.Join(emptyBin, "aquarun-001122334455"), true)
+	out2, err2 := exec.Command(zshPath, "-f", "-c", emptyCmd).CombinedOutput()
+	if err2 != nil {
+		t.Fatalf("zsh -f -c failed on empty bin dir: %v (%s)", err2, string(out2))
+	}
+	if parsePrunedCount(string(out2)) != 0 {
+		t.Fatalf("expected PRUNED=0 on empty bin dir, got %q", string(out2))
+	}
+}
+
 func TestEnsureRemoteBinaryPrunesOnHitAndUpload(t *testing.T) {
 	sharedRoot := t.TempDir()
 	var hitCmds []string

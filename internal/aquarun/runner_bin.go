@@ -83,7 +83,7 @@ func buildPruneStaleRemoteBinariesCmd(binDir, runsDir, keepPath string, emitCoun
 	if emitCount {
 		b.WriteString("; printf 'PRUNED=%d\\n' \"$pruned\"")
 	}
-	return b.String()
+	return "/bin/sh -c " + ShellQuote(b.String())
 }
 
 func pruneStaleRemoteBinaries(user, sshKey, sharedRoot string, runSSH sshRunFunc) int {
