@@ -999,6 +999,32 @@ func TestHeadlessReviewRegressions(t *testing.T) {
 		}
 	})
 
+	t.Run("local_pid_fallback_never_authorizes_sigusr1", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		e := WatchdogEngine{
+			AquaWatchdog: true,
+			StatePath:    WatchdogStatePath(home),
+			EventsPath:   filepath.Join(home, "events.jsonl"),
+			LogWriter:    io.Discard,
+		}
+		defer e.Shutdown()
+		if err := e.Step(); err != nil {
+			t.Fatalf("Step failed: %v", err)
+		}
+		m := &RunnerManager{}
+		ws := m.InspectWatchdogStatus()
+		if ws == nil {
+			t.Fatal("expected non-nil watchdog status")
+		}
+		if watchdogSupportsSIGUSR1(ws) {
+			t.Fatalf("unverified local PID fallback must not authorize SIGUSR1: %+v", ws)
+		}
+		if ws.BinaryVersion != "" {
+			t.Fatalf("expected empty BinaryVersion without launchd PID verification, got %q", ws.BinaryVersion)
+		}
+	})
+
 	t.Run("clear_stale_auth_failed_before_retry_dial", func(t *testing.T) {
 		home := t.TempDir()
 		t.Setenv("HOME", home)

@@ -753,7 +753,7 @@ func TestTopologyBidirectionalVerification(t *testing.T) {
 		switch control {
 		case "sigusr1-version-and-pid-match":
 			mustContainFile(t, root, "internal/aquarun/setup.go", "watchdogSupportsSIGUSR1", "syscall.SIGUSR1")
-			mustContainFile(t, root, "internal/aquarun/ghrunner_watchdog.go", "st.PID != status.PID")
+			mustContainFile(t, root, "internal/aquarun/ghrunner_watchdog.go", "ldStatus.Running() && ldStatus.PID > 0 && st.PID == ldStatus.PID", "st.PID != status.PID")
 		case "same-uid-only":
 			mustContainFile(t, root, "internal/aquarun/setup.go", "signalRunningWatchdogWake", "syscall.Kill")
 		case "reset-backoff-and-rescan":

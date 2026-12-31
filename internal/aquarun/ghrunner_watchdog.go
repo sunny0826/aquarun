@@ -430,11 +430,15 @@ func (m *RunnerManager) InspectWatchdogStatus() *WatchdogStatus {
 		HeadlessKeepalive:    st.HeadlessKeepalive,
 		Runners:              st.Runners,
 	}
+	launchdVerified := ldStatus.Running() && ldStatus.PID > 0 && st.PID == ldStatus.PID
 	if !status.Running && st.PID > 0 && m.WatchdogHost == nil && m.HostFactory == nil && m.HostFactoryForUser == nil {
 		if defaultProcessAlive(st.PID) {
 			status.Running = true
 			status.PID = st.PID
 		}
+	}
+	if !launchdVerified {
+		status.BinaryVersion = ""
 	}
 	if !status.Running || status.PID <= 0 || st.PID != status.PID {
 		status.BinaryVersion = ""
