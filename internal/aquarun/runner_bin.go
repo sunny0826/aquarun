@@ -53,6 +53,7 @@ func buildPruneStaleRemoteBinariesCmd(binDir, runsDir, keepPath string, emitCoun
 	b.WriteString("base=\"${f##*/}\"; ")
 	b.WriteString("case \"$base\" in ")
 	b.WriteString("aquarun-" + stagedBinaryHexGlob + ".tmp.[0-9]*) ")
+	b.WriteString("case \"${base##*.tmp.}\" in ''|*[!0-9]*) continue ;; esac; ")
 	b.WriteString("if [ -n \"$(find \"$f\" -maxdepth 0 -mmin +60 2>/dev/null)\" ]; then rm -f \"$f\" 2>/dev/null && pruned=$((pruned+1)) || true; fi; ")
 	b.WriteString("continue ;; ")
 	b.WriteString("aquarun-" + stagedBinaryHexGlob + ") ;; ")

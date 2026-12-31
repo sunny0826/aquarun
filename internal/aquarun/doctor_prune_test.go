@@ -60,11 +60,12 @@ func TestPruneStaleRemoteBinariesShellSafety(t *testing.T) {
 	inUseBin := filepath.Join(binDir, "aquarun-deadbeefcafe")
 	freshTmp := filepath.Join(binDir, "aquarun-abcdef012345.tmp.12345")
 	oldTmp := filepath.Join(binDir, "aquarun-fedcba987654.tmp.11111")
+	oldTmpBak := filepath.Join(binDir, "aquarun-fedcba987654.tmp.11111.bak")
 	unmanaged1 := filepath.Join(binDir, "aquarun-helper")
 	unmanaged2 := filepath.Join(binDir, "aquarun-short123")
 	unrelated := filepath.Join(binDir, "helper-other")
 
-	for _, p := range []string{keepBin, staleBin1, staleBin2, inUseBin, freshTmp, oldTmp, unmanaged1, unmanaged2, unrelated} {
+	for _, p := range []string{keepBin, staleBin1, staleBin2, inUseBin, freshTmp, oldTmp, oldTmpBak, unmanaged1, unmanaged2, unrelated} {
 		if err := os.WriteFile(p, []byte("bin"), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -74,8 +75,10 @@ func TestPruneStaleRemoteBinariesShellSafety(t *testing.T) {
 		t.Fatal(err)
 	}
 	oldTime := time.Now().Add(-2 * time.Hour)
-	if err := os.Chtimes(oldTmp, oldTime, oldTime); err != nil {
-		t.Fatal(err)
+	for _, p := range []string{oldTmp, oldTmpBak} {
+		if err := os.Chtimes(p, oldTime, oldTime); err != nil {
+			t.Fatal(err)
+		}
 	}
 	plistBytes := buildLaunchAgentPlist("local.aquarun.run-active", []string{inUseBin, "_exec", "/tmp/job.json"}, DefaultPath, "/tmp/out.log")
 	if !strings.Contains(string(plistBytes), "R&amp;D") {
@@ -94,7 +97,7 @@ func TestPruneStaleRemoteBinariesShellSafety(t *testing.T) {
 		t.Fatalf("expected PRUNED=3 (2 stale + 1 old tmp), got %d (out=%q)", got, string(out))
 	}
 
-	for _, mustExist := range []string{keepBin, inUseBin, freshTmp, unmanaged1, unmanaged2, unrelated, symlinkBin} {
+	for _, mustExist := range []string{keepBin, inUseBin, freshTmp, oldTmpBak, unmanaged1, unmanaged2, unrelated, symlinkBin} {
 		if _, err := os.Lstat(mustExist); err != nil {
 			t.Fatalf("expected %s to be preserved: %v", filepath.Base(mustExist), err)
 		}
