@@ -503,6 +503,7 @@ func RunPrivilegedInit(opts privilegedInitOptions) int {
 		} else {
 			fmt.Println("      Automation Mode already enabled")
 		}
+		applyPrivilegedXcodeFirstLaunch(os.Stdout, os.Stderr)
 	}
 
 	applyPrivilegedPowerSetting(opts.SkipPower, os.Stdout, os.Stderr)

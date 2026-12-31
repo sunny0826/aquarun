@@ -56,21 +56,22 @@ type InitReport struct {
 }
 
 type InitPlanInput struct {
-	User              string
-	ConfigPath        string
-	ExecutablePath    string
-	SSHPubKeyPath     string
-	SkipXCUITest      bool
-	UserExists        bool
-	UserSelfError     string
-	TargetUID         int
-	RemoteLoginOn     bool
-	ScreenSharingOn   bool
-	PasswordlessSSHOK bool
-	DevToolsOK        bool
-	AutomationModeOK  bool
-	AquaSessionOK     bool
-	AquaDetail        string
+	User                    string
+	ConfigPath              string
+	ExecutablePath          string
+	SSHPubKeyPath           string
+	SkipXCUITest            bool
+	UserExists              bool
+	UserSelfError           string
+	TargetUID               int
+	RemoteLoginOn           bool
+	ScreenSharingOn         bool
+	PasswordlessSSHOK       bool
+	DevToolsOK              bool
+	AutomationModeOK        bool
+	XcodeFirstLaunchPending bool
+	AquaSessionOK           bool
+	AquaDetail              string
 }
 
 type nonInteractiveInitOptions struct {
@@ -216,13 +217,20 @@ func EvaluateInitPlan(in InitPlanInput) ([]InitCheck, []InitAction, bool) {
 		autoCheck,
 		aquaCheck,
 	}
+	if !in.SkipXCUITest && in.XcodeFirstLaunchPending {
+		checks = append(checks, InitCheck{
+			Name:   "xcode_first_launch",
+			Status: "missing",
+			Detail: "system components or license pending (needed for XCUITest)",
+		})
+	}
 
 	if in.UserSelfError != "" {
 		return checks, nil, false
 	}
 
 	var actions []InitAction
-	needsXCUI := !in.SkipXCUITest && (!in.DevToolsOK || !in.AutomationModeOK)
+	needsXCUI := !in.SkipXCUITest && (!in.DevToolsOK || !in.AutomationModeOK || in.XcodeFirstLaunchPending)
 	hasPrivilegedAction := false
 	if !in.UserExists || (in.RemoteLoginOn && !in.PasswordlessSSHOK) || needsXCUI {
 		var covers, desc []string
@@ -239,6 +247,9 @@ func EvaluateInitPlan(in InitPlanInput) ([]InitCheck, []InitAction, bool) {
 		}
 		if !in.SkipXCUITest && !in.AutomationModeOK {
 			covers = append(covers, "automation_mode")
+		}
+		if !in.SkipXCUITest && in.XcodeFirstLaunchPending {
+			covers = append(covers, "xcode_first_launch")
 		}
 		if needsXCUI {
 			desc = append(desc, "enable XCUITest switches")
@@ -412,6 +423,7 @@ func RunNonInteractiveInit(opts nonInteractiveInitOptions) int {
 	if !opts.SkipXCUITest {
 		planIn.DevToolsOK = isDevToolsSecurityEnabled()
 		planIn.AutomationModeOK = isAutomationModeEnabled()
+		planIn.XcodeFirstLaunchPending = needsXcodeFirstLaunch()
 	}
 	if planIn.UserExists {
 		raw, err := exec.Command("ioreg", "-n", "Root", "-d1", "-a").Output()

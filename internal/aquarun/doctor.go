@@ -1,9 +1,7 @@
 package aquarun
 
 import (
-	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -326,59 +324,6 @@ func printDoctorResultWithFixed(checks []DoctorCheck, fixed []string, asJSON boo
 	rc, out := formatDoctorWithTTY(checks, isTTY(os.Stdout))
 	fmt.Println(out)
 	return rc
-}
-
-var checkXcodeFirstLaunchFn = defaultCheckXcodeFirstLaunch
-
-func isXcodeAppDeveloperDir(devDir string) bool {
-	trimmed := strings.TrimRight(strings.TrimSpace(devDir), "/")
-	return strings.HasSuffix(trimmed, ".app/Contents/Developer")
-}
-
-func evaluateXcodeFirstLaunchCheck(devDir string, firstLaunchErr error, firstLaunchOut string) (DoctorCheck, bool) {
-	if !isXcodeAppDeveloperDir(devDir) {
-		return DoctorCheck{}, false
-	}
-	if firstLaunchErr == nil {
-		return DoctorCheck{
-			Name:   "Xcode first launch",
-			Status: "PASS",
-			Detail: "system components installed",
-		}, true
-	}
-	detail := "system components or license pending (needed for XCUITest)"
-	var exitErr *exec.ExitError
-	if errors.As(firstLaunchErr, &exitErr) {
-		detail = fmt.Sprintf("pending (exit %d; system components or license required for XCUITest)", exitErr.ExitCode())
-	} else if line := strings.TrimSpace(firstLine(firstLaunchOut)); line != "" {
-		detail = line
-	}
-	return DoctorCheck{
-		Name:   "Xcode first launch",
-		Status: "WARN",
-		Detail: detail,
-		Fix:    "sudo xcodebuild -runFirstLaunch",
-	}, true
-}
-
-func defaultCheckXcodeFirstLaunch() (DoctorCheck, bool) {
-	if runtime.GOOS != "darwin" {
-		return DoctorCheck{}, false
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	devOut, devErr := exec.CommandContext(ctx, "xcode-select", "-p").Output()
-	cancel()
-	if devErr != nil {
-		return DoctorCheck{}, false
-	}
-	devDir := strings.TrimSpace(string(devOut))
-	if !isXcodeAppDeveloperDir(devDir) {
-		return DoctorCheck{}, false
-	}
-	flCtx, flCancel := context.WithTimeout(context.Background(), 10*time.Second)
-	flOut, flErr := exec.CommandContext(flCtx, "xcodebuild", "-checkFirstLaunchStatus").CombinedOutput()
-	flCancel()
-	return evaluateXcodeFirstLaunchCheck(devDir, flErr, string(flOut))
 }
 
 func parsePrunedCount(raw string) int {

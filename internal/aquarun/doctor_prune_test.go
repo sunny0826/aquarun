@@ -1,10 +1,12 @@
 package aquarun
 
 import (
+	"bytes"
 	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -225,5 +227,108 @@ func TestEnsureRemoteBinaryPrunesOnHitAndUpload(t *testing.T) {
 	}
 	if len(missCmds) != 2 || !strings.Contains(missCmds[1], "mv ") || !strings.Contains(missCmds[1], "grep -Fq") {
 		t.Fatalf("expected upload+prune command on miss, got %v", missCmds)
+	}
+}
+
+func TestApplyPrivilegedXcodeFirstLaunch(t *testing.T) {
+	origCheck := checkXcodeFirstLaunchFn
+	origRun := privilegedXcodeRunFirstLaunchFn
+	t.Cleanup(func() {
+		checkXcodeFirstLaunchFn = origCheck
+		privilegedXcodeRunFirstLaunchFn = origRun
+	})
+
+	runCalls := 0
+	privilegedXcodeRunFirstLaunchFn = func() (string, error) {
+		runCalls++
+		return "", nil
+	}
+
+	checkXcodeFirstLaunchFn = func() (DoctorCheck, bool) {
+		return DoctorCheck{}, false
+	}
+	var out, errBuf bytes.Buffer
+	applyPrivilegedXcodeFirstLaunch(&out, &errBuf)
+	if runCalls != 0 || out.Len() != 0 || errBuf.Len() != 0 {
+		t.Fatalf("expected silent skip when Xcode.app absent: calls=%d out=%q err=%q", runCalls, out.String(), errBuf.String())
+	}
+
+	checkXcodeFirstLaunchFn = func() (DoctorCheck, bool) {
+		return DoctorCheck{Name: "Xcode first launch", Status: "PASS"}, true
+	}
+	out.Reset()
+	errBuf.Reset()
+	applyPrivilegedXcodeFirstLaunch(&out, &errBuf)
+	if runCalls != 0 || !strings.Contains(out.String(), "already completed") || errBuf.Len() != 0 {
+		t.Fatalf("expected no-op when already completed: calls=%d out=%q err=%q", runCalls, out.String(), errBuf.String())
+	}
+
+	checkXcodeFirstLaunchFn = func() (DoctorCheck, bool) {
+		return DoctorCheck{Name: "Xcode first launch", Status: "WARN"}, true
+	}
+	out.Reset()
+	errBuf.Reset()
+	applyPrivilegedXcodeFirstLaunch(&out, &errBuf)
+	if runCalls != 1 || !strings.Contains(out.String(), "Completed Xcode first-launch setup") || errBuf.Len() != 0 {
+		t.Fatalf("expected runFirstLaunch success: calls=%d out=%q err=%q", runCalls, out.String(), errBuf.String())
+	}
+
+	exit69Err := exec.Command("/bin/sh", "-c", "exit 69").Run()
+	privilegedXcodeRunFirstLaunchFn = func() (string, error) {
+		runCalls++
+		return "Agreeing to the Xcode/Apple SDKs license requires admin privileges", exit69Err
+	}
+	out.Reset()
+	errBuf.Reset()
+	applyPrivilegedXcodeFirstLaunch(&out, &errBuf)
+	if runCalls != 2 || !strings.Contains(errBuf.String(), "WARN: xcodebuild -runFirstLaunch failed") || !strings.Contains(errBuf.String(), "sudo xcodebuild -license") {
+		t.Fatalf("expected license WARN hint on exit 69: calls=%d out=%q err=%q", runCalls, out.String(), errBuf.String())
+	}
+}
+
+func TestEvaluateInitPlanXcodeFirstLaunchPending(t *testing.T) {
+	checks, actions, ready := EvaluateInitPlan(InitPlanInput{
+		User:                    "e2e",
+		ExecutablePath:          "/Users/alice/.local/bin/aquarun",
+		SSHPubKeyPath:           "/Users/alice/.ssh/id_e2e_local.pub",
+		UserExists:              true,
+		TargetUID:               502,
+		RemoteLoginOn:           true,
+		ScreenSharingOn:         true,
+		PasswordlessSSHOK:       true,
+		DevToolsOK:              true,
+		AutomationModeOK:        true,
+		XcodeFirstLaunchPending: true,
+		AquaSessionOK:           true,
+	})
+	if ready || len(actions) != 1 || actions[0].ID != "privileged_setup" {
+		t.Fatalf("expected privileged_setup when Xcode first launch pending: ready=%v actions=%+v", ready, actions)
+	}
+	if !slices.Equal(actions[0].Covers, []string{"xcode_first_launch"}) {
+		t.Fatalf("expected covers=[xcode_first_launch], got %v", actions[0].Covers)
+	}
+	foundCheck := false
+	for _, c := range checks {
+		if c.Name == "xcode_first_launch" && c.Status == "missing" {
+			foundCheck = true
+		}
+	}
+	if !foundCheck {
+		t.Fatalf("expected missing xcode_first_launch check, got %+v", checks)
+	}
+
+	skipChecks, skipActions, skipReady := EvaluateInitPlan(InitPlanInput{
+		User:                    "e2e",
+		SkipXCUITest:            true,
+		UserExists:              true,
+		TargetUID:               502,
+		RemoteLoginOn:           true,
+		ScreenSharingOn:         true,
+		PasswordlessSSHOK:       true,
+		XcodeFirstLaunchPending: true,
+		AquaSessionOK:           true,
+	})
+	if !skipReady || len(skipActions) != 0 {
+		t.Fatalf("expected --skip-xcuitest to skip Xcode first launch: ready=%v actions=%+v checks=%+v", skipReady, skipActions, skipChecks)
 	}
 }

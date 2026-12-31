@@ -215,8 +215,9 @@ func RunInit(argv []string) int {
 	if !*flagSkipXCUI {
 		needDev := !isDevToolsSecurityEnabled()
 		needAuto := !isAutomationModeEnabled()
-		if needDev || needAuto {
-			fmt.Println("[5/6] XCUITest requires enabling DevToolsSecurity and non-interactive Automation Mode (uses sudo once).")
+		needXcode := needsXcodeFirstLaunch()
+		if needDev || needAuto || needXcode {
+			fmt.Println("[5/6] XCUITest requires enabling DevToolsSecurity, non-interactive Automation Mode, and Xcode first-launch setup (uses sudo once).")
 			if promptYesNo(os.Stdin, os.Stdout, "      Enable them now?", true) {
 				if needDev {
 					c := exec.Command("sudo", "/usr/sbin/DevToolsSecurity", "-enable")
@@ -225,6 +226,11 @@ func RunInit(argv []string) int {
 				}
 				if needAuto {
 					c := exec.Command("sudo", "/usr/bin/automationmodetool", "enable-automationmode-without-authentication")
+					c.Stdin, c.Stdout, c.Stderr = os.Stdin, os.Stdout, os.Stderr
+					_ = c.Run()
+				}
+				if needXcode {
+					c := exec.Command("sudo", "/usr/bin/xcodebuild", "-runFirstLaunch")
 					c.Stdin, c.Stdout, c.Stderr = os.Stdin, os.Stdout, os.Stderr
 					_ = c.Run()
 				}
