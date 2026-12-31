@@ -53,18 +53,21 @@ type RFBClientOptions struct {
 }
 
 type RFBClient struct {
-	mu          sync.Mutex
-	conn        net.Conn
-	width       uint16
-	height      uint16
-	wrapKey     [16]byte
-	recKey      [16]byte
-	encMode     cipher.BlockMode
-	encSeq      uint32
-	encrypted   bool
-	lastInputAt time.Time
-	done        chan struct{}
-	closed      bool
+	mu              sync.Mutex
+	conn            net.Conn
+	width           uint16
+	height          uint16
+	displayClick    rfbDisplayPoint
+	hasDisplayClick bool
+	wrapKey         [16]byte
+	recKey          [16]byte
+	encMode         cipher.BlockMode
+	decMode         cipher.BlockMode
+	encSeq          uint32
+	encrypted       bool
+	lastInputAt     time.Time
+	done            chan struct{}
+	closed          bool
 }
 
 type rfbMacKeySpec struct {
@@ -560,8 +563,16 @@ func DialHeadlessRFB(ctx context.Context, opts RFBClientOptions) (*RFBClient, er
 		return nil, err
 	}
 
+	decMode := client.decMode
 	go func() {
-		_, _ = io.Copy(io.Discard, conn)
+		consumeEncryptedRFBServerFrames(conn, decMode, func(body []byte) {
+			if pt, ok := parseRFBDisplayInfoClickPoint(body, client.width, client.height); ok {
+				client.mu.Lock()
+				client.displayClick = pt
+				client.hasDisplayClick = true
+				client.mu.Unlock()
+			}
+		})
 		close(client.done)
 	}()
 	return client, nil
@@ -612,8 +623,13 @@ func (c *RFBClient) enableRecordEncryption() error {
 					if err != nil {
 						return err
 					}
+					decBlk, err := aes.NewCipher(key[:])
+					if err != nil {
+						return err
+					}
 					c.recKey = key
 					c.encMode = cipher.NewCBCEncrypter(recBlk, iv[:])
+					c.decMode = cipher.NewCBCDecrypter(decBlk, iv[:])
 					c.encSeq = 0
 					c.encrypted = true
 					for j := range c.wrapKey {
@@ -791,6 +807,23 @@ func (c *RFBClient) DisarmUpdates() error {
 	return c.sendMessage(rfbBuildAutoFramebufferUpdate(rfbDisarmIntervalUS, 0, 0, 0, 0))
 }
 
+func (c *RFBClient) unlockClickPoint() (uint16, uint16) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.hasDisplayClick {
+		return c.displayClick.X, c.displayClick.Y
+	}
+	cx := c.width / 2
+	cy := c.height / 2
+	if cx == 0 {
+		cx = 640
+	}
+	if cy == 0 {
+		cy = 400
+	}
+	return cx, cy
+}
+
 func (c *RFBClient) UnlockIfLocked(ctx context.Context, opts RFBClientOptions) (bool, error) {
 	isLocked := opts.IsLockedFn
 	if isLocked == nil {
@@ -821,14 +854,7 @@ func (c *RFBClient) UnlockIfLocked(ctx context.Context, opts RFBClientOptions) (
 		return false, nil
 	}
 
-	cx := c.width / 2
-	cy := c.height / 2
-	if cx == 0 {
-		cx = 640
-	}
-	if cy == 0 {
-		cy = 400
-	}
+	cx, cy := c.unlockClickPoint()
 	if err := c.sendEncryptedPointer(0x01, 0x00, cx, cy); err != nil {
 		return false, err
 	}

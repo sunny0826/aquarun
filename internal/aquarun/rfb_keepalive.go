@@ -302,12 +302,13 @@ func (m *RFBKeepaliveManager) EnsureUsers(ctx context.Context, users []string) m
 			Password:   pass,
 			IsLockedFn: m.IsLockedFn,
 		})
+		doneNow := m.now()
 		if err != nil {
 			m.mu.Lock()
 			cur := m.entries[user]
 			cur.consecutiveFailures++
 			cur.lastError = firstLine(err.Error())
-			cur.lastErrorAt = now
+			cur.lastErrorAt = doneNow
 			state := HeadlessStateError
 			if errors.Is(err, ErrRFBAuthFailed) {
 				cur.authFailures++
@@ -315,12 +316,12 @@ func (m *RFBKeepaliveManager) EnsureUsers(ctx context.Context, users []string) m
 					state = HeadlessStateAuthErr
 				}
 			}
-			cur.nextAttemptAt = now.Add(rfbBackoffDuration(cur.consecutiveFailures))
+			cur.nextAttemptAt = doneNow.Add(rfbBackoffDuration(cur.consecutiveFailures))
 			statuses[user] = HeadlessKeepaliveStatus{
 				Active:              false,
 				State:               state,
 				LastError:           cur.lastError,
-				LastErrorAt:         now.UTC().Format(time.RFC3339Nano),
+				LastErrorAt:         doneNow.UTC().Format(time.RFC3339Nano),
 				ConsecutiveFailures: cur.consecutiveFailures,
 			}
 			m.mu.Unlock()
@@ -331,7 +332,7 @@ func (m *RFBKeepaliveManager) EnsureUsers(ctx context.Context, users []string) m
 		m.mu.Lock()
 		cur := m.entries[user]
 		cur.session = newSess
-		cur.connectedAt = now
+		cur.connectedAt = doneNow
 		cur.consecutiveFailures = 0
 		cur.authFailures = 0
 		cur.nextAttemptAt = time.Time{}
@@ -340,7 +341,7 @@ func (m *RFBKeepaliveManager) EnsureUsers(ctx context.Context, users []string) m
 		statuses[user] = HeadlessKeepaliveStatus{
 			Active:      true,
 			State:       HeadlessStateActive,
-			ConnectedAt: now.UTC().Format(time.RFC3339),
+			ConnectedAt: doneNow.UTC().Format(time.RFC3339),
 		}
 		m.mu.Unlock()
 		if unlockedNow {
