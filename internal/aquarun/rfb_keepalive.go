@@ -166,6 +166,17 @@ func (m *RFBKeepaliveManager) ResetBackoff() {
 	}
 }
 
+func (m *RFBKeepaliveManager) ResetTransientBackoff() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, entry := range m.entries {
+		if entry.authFailures >= maxRFBAuthFailures {
+			continue
+		}
+		entry.nextAttemptAt = time.Time{}
+	}
+}
+
 func rfbBackoffDuration(failures int) time.Duration {
 	if failures <= 1 {
 		return rfbInitialBackoff

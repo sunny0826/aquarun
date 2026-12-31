@@ -794,6 +794,35 @@ func TestTopologyBidirectionalVerification(t *testing.T) {
 			t.Fatalf("watchdog_wake_signal_ipc missing required security control %q", req)
 		}
 	}
+	softWakeLink := links["watchdog_soft_wake_signal_ipc"]
+	if softWakeLink.From != "aquarun_cli" || softWakeLink.To != "runner_watchdog" || softWakeLink.BindScope != "local_ipc" || softWakeLink.Protocol != "posix-signal-sigusr2" {
+		t.Fatalf("unexpected watchdog_soft_wake_signal_ipc link: %+v", softWakeLink)
+	}
+	softWakeRequired := map[string]bool{
+		"sigusr2-version-and-pid-match": false,
+		"same-uid-only":                 false,
+		"preserve-auth-circuit-breaker": false,
+	}
+	for _, control := range softWakeLink.SecurityControls {
+		softWakeRequired[control] = true
+		switch control {
+		case "sigusr2-version-and-pid-match":
+			mustContainFile(t, root, "internal/aquarun/preflight.go", "watchdogSupportsSIGUSR1", "watchdogManagesOffscreenUser")
+			mustContainFile(t, root, "internal/aquarun/setup.go", "signalRunningWatchdogSoftWake", "syscall.SIGUSR2")
+		case "same-uid-only":
+			mustContainFile(t, root, "internal/aquarun/setup.go", "signalRunningWatchdogSoftWake", "syscall.Kill")
+		case "preserve-auth-circuit-breaker":
+			mustContainFile(t, root, "internal/aquarun/ghrunner_watchdog_engine.go", "syscall.SIGUSR2", "ResetTransientBackoff")
+			mustContainFile(t, root, "internal/aquarun/rfb_keepalive.go", "ResetTransientBackoff", "maxRFBAuthFailures")
+		default:
+			t.Fatalf("unmapped watchdog soft wake signal control %q", control)
+		}
+	}
+	for req, seen := range softWakeRequired {
+		if !seen {
+			t.Fatalf("watchdog_soft_wake_signal_ipc missing required security control %q", req)
+		}
+	}
 	for _, control := range links["watchdog_offscreen_control"].SecurityControls {
 		switch control {
 		case "ioreg-screen-lock-probe":

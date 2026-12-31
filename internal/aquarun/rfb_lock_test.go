@@ -7,7 +7,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -261,6 +263,9 @@ func TestWatchdogPublishesStartupStateAndHandlesEarlySIGUSR1(t *testing.T) {
 	if st.PID != os.Getpid() || st.BinaryVersion != Version || !st.AquaWatchdogEnabled {
 		t.Fatalf("unexpected startup watchdog state: %+v", st)
 	}
+	if !slices.Contains(st.HeadlessUsers, "offscreen_probe") {
+		t.Fatalf("expected startup state HeadlessUsers to include offscreen_probe, got %+v", st.HeadlessUsers)
+	}
 
 	if err := syscall.Kill(os.Getpid(), syscall.SIGUSR1); err != nil {
 		t.Fatalf("early SIGUSR1 during startup failed: %v", err)
@@ -273,5 +278,180 @@ func TestWatchdogPublishesStartupStateAndHandlesEarlySIGUSR1(t *testing.T) {
 		case <-time.After(3 * time.Second):
 			t.Fatalf("timed out waiting for tick %d after early SIGUSR1", i+1)
 		}
+	}
+}
+
+func TestPreflightDelegatesOnlyToWatchdogManagedUsersAndRespectsCircuitBreaker(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	if err := SaveConfig(DefaultConfigPath(), Config{User: "default_cfg_user"}); err != nil {
+		t.Fatalf("SaveConfig: %v", err)
+	}
+
+	ws := &WatchdogStatus{
+		Running:             true,
+		PID:                 4242,
+		BinaryVersion:       Version,
+		AquaWatchdogEnabled: true,
+		HeadlessUsers:       []string{"managed_alpha", "broken_beta"},
+		HeadlessKeepalive: map[string]HeadlessKeepaliveStatus{
+			"broken_beta": {
+				Active:              false,
+				State:               HeadlessStateAuthErr,
+				LastError:           "RFB authentication or unlock failed: SecurityResult=1",
+				ConsecutiveFailures: maxRFBAuthFailures,
+			},
+		},
+	}
+
+	woke := false
+	handled, err := tryWatchdogHeadlessUnlockWithStatus(
+		context.Background(),
+		ws,
+		"default_cfg_user",
+		func(string) (bool, error) { return true, nil },
+		func(int) error { woke = true; return nil },
+		nil,
+		time.Millisecond,
+	)
+	if handled || err != nil || woke {
+		t.Fatalf("unmanaged user present only in default config must fall back immediately: handled=%t woke=%t err=%v", handled, woke, err)
+	}
+
+	handled, err = tryWatchdogHeadlessUnlockWithStatus(
+		context.Background(),
+		ws,
+		"broken_beta",
+		func(string) (bool, error) { return true, nil },
+		func(int) error { woke = true; return nil },
+		nil,
+		time.Millisecond,
+	)
+	if !handled || !errors.Is(err, errOffscreenScreenLocked) || woke {
+		t.Fatalf("circuit-broken target user must fail fast without waking watchdog: handled=%t woke=%t err=%v", handled, woke, err)
+	}
+}
+
+func TestWatchdogSoftWakePreservesAuthFailureCircuitBreaker(t *testing.T) {
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "watchdog-state.json")
+
+	var mu sync.Mutex
+	now := time.Date(2026, 12, 31, 8, 0, 0, 0, time.UTC)
+	var alphaAttempts atomic.Int32
+	var betaAttempts atomic.Int32
+	var alphaAllow atomic.Bool
+	var alphaConnected atomic.Bool
+	ticks := make(chan struct{}, 16)
+
+	k := NewRFBKeepaliveManager(nil)
+	k.NowFn = func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	k.HasKeychainFn = func(string) bool { return true }
+	k.ReadKeychainFn = func(string) (string, error) { return "secret", nil }
+	k.IsLockedFn = func(string) bool { return false }
+	k.ConnectFn = func(_ context.Context, opts RFBClientOptions) (RFBKeepaliveSession, bool, error) {
+		switch opts.User {
+		case "beta_probe":
+			betaAttempts.Add(1)
+			return nil, false, ErrRFBAuthFailed
+		case "alpha_probe":
+			alphaAttempts.Add(1)
+			if !alphaAllow.Load() {
+				return nil, false, errors.New("dial loopback RFB 127.0.0.1:5900: temporary timeout")
+			}
+			alphaConnected.Store(true)
+			return newFakeRFBSession(), true, nil
+		default:
+			return newFakeRFBSession(), false, nil
+		}
+	}
+
+	e := &WatchdogEngine{
+		Manager: &RunnerManager{
+			Config: Config{
+				User: "alpha_probe",
+				OffscreenUsers: []OffscreenUserConfig{
+					{User: "beta_probe"},
+				},
+			},
+		},
+		AquaWatchdog: true,
+		StatePath:    statePath,
+		EventsPath:   filepath.Join(dir, "events.jsonl"),
+		LogWriter:    io.Discard,
+		RFBKeepalive: k,
+		Now: func() time.Time {
+			mu.Lock()
+			defer mu.Unlock()
+			return now
+		},
+		Interval: time.Hour,
+		ScanRunnersFn: func() ([]RunnerView, []string, error) {
+			ticks <- struct{}{}
+			return nil, nil, nil
+		},
+	}
+
+	for range maxRFBAuthFailures {
+		if err := e.Step(); err != nil {
+			t.Fatalf("pre-trip Step: %v", err)
+		}
+		<-ticks
+		mu.Lock()
+		now = now.Add(10 * time.Minute)
+		mu.Unlock()
+	}
+	if got := betaAttempts.Load(); got != maxRFBAuthFailures {
+		t.Fatalf("expected beta_probe at %d auth attempts, got %d", maxRFBAuthFailures, got)
+	}
+	if !k.IsAuthBlocked("beta_probe") {
+		t.Fatal("expected beta_probe to be auth-blocked after maxRFBAuthFailures")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- e.Run(ctx, false) }()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	waitTick := func() {
+		select {
+		case <-ticks:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for watchdog tick")
+		}
+	}
+	waitTick()
+
+	alphaBeforeSoftWake := alphaAttempts.Load()
+	alphaAllow.Store(true)
+	if err := syscall.Kill(os.Getpid(), syscall.SIGUSR2); err != nil {
+		t.Fatalf("SIGUSR2 soft wake failed: %v", err)
+	}
+	waitTick()
+
+	if alphaAttempts.Load() <= alphaBeforeSoftWake || !alphaConnected.Load() {
+		t.Fatalf("expected SIGUSR2 soft wake to retry transient backoff and connect alpha_probe (before=%d after=%d connected=%t)", alphaBeforeSoftWake, alphaAttempts.Load(), alphaConnected.Load())
+	}
+	if got := betaAttempts.Load(); got != maxRFBAuthFailures {
+		t.Fatalf("SIGUSR2 soft wake must not retry circuit-broken beta_probe: expected %d attempts, got %d", maxRFBAuthFailures, got)
+	}
+	if !k.IsAuthBlocked("beta_probe") {
+		t.Fatal("SIGUSR2 soft wake must preserve beta_probe auth circuit breaker")
+	}
+
+	if err := syscall.Kill(os.Getpid(), syscall.SIGUSR1); err != nil {
+		t.Fatalf("SIGUSR1 explicit recovery failed: %v", err)
+	}
+	waitTick()
+
+	if got := betaAttempts.Load(); got != maxRFBAuthFailures+1 {
+		t.Fatalf("SIGUSR1 explicit recovery must reset circuit breaker and retry beta_probe: expected %d attempts, got %d", maxRFBAuthFailures+1, got)
 	}
 }

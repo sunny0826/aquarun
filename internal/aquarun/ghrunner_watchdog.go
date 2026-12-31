@@ -62,6 +62,7 @@ type WatchdogState struct {
 	NotifyCmd            string                             `json:"notify_cmd,omitempty"`
 	LastTransitionReason string                             `json:"last_transition_reason,omitempty"`
 	LastTransitionAt     string                             `json:"last_transition_at,omitempty"`
+	HeadlessUsers        []string                           `json:"headless_users,omitempty"`
 	HeadlessKeepalive    map[string]HeadlessKeepaliveStatus `json:"headless_keepalive,omitempty"`
 	Runners              map[string]WatchdogRunnerState     `json:"runners,omitempty"`
 }
@@ -83,6 +84,7 @@ type WatchdogStatus struct {
 	LastTransitionReason string                             `json:"last_transition_reason,omitempty"`
 	LastTransitionAt     string                             `json:"last_transition_at,omitempty"`
 	UpdatedAt            string                             `json:"updated_at,omitempty"`
+	HeadlessUsers        []string                           `json:"headless_users,omitempty"`
 	HeadlessKeepalive    map[string]HeadlessKeepaliveStatus `json:"headless_keepalive,omitempty"`
 	Runners              map[string]WatchdogRunnerState     `json:"runners,omitempty"`
 }
@@ -427,6 +429,7 @@ func (m *RunnerManager) InspectWatchdogStatus() *WatchdogStatus {
 		LastTransitionReason: st.LastTransitionReason,
 		LastTransitionAt:     st.LastTransitionAt,
 		UpdatedAt:            st.UpdatedAt,
+		HeadlessUsers:        st.HeadlessUsers,
 		HeadlessKeepalive:    st.HeadlessKeepalive,
 		Runners:              st.Runners,
 	}
@@ -439,9 +442,11 @@ func (m *RunnerManager) InspectWatchdogStatus() *WatchdogStatus {
 	}
 	if !launchdVerified {
 		status.BinaryVersion = ""
+		status.HeadlessUsers = nil
 	}
 	if !status.Running || status.PID <= 0 || st.PID != status.PID {
 		status.BinaryVersion = ""
+		status.HeadlessUsers = nil
 		status.HeadlessKeepalive = nil
 	}
 	if !status.Running {

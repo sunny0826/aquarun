@@ -31,45 +31,54 @@ type offscreenUnlockOptions struct {
 	Timeout           time.Duration
 }
 
-func watchdogManagesOffscreenUser(ws *WatchdogStatus, cfg Config, user string) bool {
+func watchdogManagesOffscreenUser(ws *WatchdogStatus, user string) bool {
 	target := strings.TrimSpace(user)
-	if target == "" {
+	if ws == nil || target == "" {
 		return false
 	}
-	if strings.TrimSpace(cfg.User) == target {
+	for _, u := range ws.HeadlessUsers {
+		if strings.TrimSpace(u) == target {
+			return true
+		}
+	}
+	if _, ok := ws.HeadlessKeepalive[target]; ok {
 		return true
 	}
-	for _, u := range cfg.AllOffscreenUsers() {
-		if strings.TrimSpace(u.User) == target {
+	for _, rs := range ws.Runners {
+		if rs.Mode == RunnerModeOffscreen && strings.TrimSpace(rs.User) == target {
 			return true
-		}
-	}
-	if ws != nil {
-		if _, ok := ws.HeadlessKeepalive[target]; ok {
-			return true
-		}
-		for _, rs := range ws.Runners {
-			if rs.Mode == RunnerModeOffscreen && strings.TrimSpace(rs.User) == target {
-				return true
-			}
 		}
 	}
 	return false
 }
 
-func tryWatchdogHeadlessUnlock(ctx context.Context, user string, isLocked func(string) (bool, error)) (bool, error) {
-	cfgPath := DefaultConfigPath()
-	cfg := LoadConfig(cfgPath)
-	mgr := &RunnerManager{ConfigPath: cfgPath, Config: cfg}
-	ws := mgr.InspectWatchdogStatus()
-	if !watchdogSupportsSIGUSR1(ws) || !watchdogManagesOffscreenUser(ws, cfg, user) {
+func tryWatchdogHeadlessUnlockWithStatus(
+	ctx context.Context,
+	ws *WatchdogStatus,
+	user string,
+	isLocked func(string) (bool, error),
+	sendSoftWake func(int) error,
+	readFailure func(string, time.Time) (HeadlessKeepaliveStatus, bool),
+	pollInterval time.Duration,
+) (bool, error) {
+	target := strings.TrimSpace(user)
+	if !watchdogSupportsSIGUSR1(ws) || !watchdogManagesOffscreenUser(ws, target) {
 		return false, nil
+	}
+	if hs, ok := ws.HeadlessKeepalive[target]; ok && hs.State == HeadlessStateAuthErr {
+		return true, fmt.Errorf("%w for user %q and headless unlock failed: %s; re-run 'aquarun connect --save-keychain' or unlock with 'aquarun connect'", errOffscreenScreenLocked, target, hs.LastError)
 	}
 	attemptStartedAt := time.Now().UTC()
-	if err := signalRunningWatchdogWake(ws.PID); err != nil {
+	if err := sendSoftWake(ws.PID); err != nil {
 		return false, nil
 	}
-	return waitForWatchdogHeadlessUnlock(ctx, user, attemptStartedAt, isLocked, readHeadlessFailureSince, offscreenWatchdogUnlockPollInterval)
+	return waitForWatchdogHeadlessUnlock(ctx, target, attemptStartedAt, isLocked, readFailure, pollInterval)
+}
+
+func tryWatchdogHeadlessUnlock(ctx context.Context, user string, isLocked func(string) (bool, error)) (bool, error) {
+	mgr := &RunnerManager{}
+	ws := mgr.InspectWatchdogStatus()
+	return tryWatchdogHeadlessUnlockWithStatus(ctx, ws, user, isLocked, signalRunningWatchdogSoftWake, readHeadlessFailureSince, offscreenWatchdogUnlockPollInterval)
 }
 
 func waitForWatchdogHeadlessUnlock(

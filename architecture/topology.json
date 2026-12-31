@@ -289,6 +289,18 @@
       ]
     },
     {
+      "id": "watchdog_soft_wake_signal_ipc",
+      "from": "aquarun_cli",
+      "to": "runner_watchdog",
+      "protocol": "posix-signal-sigusr2",
+      "bind_scope": "local_ipc",
+      "security_controls": [
+        "sigusr2-version-and-pid-match",
+        "same-uid-only",
+        "preserve-auth-circuit-breaker"
+      ]
+    },
+    {
       "id": "watchdog_offscreen_control",
       "from": "runner_watchdog",
       "to": "github_runner_offscreen",

@@ -150,24 +150,10 @@ func (e *WatchdogEngine) sendNotification(v RunnerView, detail string) {
 func (e *WatchdogEngine) Step() error {
 	now := e.now().UTC()
 	nowStr := now.Format(time.RFC3339)
-	if e.state.Runners == nil {
-		e.state.Runners = map[string]WatchdogRunnerState{}
-	}
-	intervalSec := int(e.Interval.Seconds())
-	if intervalSec <= 0 {
-		intervalSec = DefaultWatchdogIntervalSec
-	}
-	e.state.PID = os.Getpid()
-	e.state.BinaryVersion = Version
-	e.state.UpdatedAt = nowStr
-	e.state.IntervalSec = intervalSec
-	e.state.KeepAwakeEnabled = e.KeepAwakeEnabled
-	e.state.AquaWatchdogEnabled = e.AquaWatchdog
-	e.state.NotifyCmd = strings.TrimSpace(e.NotifyCmd)
-
 	if e.Manager != nil && strings.TrimSpace(e.Manager.ConfigPath) != "" && fileExists(e.Manager.ConfigPath) {
 		e.Manager.Config = LoadConfig(e.Manager.ConfigPath)
 	}
+	e.syncStateHeader(now)
 
 	if e.RFBKeepalive != nil && e.AquaWatchdog {
 		rfbCtx := e.runCtx
@@ -531,12 +517,13 @@ func (e *WatchdogEngine) Shutdown() {
 	e.state.PID = 0
 	e.state.KeepAwakeActive = false
 	e.state.CaffeinatePID = 0
+	e.state.HeadlessUsers = nil
 	e.state.HeadlessKeepalive = nil
 	e.state.UpdatedAt = e.now().UTC().Format(time.RFC3339)
 	e.saveState()
 }
 
-func (e *WatchdogEngine) publishStartupState() {
+func (e *WatchdogEngine) syncStateHeader(now time.Time) {
 	intervalSec := int(e.Interval.Seconds())
 	if intervalSec <= 0 {
 		intervalSec = DefaultWatchdogIntervalSec
@@ -546,11 +533,23 @@ func (e *WatchdogEngine) publishStartupState() {
 	}
 	e.state.PID = os.Getpid()
 	e.state.BinaryVersion = Version
-	e.state.UpdatedAt = e.now().UTC().Format(time.RFC3339)
+	e.state.UpdatedAt = now.UTC().Format(time.RFC3339)
 	e.state.IntervalSec = intervalSec
 	e.state.KeepAwakeEnabled = e.KeepAwakeEnabled
 	e.state.AquaWatchdogEnabled = e.AquaWatchdog
 	e.state.NotifyCmd = strings.TrimSpace(e.NotifyCmd)
+	if e.AquaWatchdog {
+		e.state.HeadlessUsers = e.offscreenKeepaliveUsers()
+	} else {
+		e.state.HeadlessUsers = nil
+	}
+}
+
+func (e *WatchdogEngine) publishStartupState() {
+	if e.Manager != nil && strings.TrimSpace(e.Manager.ConfigPath) != "" && fileExists(e.Manager.ConfigPath) {
+		e.Manager.Config = LoadConfig(e.Manager.ConfigPath)
+	}
+	e.syncStateHeader(e.now())
 	e.saveState()
 }
 
@@ -558,9 +557,12 @@ func (e *WatchdogEngine) Run(ctx context.Context, once bool) error {
 	e.runCtx = ctx
 	e.LoadInitialState()
 	wakeCh := make(chan os.Signal, 1)
+	softWakeCh := make(chan os.Signal, 1)
 	if !once {
 		signal.Notify(wakeCh, syscall.SIGUSR1)
+		signal.Notify(softWakeCh, syscall.SIGUSR2)
 		defer signal.Stop(wakeCh)
+		defer signal.Stop(softWakeCh)
 	}
 	e.publishStartupState()
 	e.logf("started pid=%d version=%s interval=%ds keep_awake=%t aqua_watchdog=%t", os.Getpid(), Version, int(e.Interval.Seconds()), e.KeepAwakeEnabled, e.AquaWatchdog)
@@ -585,6 +587,12 @@ func (e *WatchdogEngine) Run(ctx context.Context, once bool) error {
 		case <-wakeCh:
 			if e.RFBKeepalive != nil {
 				e.RFBKeepalive.ResetBackoff()
+			}
+			e.probeCache = nil
+			_ = e.Step()
+		case <-softWakeCh:
+			if e.RFBKeepalive != nil {
+				e.RFBKeepalive.ResetTransientBackoff()
 			}
 			e.probeCache = nil
 			_ = e.Step()

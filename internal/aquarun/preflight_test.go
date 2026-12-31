@@ -492,30 +492,28 @@ func TestWaitForWatchdogHeadlessUnlockBehavior(t *testing.T) {
 	})
 
 	t.Run("watchdog_user_matching", func(t *testing.T) {
-		cfg := Config{
-			User: "e2e",
-			OffscreenUsers: []OffscreenUserConfig{
-				{User: "e2e2"},
-			},
-		}
 		ws := &WatchdogStatus{
+			HeadlessUsers: []string{"offscreen_a", "offscreen_b"},
 			HeadlessKeepalive: map[string]HeadlessKeepaliveStatus{
-				"e2e3": {Active: true, State: HeadlessStateActive},
+				"offscreen_c": {Active: true, State: HeadlessStateActive},
 			},
 			Runners: map[string]WatchdogRunnerState{
-				"offscreen:e2e4:demo": {Mode: RunnerModeOffscreen, User: "e2e4"},
+				"offscreen:offscreen_d:demo": {Mode: RunnerModeOffscreen, User: "offscreen_d"},
 			},
 		}
-		for _, u := range []string{"e2e", "e2e2", "e2e3", "e2e4"} {
-			if !watchdogManagesOffscreenUser(ws, cfg, u) {
+		for _, u := range []string{"offscreen_a", "offscreen_b", "offscreen_c", "offscreen_d"} {
+			if !watchdogManagesOffscreenUser(ws, u) {
 				t.Fatalf("expected user %q to be managed by watchdog", u)
 			}
 		}
-		if watchdogManagesOffscreenUser(ws, cfg, "other") {
+		if watchdogManagesOffscreenUser(ws, "other") {
 			t.Fatal("expected unmanaged user to return false")
 		}
-		if watchdogManagesOffscreenUser(ws, cfg, "") {
+		if watchdogManagesOffscreenUser(ws, "") {
 			t.Fatal("expected empty user to return false")
+		}
+		if watchdogManagesOffscreenUser(nil, "offscreen_a") {
+			t.Fatal("expected nil status to return false")
 		}
 	})
 }
