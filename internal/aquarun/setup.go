@@ -215,8 +215,10 @@ func RunInit(argv []string) int {
 	if !*flagSkipXCUI {
 		needDev := !isDevToolsSecurityEnabled()
 		needAuto := !isAutomationModeEnabled()
-		if needDev || needAuto {
-			fmt.Println("[5/6] XCUITest requires enabling DevToolsSecurity and non-interactive Automation Mode (uses sudo once).")
+		xcodeState := inspectXcodeFirstLaunch()
+		needXcode := xcodeState == xcodeFirstLaunchComponentsPending
+		if needDev || needAuto || needXcode {
+			fmt.Println("[5/6] XCUITest requires enabling DevToolsSecurity, non-interactive Automation Mode, and Xcode first-launch setup (uses sudo once).")
 			if promptYesNo(os.Stdin, os.Stdout, "      Enable them now?", true) {
 				if needDev {
 					c := exec.Command("sudo", "/usr/sbin/DevToolsSecurity", "-enable")
@@ -228,9 +230,17 @@ func RunInit(argv []string) int {
 					c.Stdin, c.Stdout, c.Stderr = os.Stdin, os.Stdout, os.Stderr
 					_ = c.Run()
 				}
+				if needXcode {
+					c := exec.Command("sudo", xcodebuildPath, "-runFirstLaunch")
+					c.Stdin, c.Stdout, c.Stderr = os.Stdin, os.Stdout, os.Stderr
+					_ = c.Run()
+				}
 			}
-		} else {
+		} else if xcodeState != xcodeFirstLaunchLicensePending {
 			fmt.Println("[5/6] XCUITest switches already enabled")
+		}
+		if xcodeState == xcodeFirstLaunchLicensePending {
+			fmt.Fprintln(os.Stderr, "[5/6] WARN: Xcode license not accepted; run 'sudo xcodebuild -license' then 'sudo xcodebuild -runFirstLaunch'")
 		}
 	} else {
 		fmt.Println("[5/6] Skipped XCUITest switches (--skip-xcuitest)")
