@@ -361,6 +361,10 @@ func defaultEnsureHeadlessWatchdog(cfgPath, user, sshKey string, out io.Writer) 
 }
 
 func readHeadlessAuthFailure(user string) (string, bool) {
+	return readHeadlessAuthFailureSince(user, time.Time{})
+}
+
+func readHeadlessAuthFailureSince(user string, since time.Time) (string, bool) {
 	home, err := os.UserHomeDir()
 	if err != nil || strings.TrimSpace(home) == "" {
 		return "", false
@@ -370,13 +374,23 @@ func readHeadlessAuthFailure(user string) (string, bool) {
 		return "", false
 	}
 	hs, ok := st.HeadlessKeepalive[strings.TrimSpace(user)]
-	if !ok {
+	if !ok || hs.State != HeadlessStateAuthErr {
 		return "", false
 	}
-	if hs.State == HeadlessStateAuthErr {
-		return hs.LastError, true
+	if !since.IsZero() {
+		tsRaw := strings.TrimSpace(hs.LastErrorAt)
+		if tsRaw == "" {
+			tsRaw = strings.TrimSpace(st.UpdatedAt)
+		}
+		ts, parseErr := time.Parse(time.RFC3339Nano, tsRaw)
+		if parseErr != nil {
+			ts, parseErr = time.Parse(time.RFC3339, tsRaw)
+		}
+		if parseErr != nil || ts.Before(since) {
+			return "", false
+		}
 	}
-	return "", false
+	return hs.LastError, true
 }
 
 func RunConnect(argv []string) int {
@@ -465,6 +479,13 @@ func connectVirtualDesktopWithOptions(opts connectOptions, out io.Writer) int {
 		fmt.Fprintf(out, "[aquarun] Removed macOS Keychain credential for %q (service=%s).\n", user, OffscreenVNCKeychainService)
 		return 0
 	}
+
+	uid, err := ResolveTargetUID(user, LookupUserID, os.Getuid())
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[aquarun] ERROR: %v\n", err)
+		return 2
+	}
+
 	if opts.SaveKeychain {
 		fmt.Fprintf(out, "[aquarun] Saving login password for %q into macOS Keychain (service=%s)...\n", user, OffscreenVNCKeychainService)
 		if err := SaveOffscreenKeychainPasswordInteractive(user, os.Stdin, out, os.Stderr); err != nil {
@@ -474,11 +495,6 @@ func connectVirtualDesktopWithOptions(opts connectOptions, out io.Writer) int {
 		fmt.Fprintf(out, "[aquarun] Saved macOS Keychain credential for %q; headless zero-window connect is now enabled.\n", user)
 	}
 
-	uid, err := ResolveTargetUID(user, LookupUserID, os.Getuid())
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "[aquarun] ERROR: %v\n", err)
-		return 2
-	}
 	caller := CurrentUsername()
 	hasKeychain := HasOffscreenKeychainPassword(user)
 
@@ -504,6 +520,7 @@ func connectVirtualDesktopWithOptions(opts connectOptions, out io.Writer) int {
 
 	if !opts.Window && hasKeychain {
 		_ = EnsureOffscreenScreensaverDisabled(user, sshKey)
+		attemptStartedAt := time.Now().UTC()
 		pid, wErr := wakeWatchdogRFBFn(opts.ConfigPath, user, sshKey, out)
 		if wErr == nil {
 			fmt.Fprintf(out, "[aquarun] Connecting headlessly to %s (uid=%d) via %s (pid=%d, zero windows)...\n", user, uid, WatchdogLabel, pid)
@@ -520,7 +537,7 @@ func connectVirtualDesktopWithOptions(opts connectOptions, out io.Writer) int {
 						}
 					}
 				}
-				if authMsg, failed := readHeadlessAuthFailure(user); failed {
+				if authMsg, failed := readHeadlessAuthFailureSince(user, attemptStartedAt); failed {
 					fmt.Fprintf(os.Stderr, "[aquarun] ERROR: headless RFB auth failed for %q (%s). Re-run 'aquarun connect --save-keychain' or use 'aquarun connect --window'.\n", user, authMsg)
 					return 1
 				}

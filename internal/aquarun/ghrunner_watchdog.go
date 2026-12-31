@@ -436,10 +436,13 @@ func (m *RunnerManager) InspectWatchdogStatus() *WatchdogStatus {
 			status.PID = st.PID
 		}
 	}
+	if !status.Running || status.PID <= 0 || st.PID != status.PID {
+		status.BinaryVersion = ""
+		status.HeadlessKeepalive = nil
+	}
 	if !status.Running {
 		status.KeepAwakeActive = false
 		status.CaffeinatePID = 0
-		status.HeadlessKeepalive = nil
 	} else if status.KeepAwakeActive && status.CaffeinatePID > 0 && m.WatchdogHost == nil && m.HostFactory == nil && m.HostFactoryForUser == nil {
 		if !defaultProcessAlive(status.CaffeinatePID) {
 			status.KeepAwakeActive = false

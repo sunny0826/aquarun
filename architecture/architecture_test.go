@@ -739,6 +739,34 @@ func TestTopologyBidirectionalVerification(t *testing.T) {
 			t.Fatalf("unmapped watchdog host control %q", control)
 		}
 	}
+	wakeLink := links["watchdog_wake_signal_ipc"]
+	if wakeLink.From != "aquarun_cli" || wakeLink.To != "runner_watchdog" || wakeLink.BindScope != "local_ipc" || wakeLink.Protocol != "posix-signal-sigusr1" {
+		t.Fatalf("unexpected watchdog_wake_signal_ipc link: %+v", wakeLink)
+	}
+	wakeRequired := map[string]bool{
+		"sigusr1-version-and-pid-match": false,
+		"same-uid-only":                 false,
+		"reset-backoff-and-rescan":      false,
+	}
+	for _, control := range wakeLink.SecurityControls {
+		wakeRequired[control] = true
+		switch control {
+		case "sigusr1-version-and-pid-match":
+			mustContainFile(t, root, "internal/aquarun/setup.go", "watchdogSupportsSIGUSR1", "syscall.SIGUSR1")
+			mustContainFile(t, root, "internal/aquarun/ghrunner_watchdog.go", "st.PID != status.PID")
+		case "same-uid-only":
+			mustContainFile(t, root, "internal/aquarun/setup.go", "signalRunningWatchdogWake", "syscall.Kill")
+		case "reset-backoff-and-rescan":
+			mustContainFile(t, root, "internal/aquarun/ghrunner_watchdog_engine.go", "syscall.SIGUSR1", "ResetBackoff")
+		default:
+			t.Fatalf("unmapped watchdog wake signal control %q", control)
+		}
+	}
+	for req, seen := range wakeRequired {
+		if !seen {
+			t.Fatalf("watchdog_wake_signal_ipc missing required security control %q", req)
+		}
+	}
 	for _, control := range links["watchdog_offscreen_control"].SecurityControls {
 		switch control {
 		case "ioreg-screen-lock-probe":

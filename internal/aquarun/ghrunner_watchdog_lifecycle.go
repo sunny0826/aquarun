@@ -281,17 +281,38 @@ func (m *RunnerManager) WatchdogRestart(dryRun bool) (RunnerReceipt, error) {
 		changes = append(changes, RunnerChange{Kind: "launchd", Action: "start", Target: WatchdogLabel, Summary: fmt.Sprintf("Bootstrapped existing %s LaunchAgent", WatchdogLabel)})
 	}
 
+	var afterStatus LaunchdStatus
+	for i := 0; i < 5; i++ {
+		afterStatus, _ = host.LaunchctlPrint(WatchdogLabel)
+		if afterStatus.Running() {
+			break
+		}
+		if afterStatus.HasLastExit && afterStatus.LastExitCode != 0 && !afterStatus.Running() {
+			break
+		}
+		if i < 4 {
+			m.sleep(100 * time.Millisecond)
+		}
+	}
+
 	ws := m.InspectWatchdogStatus()
 	rec.Watchdog = ws
+	rec.Changes = changes
 	if ws != nil {
 		ka := ws.KeepAwakeActive
 		rec.KeepAwakeActive = &ka
 	}
-	newPID := 0
-	if ws != nil {
-		newPID = ws.PID
+	if ws == nil || !ws.Running {
+		detail := strings.TrimSpace(afterStatus.State)
+		if detail == "" {
+			detail = RunnerStateStopped
+		}
+		if afterStatus.HasLastExit && afterStatus.LastExitCode != 0 {
+			detail = fmt.Sprintf("%s (last_exit=%d)", detail, afterStatus.LastExitCode)
+		}
+		return m.failWithEvent(rec, fmt.Errorf("watchdog %s failed to stay running after restart (%s)", WatchdogLabel, detail), 1)
 	}
-	rec.Changes = changes
+	newPID := ws.PID
 	rec.OK = true
 	rec.ExitCode = 0
 	rec.Status = "running"

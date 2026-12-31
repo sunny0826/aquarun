@@ -165,10 +165,24 @@ func (e *WatchdogEngine) Step() error {
 	e.state.AquaWatchdogEnabled = e.AquaWatchdog
 	e.state.NotifyCmd = strings.TrimSpace(e.NotifyCmd)
 
+	if e.Manager != nil && strings.TrimSpace(e.Manager.ConfigPath) != "" && fileExists(e.Manager.ConfigPath) {
+		e.Manager.Config = LoadConfig(e.Manager.ConfigPath)
+	}
+
 	if e.RFBKeepalive != nil && e.AquaWatchdog {
 		rfbCtx := e.runCtx
 		if rfbCtx == nil {
 			rfbCtx = context.Background()
+		}
+		clearedRetry := false
+		for u, hs := range e.state.HeadlessKeepalive {
+			if hs.State == HeadlessStateAuthErr && !e.RFBKeepalive.IsAuthBlocked(u) {
+				delete(e.state.HeadlessKeepalive, u)
+				clearedRetry = true
+			}
+		}
+		if clearedRetry {
+			e.saveState()
 		}
 		prevActive := map[string]bool{}
 		for u, st := range e.state.HeadlessKeepalive {
@@ -485,7 +499,7 @@ func (e *WatchdogEngine) offscreenKeepaliveUsers() []string {
 	var users []string
 	add := func(u string) {
 		trimmed := strings.TrimSpace(u)
-		if trimmed == "" || seen[trimmed] {
+		if trimmed == "" || seen[trimmed] || !isValidOffscreenKeepaliveUser(trimmed) {
 			return
 		}
 		seen[trimmed] = true

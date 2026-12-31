@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -25,6 +26,7 @@ type HeadlessKeepaliveStatus struct {
 	State               string `json:"state"`
 	ConnectedAt         string `json:"connected_at,omitempty"`
 	LastError           string `json:"last_error,omitempty"`
+	LastErrorAt         string `json:"last_error_at,omitempty"`
 	ConsecutiveFailures int    `json:"consecutive_failures,omitempty"`
 }
 
@@ -40,6 +42,7 @@ type rfbKeepaliveEntry struct {
 	authFailures        int
 	nextAttemptAt       time.Time
 	lastError           string
+	lastErrorAt         time.Time
 }
 
 type RFBKeepaliveManager struct {
@@ -112,6 +115,32 @@ func (m *RFBKeepaliveManager) logf(format string, args ...any) {
 	}
 }
 
+func isValidOffscreenKeepaliveUser(user string) bool {
+	u := strings.TrimSpace(user)
+	if u == "" {
+		return false
+	}
+	if err := ValidateUsername(u); err != nil {
+		return false
+	}
+	if caller := strings.TrimSpace(CurrentUsername()); caller != "" && strings.EqualFold(u, caller) {
+		return false
+	}
+	if uid, err := LookupUserID(u); err == nil {
+		if uid < 500 || uid == os.Getuid() {
+			return false
+		}
+	}
+	return true
+}
+
+func (m *RFBKeepaliveManager) IsAuthBlocked(user string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	entry, ok := m.entries[strings.TrimSpace(user)]
+	return ok && entry.authFailures >= maxRFBAuthFailures
+}
+
 func (m *RFBKeepaliveManager) ResetBackoff() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -119,6 +148,8 @@ func (m *RFBKeepaliveManager) ResetBackoff() {
 		entry.nextAttemptAt = time.Time{}
 		entry.authFailures = 0
 		entry.consecutiveFailures = 0
+		entry.lastError = ""
+		entry.lastErrorAt = time.Time{}
 	}
 }
 
@@ -141,7 +172,7 @@ func (m *RFBKeepaliveManager) EnsureUsers(ctx context.Context, users []string) m
 	ordered := make([]string, 0, len(users))
 	for _, raw := range users {
 		u := strings.TrimSpace(raw)
-		if u == "" || want[u] {
+		if u == "" || want[u] || !isValidOffscreenKeepaliveUser(u) {
 			continue
 		}
 		want[u] = true
@@ -189,6 +220,7 @@ func (m *RFBKeepaliveManager) EnsureUsers(ctx context.Context, users []string) m
 		nextAttemptAt := entry.nextAttemptAt
 		consecFailures := entry.consecutiveFailures
 		lastErr := entry.lastError
+		lastErrAt := entry.lastErrorAt
 		connAt := entry.connectedAt
 		m.mu.Unlock()
 
@@ -211,20 +243,30 @@ func (m *RFBKeepaliveManager) EnsureUsers(ctx context.Context, users []string) m
 		}
 
 		if authFailures >= maxRFBAuthFailures {
+			errAtStr := ""
+			if !lastErrAt.IsZero() {
+				errAtStr = lastErrAt.UTC().Format(time.RFC3339Nano)
+			}
 			statuses[user] = HeadlessKeepaliveStatus{
 				Active:              false,
 				State:               HeadlessStateAuthErr,
 				LastError:           lastErr,
+				LastErrorAt:         errAtStr,
 				ConsecutiveFailures: consecFailures,
 			}
 			continue
 		}
 
 		if !nextAttemptAt.IsZero() && now.Before(nextAttemptAt) {
+			errAtStr := ""
+			if !lastErrAt.IsZero() {
+				errAtStr = lastErrAt.UTC().Format(time.RFC3339Nano)
+			}
 			statuses[user] = HeadlessKeepaliveStatus{
 				Active:              false,
 				State:               HeadlessStateBackoff,
 				LastError:           lastErr,
+				LastErrorAt:         errAtStr,
 				ConsecutiveFailures: consecFailures,
 			}
 			continue
@@ -236,11 +278,13 @@ func (m *RFBKeepaliveManager) EnsureUsers(ctx context.Context, users []string) m
 			cur := m.entries[user]
 			cur.consecutiveFailures++
 			cur.lastError = firstLine(readErr.Error())
+			cur.lastErrorAt = now
 			cur.nextAttemptAt = now.Add(rfbBackoffDuration(cur.consecutiveFailures))
 			statuses[user] = HeadlessKeepaliveStatus{
 				Active:              false,
 				State:               HeadlessStateError,
 				LastError:           cur.lastError,
+				LastErrorAt:         now.UTC().Format(time.RFC3339Nano),
 				ConsecutiveFailures: cur.consecutiveFailures,
 			}
 			m.mu.Unlock()
@@ -263,6 +307,7 @@ func (m *RFBKeepaliveManager) EnsureUsers(ctx context.Context, users []string) m
 			cur := m.entries[user]
 			cur.consecutiveFailures++
 			cur.lastError = firstLine(err.Error())
+			cur.lastErrorAt = now
 			state := HeadlessStateError
 			if errors.Is(err, ErrRFBAuthFailed) {
 				cur.authFailures++
@@ -275,6 +320,7 @@ func (m *RFBKeepaliveManager) EnsureUsers(ctx context.Context, users []string) m
 				Active:              false,
 				State:               state,
 				LastError:           cur.lastError,
+				LastErrorAt:         now.UTC().Format(time.RFC3339Nano),
 				ConsecutiveFailures: cur.consecutiveFailures,
 			}
 			m.mu.Unlock()
@@ -290,6 +336,7 @@ func (m *RFBKeepaliveManager) EnsureUsers(ctx context.Context, users []string) m
 		cur.authFailures = 0
 		cur.nextAttemptAt = time.Time{}
 		cur.lastError = ""
+		cur.lastErrorAt = time.Time{}
 		statuses[user] = HeadlessKeepaliveStatus{
 			Active:      true,
 			State:       HeadlessStateActive,

@@ -13,10 +13,12 @@ import (
 	"io"
 	"math/big"
 	"net"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -634,6 +636,8 @@ func TestWatchdogRestartAndUpgradeReload(t *testing.T) {
 		GOOS:         "darwin",
 		GOARCH:       "arm64",
 		WatchdogHost: host,
+		EventsPath:   filepath.Join(t.TempDir(), "events.jsonl"),
+		Sleep:        func(time.Duration) {},
 	}
 
 	dryRec, err := mgr.WatchdogRestart(true)
@@ -742,6 +746,7 @@ func TestRunnerDoctorOutdatedWatchdogAndFixSafeRemediations(t *testing.T) {
 		GOARCH:       "arm64",
 		Config:       Config{User: "e2e"},
 		FlagUser:     "e2e",
+		EventsPath:   filepath.Join(t.TempDir(), "events.jsonl"),
 		WatchdogHost: hostH,
 		HostFactoryForUser: func(mode, _ string) (RunnerHost, error) {
 			if mode == RunnerModeHost {
@@ -863,4 +868,262 @@ func TestPrivilegedPowerHelperAndConnectKeychainFlags(t *testing.T) {
 	if !watchdogSupportsSIGUSR1(&WatchdogStatus{Running: true, PID: 100, AquaWatchdogEnabled: true, BinaryVersion: "v0.5.0"}) {
 		t.Fatal("expected matching watchdog version to support SIGUSR1")
 	}
+}
+
+type failingKickstartHost struct {
+	*fakeRunnerHost
+}
+
+func (h failingKickstartHost) LaunchctlKickstart(label string) error {
+	h.kickstarts = append(h.kickstarts, label)
+	h.launchd[label] = LaunchdStatus{Loaded: true, State: "waiting", HasLastExit: true, LastExitCode: 1}
+	return nil
+}
+
+func TestHeadlessReviewRegressions(t *testing.T) {
+	t.Run("structured_plist_lock_parsing", func(t *testing.T) {
+		unlockedXML := []byte(`<plist version="1.0"><dict><key>IOConsoleUsers</key><array><dict><key>kCGSSessionUserIDKey</key><integer>502</integer><key>kCGSSessionUserNameKey</key><string>e2e</string><key>kCGSessionLoginDoneKey</key><true/><key>CGSSessionScreenIsLocked</key><false/></dict></array></dict></plist>`)
+		if parseIoregUserLocked(unlockedXML, "e2e") {
+			t.Fatal("locked=false with loginDone=true must not be classified as locked")
+		}
+		lockedXML := []byte(`<plist version="1.0"><dict><key>IOConsoleUsers</key><array><dict><key>kCGSSessionUserIDKey</key><integer>502</integer><key>kCGSSessionUserNameKey</key><string>e2e</string><key>kCGSessionLoginDoneKey</key><true/><key>CGSSessionScreenIsLocked</key><true/></dict></array></dict></plist>`)
+		if !parseIoregUserLocked(lockedXML, "e2e") {
+			t.Fatal("locked=true must be classified as locked")
+		}
+	})
+
+	t.Run("skip_typing_if_unlocked_after_click", func(t *testing.T) {
+		srv := startMockAppleRFBServer(t, "e2e", "Secret123!", true, true)
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		opts := RFBClientOptions{
+			User:           "e2e",
+			Password:       "Secret123!",
+			Addr:           srv.addr(),
+			ClickHoldoff:   time.Millisecond,
+			PostClickDelay: 80 * time.Millisecond,
+			KeyDelay:       time.Millisecond,
+			IsLockedFn:     func(string) bool { return srv.locked.Load() },
+		}
+		client, err := DialHeadlessRFB(ctx, opts)
+		if err != nil {
+			t.Fatalf("DialHeadlessRFB: %v", err)
+		}
+		defer client.Close()
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for !srv.gotClick.Load() {
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(time.Millisecond):
+				}
+			}
+			srv.locked.Store(false)
+		}()
+		unlocked, err := client.UnlockIfLocked(ctx, opts)
+		<-done
+		if err != nil || unlocked {
+			t.Fatalf("expected unlocked=false err=nil after mid-click unlock, got unlocked=%t err=%v", unlocked, err)
+		}
+		srv.mu.Lock()
+		typed := len(srv.typedRunes)
+		srv.mu.Unlock()
+		if typed > 0 || srv.gotReturn.Load() {
+			t.Fatalf("must not type password into unlocked session: keys=%d return=%t", typed, srv.gotReturn.Load())
+		}
+	})
+
+	t.Run("reject_self_target_before_keychain_and_keepalive", func(t *testing.T) {
+		t.Setenv("HOME", t.TempDir())
+		selfUser := CurrentUsername()
+		saved := false
+		dialed := false
+		prevSave := keychainSaveFn
+		defer func() { keychainSaveFn = prevSave }()
+		keychainSaveFn = func(string, io.Reader, io.Writer, io.Writer) error {
+			saved = true
+			return nil
+		}
+		var out bytes.Buffer
+		if rc := connectVirtualDesktopWithOptions(connectOptions{User: selfUser, SaveKeychain: true}, &out); rc != 2 {
+			t.Fatalf("expected rc=2 for self user, got %d", rc)
+		}
+		if saved {
+			t.Fatal("self user must be rejected before saving keychain")
+		}
+		k := NewRFBKeepaliveManager(nil)
+		k.HasKeychainFn = func(string) bool { return true }
+		k.ReadKeychainFn = func(string) (string, error) { return "secret", nil }
+		k.ConnectFn = func(context.Context, RFBClientOptions) (RFBKeepaliveSession, bool, error) {
+			dialed = true
+			return newFakeRFBSession(), false, nil
+		}
+		e := &WatchdogEngine{
+			Manager:       &RunnerManager{Config: Config{User: selfUser}},
+			AquaWatchdog:  true,
+			StatePath:     filepath.Join(t.TempDir(), "state.json"),
+			EventsPath:    filepath.Join(t.TempDir(), "events.jsonl"),
+			LogWriter:     io.Discard,
+			RFBKeepalive:  k,
+			ScanRunnersFn: func() ([]RunnerView, []string, error) { return nil, nil, nil },
+		}
+		defer e.Shutdown()
+		if err := e.Step(); err != nil {
+			t.Fatalf("Step failed: %v", err)
+		}
+		if dialed {
+			t.Fatal("keepalive must never dial current primary user")
+		}
+	})
+
+	t.Run("sigusr1_requires_live_pid_match", func(t *testing.T) {
+		home := t.TempDir()
+		h := newFakeHost(RunnerModeHost, "owner", 501, home)
+		h.files[WatchdogPlistPath(home)] = []byte("<plist/>")
+		h.launchd[WatchdogLabel] = LaunchdStatus{Loaded: true, PID: 1234, State: "running"}
+		h.files[WatchdogStatePath(home)], _ = jsonMarshalIndentNewline(WatchdogState{
+			PID:                 1234,
+			BinaryVersion:       Version,
+			AquaWatchdogEnabled: true,
+		})
+		m := &RunnerManager{WatchdogHost: h, EventsPath: filepath.Join(home, "events.jsonl"), Sleep: func(time.Duration) {}}
+		rec, err := m.WatchdogRestart(false)
+		if err != nil || !rec.OK {
+			t.Fatalf("WatchdogRestart failed: rec=%+v err=%v", rec, err)
+		}
+		if watchdogSupportsSIGUSR1(rec.Watchdog) {
+			t.Fatalf("stale state PID must not authorize SIGUSR1 for new PID=%d", rec.Watchdog.PID)
+		}
+	})
+
+	t.Run("clear_stale_auth_failed_before_retry_dial", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		now := time.Now().UTC()
+		k := NewRFBKeepaliveManager(nil)
+		k.NowFn = func() time.Time { return now }
+		k.HasKeychainFn = func(string) bool { return true }
+		k.ReadKeychainFn = func(string) (string, error) { return "secret", nil }
+		k.ConnectFn = func(context.Context, RFBClientOptions) (RFBKeepaliveSession, bool, error) {
+			return nil, false, ErrRFBAuthFailed
+		}
+		e := &WatchdogEngine{
+			Manager:       &RunnerManager{Config: Config{User: "probe"}},
+			AquaWatchdog:  true,
+			StatePath:     WatchdogStatePath(home),
+			EventsPath:    filepath.Join(home, "events.jsonl"),
+			LogWriter:     io.Discard,
+			RFBKeepalive:  k,
+			ScanRunnersFn: func() ([]RunnerView, []string, error) { return nil, nil, nil },
+		}
+		defer e.Shutdown()
+		for range maxRFBAuthFailures {
+			if err := e.Step(); err != nil {
+				t.Fatalf("Step failed: %v", err)
+			}
+			now = now.Add(2 * time.Minute)
+		}
+		if _, failed := readHeadlessAuthFailure("probe"); !failed {
+			t.Fatal("expected circuit breaker auth_failed state")
+		}
+		if _, failed := readHeadlessAuthFailureSince("probe", now.Add(time.Second)); failed {
+			t.Fatal("readHeadlessAuthFailureSince must ignore errors older than attempt start")
+		}
+		k.ResetBackoff()
+		k.ConnectFn = func(context.Context, RFBClientOptions) (RFBKeepaliveSession, bool, error) {
+			if _, failed := readHeadlessAuthFailure("probe"); failed {
+				t.Error("stale auth_failed persisted during retry dial")
+			}
+			return newFakeRFBSession(), true, nil
+		}
+		if err := e.Step(); err != nil {
+			t.Fatalf("retry Step failed: %v", err)
+		}
+		if !e.State().HeadlessKeepalive["probe"].Active {
+			t.Fatalf("expected recovered active keepalive, got %+v", e.State().HeadlessKeepalive)
+		}
+	})
+
+	t.Run("reload_config_users_on_sigusr1_wake", func(t *testing.T) {
+		dir := t.TempDir()
+		cfgPath := filepath.Join(dir, "config.json")
+		if err := SaveConfig(cfgPath, Config{User: "first"}); err != nil {
+			t.Fatalf("SaveConfig: %v", err)
+		}
+		m := &RunnerManager{ConfigPath: cfgPath, Config: LoadConfig(cfgPath)}
+		k := NewRFBKeepaliveManager(nil)
+		k.HasKeychainFn = func(u string) bool { return u == "second" }
+		k.ReadKeychainFn = func(string) (string, error) { return "secret", nil }
+		k.IsLockedFn = func(string) bool { return false }
+		k.ConnectFn = func(context.Context, RFBClientOptions) (RFBKeepaliveSession, bool, error) {
+			return newFakeRFBSession(), false, nil
+		}
+		ticks := make(chan struct{}, 4)
+		e := &WatchdogEngine{
+			Manager:      m,
+			AquaWatchdog: true,
+			StatePath:    filepath.Join(dir, "state.json"),
+			EventsPath:   filepath.Join(dir, "events.jsonl"),
+			LogWriter:    io.Discard,
+			RFBKeepalive: k,
+			Interval:     time.Hour,
+			ScanRunnersFn: func() ([]RunnerView, []string, error) {
+				ticks <- struct{}{}
+				return nil, nil, nil
+			},
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- e.Run(ctx, false) }()
+		defer func() {
+			cancel()
+			<-done
+		}()
+		waitTick := func() {
+			select {
+			case <-ticks:
+			case <-time.After(3 * time.Second):
+				t.Fatal("timed out waiting for watchdog tick")
+			}
+		}
+		waitTick()
+		if rc := Main([]string{"config", "add-user", "second", "--config", cfgPath}); rc != 0 {
+			t.Fatalf("config add-user returned %d", rc)
+		}
+		time.Sleep(50 * time.Millisecond)
+		if err := syscall.Kill(os.Getpid(), syscall.SIGUSR1); err != nil {
+			t.Fatalf("SIGUSR1 failed: %v", err)
+		}
+		waitTick()
+		time.Sleep(50 * time.Millisecond)
+		st, err := ReadWatchdogState(e.StatePath)
+		if err != nil {
+			t.Fatalf("ReadWatchdogState: %v", err)
+		}
+		if !st.HeadlessKeepalive["second"].Active {
+			t.Fatalf("expected newly added user second to be active after SIGUSR1, got %+v", st.HeadlessKeepalive)
+		}
+	})
+
+	t.Run("watchdog_restart_fails_if_not_running", func(t *testing.T) {
+		home := t.TempDir()
+		h := failingKickstartHost{newFakeHost(RunnerModeHost, "owner", 501, home)}
+		h.files[WatchdogPlistPath(home)] = []byte("<plist/>")
+		h.launchd[WatchdogLabel] = LaunchdStatus{Loaded: true, PID: 1234, State: "running"}
+		m := &RunnerManager{
+			WatchdogHost: h,
+			EventsPath:   filepath.Join(home, "events.jsonl"),
+			Sleep:        func(time.Duration) {},
+		}
+		rec, err := m.WatchdogRestart(false)
+		if err == nil || rec.OK {
+			t.Fatalf("expected WatchdogRestart failure when process exited, got rec=%+v err=%v", rec, err)
+		}
+		if len(rec.Changes) == 0 {
+			t.Fatalf("expected recorded kickstart change on failed restart, got %+v", rec)
+		}
+	})
 }

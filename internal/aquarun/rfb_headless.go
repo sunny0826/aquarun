@@ -278,22 +278,29 @@ func isUserLockedInIoreg(user string) bool {
 }
 
 func parseIoregUserLocked(raw []byte, user string) bool {
-	text := string(raw)
-	marker := "<string>" + user + "</string>"
-	idx := strings.Index(text, marker)
-	if idx < 0 {
+	root, err := parsePlistXML(raw)
+	if err != nil {
 		return false
 	}
-	start := strings.LastIndex(text[:idx], "<dict>")
-	if start < 0 {
+	if arr, ok := root.([]any); ok && len(arr) == 1 {
+		root = arr[0]
+	}
+	dict, ok := root.(map[string]any)
+	if !ok {
 		return false
 	}
-	end := strings.Index(text[idx:], "</dict>")
-	if end < 0 {
-		return false
+	users, _ := dict["IOConsoleUsers"].([]any)
+	for _, entry := range users {
+		s, ok := entry.(map[string]any)
+		if !ok {
+			continue
+		}
+		if name, ok := s["kCGSSessionUserNameKey"].(string); ok && name == user {
+			locked, _ := s["CGSSessionScreenIsLocked"].(bool)
+			return locked
+		}
 	}
-	block := text[start : idx+end]
-	return strings.Contains(block, "<key>CGSSessionScreenIsLocked</key>") && strings.Contains(block, "<true/>")
+	return false
 }
 
 func DialHeadlessRFB(ctx context.Context, opts RFBClientOptions) (*RFBClient, error) {
@@ -829,6 +836,10 @@ func (c *RFBClient) UnlockIfLocked(ctx context.Context, opts RFBClientOptions) (
 	}
 	if err := sleepWithContext(ctx, postClick); err != nil {
 		return false, err
+	}
+	if !isLocked(opts.User) {
+		_ = c.DisarmUpdates()
+		return false, nil
 	}
 
 	for _, r := range opts.Password {
