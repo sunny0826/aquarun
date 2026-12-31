@@ -74,12 +74,22 @@ func parseRFBDisplayInfoClickPoint(fbu []byte, serverWidth, serverHeight uint16)
 	pBottom := binary.BigEndian.Uint16(payload[off+32 : off+34])
 	pRight := binary.BigEndian.Uint16(payload[off+34 : off+36])
 
-	useLogical := serverWidth == logicalW && serverHeight == logicalH && (serverWidth != pixelW || serverHeight != pixelH)
-	top, left, bottom, right := pTop, pLeft, pBottom, pRight
-	if useLogical || right <= left || bottom <= top {
+	var boundW, boundH uint16
+	var top, left, bottom, right uint16
+	switch {
+	case serverWidth == pixelW && serverHeight == pixelH && pixelW > 0 && pixelH > 0:
+		boundW, boundH = pixelW, pixelH
+		top, left, bottom, right = pTop, pLeft, pBottom, pRight
+		if (right <= left || bottom <= top) && logicalW == pixelW && logicalH == pixelH {
+			top, left, bottom, right = lTop, lLeft, lBottom, lRight
+		}
+	case serverWidth == logicalW && serverHeight == logicalH && logicalW > 0 && logicalH > 0:
+		boundW, boundH = logicalW, logicalH
 		top, left, bottom, right = lTop, lLeft, lBottom, lRight
+	default:
+		return rfbDisplayPoint{}, false
 	}
-	if right <= left || bottom <= top {
+	if right <= left || bottom <= top || right > boundW || bottom > boundH {
 		return rfbDisplayPoint{}, false
 	}
 	return rfbDisplayPoint{

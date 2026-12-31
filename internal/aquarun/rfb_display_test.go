@@ -108,6 +108,22 @@ func TestParseRFBDisplayInfoClickPoint(t *testing.T) {
 			t.Fatal("truncated 0x451 frame must fail")
 		}
 	})
+
+	t.Run("rejects_mismatched_dimensions_and_out_of_bounds_rect", func(t *testing.T) {
+		mismatched := buildTestRFBDisplayInfoFBU(3840, 1080, 3840, 1080, 0xffffffff, []testRFBDisplayEntry{
+			{ID: 1, Scale: 1.0, Logical: [4]uint16{0, 0, 1080, 1920}, Pixel: [4]uint16{0, 0, 1080, 1920}, Flags: 0},
+			{ID: 2, Scale: 1.0, Logical: [4]uint16{0, 1920, 1080, 3840}, Pixel: [4]uint16{0, 1920, 1080, 3840}, Flags: rfbDisplayFlagMain},
+		})
+		if _, ok := parseRFBDisplayInfoClickPoint(mismatched, 1920, 1080); ok {
+			t.Fatal("mismatched 0x451 dimensions must fall back instead of clicking out of bounds")
+		}
+		oob := buildTestRFBDisplayInfoFBU(1920, 1080, 1920, 1080, 0xffffffff, []testRFBDisplayEntry{
+			{ID: 1, Scale: 1.0, Logical: [4]uint16{0, 1000, 1080, 2500}, Pixel: [4]uint16{0, 1000, 1080, 2500}, Flags: rfbDisplayFlagMain},
+		})
+		if _, ok := parseRFBDisplayInfoClickPoint(oob, 1920, 1080); ok {
+			t.Fatal("out-of-bounds main display rect must be rejected")
+		}
+	})
 }
 
 func TestHeadlessRFBDualDisplayUnlockClicksMainDisplay(t *testing.T) {
@@ -168,6 +184,67 @@ func TestHeadlessRFBDualDisplayUnlockClicksMainDisplay(t *testing.T) {
 	}
 	if cx != 1720 || cy != 720 {
 		t.Fatalf("expected main display click (1720, 720), got (%d, %d)", cx, cy)
+	}
+}
+
+func TestHeadlessRFBMismatchedDisplayInfoFallsBackToServerInitCenter(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen mock RFB: %v", err)
+	}
+	srv := &mockRFBServer{
+		ln:           ln,
+		wantUser:     "e2e",
+		wantPass:     "Pass!42",
+		sessionOffer: true,
+		serverWidth:  1920,
+		serverHeight: 1080,
+		displayInfoFBU: buildTestRFBDisplayInfoFBU(3840, 1080, 3840, 1080, 0xffffffff, []testRFBDisplayEntry{
+			{ID: 1, Scale: 1.0, Logical: [4]uint16{0, 0, 1080, 1920}, Pixel: [4]uint16{0, 0, 1080, 1920}, Flags: 0},
+			{ID: 2, Scale: 1.0, Logical: [4]uint16{0, 1920, 1080, 3840}, Pixel: [4]uint16{0, 1920, 1080, 3840}, Flags: rfbDisplayFlagMain},
+		}),
+	}
+	srv.locked.Store(true)
+	srv.wg.Add(1)
+	go srv.acceptLoop()
+	t.Cleanup(func() {
+		_ = ln.Close()
+		srv.wg.Wait()
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	client, err := DialHeadlessRFB(ctx, RFBClientOptions{
+		Addr:     srv.addr(),
+		User:     "e2e",
+		Password: "Pass!42",
+	})
+	if err != nil {
+		t.Fatalf("DialHeadlessRFB: %v", err)
+	}
+	defer client.Close()
+
+	unlocked, err := client.UnlockIfLocked(ctx, RFBClientOptions{
+		User:           "e2e",
+		Password:       "Pass!42",
+		ClickHoldoff:   60 * time.Millisecond,
+		PostClickDelay: 10 * time.Millisecond,
+		KeyDelay:       1 * time.Millisecond,
+		UnlockWait:     2 * time.Second,
+		IsLockedFn:     func(string) bool { return srv.locked.Load() },
+	})
+	if err != nil || !unlocked {
+		t.Fatalf("UnlockIfLocked failed: unlocked=%t err=%v", unlocked, err)
+	}
+	srv.mu.Lock()
+	cx, cy := srv.clickX, srv.clickY
+	sErr := srv.serverErr
+	srv.mu.Unlock()
+	if sErr != nil {
+		t.Fatalf("mock RFB server error: %v", sErr)
+	}
+	if cx != 960 || cy != 540 {
+		t.Fatalf("expected fallback ServerInit center (960, 540), got (%d, %d)", cx, cy)
 	}
 }
 
