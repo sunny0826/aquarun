@@ -62,20 +62,30 @@ const (
 	defaultWorkerPollInterval  = 250 * time.Millisecond
 	defaultWorkerProbeInterval = 2 * time.Second
 	workerDeadConfirmations    = 2
+	sshControlCheckTimeout     = 5 * time.Second
 )
 
-func sshControlArgsForHome(home, user, sshKey string) []string {
+func sshControlSocketPath(home, user, sshKey string) string {
 	home = strings.TrimSpace(home)
 	user = strings.TrimSpace(user)
 	if home == "" || user == "" {
-		return nil
+		return ""
 	}
 	dir := filepath.Join(home, ".cache", "aquarun", "ssh")
 	sum := sha256.Sum256([]byte(user + "\x00" + ExpandHome(sshKey)))
 	sock := filepath.Join(dir, "cm-"+hex.EncodeToString(sum[:6])+".sock")
 	if len(sock) >= 96 {
+		return ""
+	}
+	return sock
+}
+
+func sshControlArgsForHome(home, user, sshKey string) []string {
+	sock := sshControlSocketPath(home, user, sshKey)
+	if sock == "" {
 		return nil
 	}
+	dir := filepath.Dir(sock)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil
 	}
@@ -95,11 +105,54 @@ func sshControlArgs(user, sshKey string) []string {
 	return sshControlArgsForHome(home, user, sshKey)
 }
 
+func sshControlSocketHealthy(ctx context.Context, user, sshKey, sock string) (bool, bool) {
+	checkCtx, cancel := context.WithTimeout(ctx, sshControlCheckTimeout)
+	defer cancel()
+	args := append(SSHBaseArgs(user, sshKey), "-O", "check", "-o", "ControlPath="+sock)
+	if err := exec.CommandContext(checkCtx, "ssh", args...).Run(); err == nil {
+		return true, true
+	} else if checkCtx.Err() != nil {
+		return false, false
+	} else {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			return false, true
+		}
+		return false, false
+	}
+}
+
+func pruneStaleSSHControlSocket(ctx context.Context, user, sshKey string, check func(context.Context, string, string, string) (bool, bool)) bool {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return false
+	}
+	sock := sshControlSocketPath(home, user, sshKey)
+	if sock == "" {
+		return false
+	}
+	info, err := os.Lstat(sock)
+	if err != nil || info.Mode()&os.ModeSocket == 0 {
+		return false
+	}
+	if check == nil {
+		check = sshControlSocketHealthy
+	}
+	healthy, decisive := check(ctx, user, sshKey, sock)
+	if !decisive || healthy {
+		return false
+	}
+	return os.Remove(sock) == nil
+}
+
 func sshRun(user, sshKey, remoteCmd string, stdin []byte) ([]byte, error) {
 	return sshRunContext(context.Background(), user, sshKey, remoteCmd, stdin)
 }
 
 func sshRunContext(ctx context.Context, user, sshKey, remoteCmd string, stdin []byte) ([]byte, error) {
+	if ctx.Err() == nil {
+		pruneStaleSSHControlSocket(ctx, user, sshKey, nil)
+	}
 	base := SSHBaseArgs(user, sshKey)
 	ctrl := sshControlArgs(user, sshKey)
 	args := make([]string, 0, len(ctrl)+len(base)+1)
