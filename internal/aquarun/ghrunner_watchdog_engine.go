@@ -144,7 +144,7 @@ func (e *WatchdogEngine) sendNotification(v RunnerView, detail string) {
 		"-e", "end run",
 		"--", title, msg,
 	}
-	_ = exec.Command("/usr/bin/osascript", script...).Run()
+	_ = osascriptRunFn(osascriptTimeout, script...)
 }
 
 func (e *WatchdogEngine) Step() error {

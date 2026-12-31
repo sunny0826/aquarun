@@ -2,6 +2,7 @@ package aquarun
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -16,7 +17,10 @@ import (
 	"time"
 )
 
-const defaultVNCTunnelPort = 5901
+const (
+	defaultVNCTunnelPort = 5901
+	osascriptTimeout     = 4 * time.Second
+)
 
 func SaveConfig(path string, cfg Config) error {
 	dir := filepath.Dir(path)
@@ -285,14 +289,31 @@ type connectOptions struct {
 var (
 	hideScreenSharingFn = defaultHideScreenSharingApp
 	wakeWatchdogRFBFn   = defaultEnsureHeadlessWatchdog
+	tcpListeningFn      = tcpListening
+	osascriptRunFn      = runOsascriptWithTimeout
 )
+
+func runCommandWithTimeout(timeout time.Duration, name string, args ...string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, name, args...)
+	err := cmd.Run()
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return fmt.Errorf("%s timed out after %s: %w", filepath.Base(name), timeout, context.DeadlineExceeded)
+	}
+	return err
+}
+
+func runOsascriptWithTimeout(timeout time.Duration, args ...string) error {
+	return runCommandWithTimeout(timeout, "/usr/bin/osascript", args...)
+}
 
 func defaultHideScreenSharingApp() error {
 	if runtime.GOOS != "darwin" {
 		return nil
 	}
 	script := `tell application "System Events" to if exists process "Screen Sharing" then set visible of process "Screen Sharing" to false`
-	return exec.Command("/usr/bin/osascript", "-e", script).Run()
+	return osascriptRunFn(osascriptTimeout, "-e", script)
 }
 
 func signalRunningWatchdogWake(pid int) error {
@@ -513,7 +534,7 @@ func connectVirtualDesktopWithOptions(opts connectOptions, out io.Writer) int {
 		}
 	}
 
-	if !tcpListening(5900) {
+	if !tcpListeningFn(5900) {
 		fmt.Fprintln(os.Stderr, "[aquarun] ERROR: Screen Sharing (port 5900) is not listening. Enable it in System Settings -> General -> Sharing.")
 		return 1
 	}
@@ -549,7 +570,7 @@ func connectVirtualDesktopWithOptions(opts connectOptions, out io.Writer) int {
 		fmt.Fprintf(os.Stderr, "[aquarun] WARN: headless keepalive unavailable (%v); falling back to Screen Sharing window.\n", wErr)
 	}
 
-	if !tcpListening(port) {
+	if !tcpListeningFn(port) {
 		tunnelArgs := []string{
 			"-o", "BatchMode=yes",
 			"-o", "ExitOnForwardFailure=yes",
@@ -588,10 +609,12 @@ func connectVirtualDesktopWithOptions(opts connectOptions, out io.Writer) int {
 			if ParseConsoleSession(raw, uid, user, caller) == nil {
 				if _, gErr := sshRun(user, sshKey, fmt.Sprintf("launchctl print gui/%d >/dev/null 2>&1", uid), nil); gErr == nil {
 					if !opts.KeepWindow && !opts.Force {
-						if hideErr := hideScreenSharingFn(); hideErr == nil {
+						hideErr := hideScreenSharingFn()
+						if hideErr == nil {
 							fmt.Fprintf(out, "[aquarun] Connected and hid Screen Sharing! user=%s uid=%d Aqua session is ready.\n", user, uid)
 							return 0
 						}
+						fmt.Fprintf(os.Stderr, "[aquarun] WARN: Screen Sharing window auto-hide did not take effect (%v); press Cmd+H to hide it or use 'aquarun connect --save-keychain' for zero-window mode.\n", hideErr)
 					}
 					fmt.Fprintf(out, "[aquarun] Connected! user=%s uid=%d Aqua session is ready.\n", user, uid)
 					return 0
