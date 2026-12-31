@@ -1,0 +1,866 @@
+package aquarun
+
+import (
+	"bytes"
+	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/md5"
+	"crypto/rand"
+	"crypto/sha1"
+	"encoding/binary"
+	"errors"
+	"io"
+	"math/big"
+	"net"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+type mockRFBServer struct {
+	ln           net.Listener
+	wantUser     string
+	wantPass     string
+	sessionOffer bool
+	locked       atomic.Bool
+	gotDisarm    atomic.Bool
+	gotClick     atomic.Bool
+	gotReturn    atomic.Bool
+	mu           sync.Mutex
+	typedRunes   []rune
+	serverErr    error
+	wg           sync.WaitGroup
+}
+
+func startMockAppleRFBServer(t *testing.T, wantUser, wantPass string, startLocked, sessionOffer bool) *mockRFBServer {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen mock RFB: %v", err)
+	}
+	s := &mockRFBServer{
+		ln:           ln,
+		wantUser:     wantUser,
+		wantPass:     wantPass,
+		sessionOffer: sessionOffer,
+	}
+	s.locked.Store(startLocked)
+	s.wg.Add(1)
+	go s.acceptLoop()
+	t.Cleanup(func() {
+		_ = ln.Close()
+		s.wg.Wait()
+	})
+	return s
+}
+
+func (s *mockRFBServer) addr() string {
+	return s.ln.Addr().String()
+}
+
+func (s *mockRFBServer) acceptLoop() {
+	defer s.wg.Done()
+	for {
+		conn, err := s.ln.Accept()
+		if err != nil {
+			return
+		}
+		s.wg.Add(1)
+		go func(c net.Conn) {
+			defer s.wg.Done()
+			defer c.Close()
+			if hErr := s.handleConn(c); hErr != nil && !errors.Is(hErr, io.EOF) && !errors.Is(hErr, net.ErrClosed) {
+				s.mu.Lock()
+				s.serverErr = hErr
+				s.mu.Unlock()
+			}
+		}(conn)
+	}
+}
+
+func decryptARDBlock(wrapKey [16]byte, enc []byte) (string, string, error) {
+	if len(enc) != 128 {
+		return "", "", errors.New("bad cred len")
+	}
+	blk, err := aes.NewCipher(wrapKey[:])
+	if err != nil {
+		return "", "", err
+	}
+	plain := make([]byte, 128)
+	for off := 0; off < 128; off += 16 {
+		blk.Decrypt(plain[off:off+16], enc[off:off+16])
+	}
+	readC := func(b []byte) string {
+		for i, c := range b {
+			if c == 0 {
+				return string(b[:i])
+			}
+		}
+		return string(b)
+	}
+	return readC(plain[:64]), readC(plain[64:128]), nil
+}
+
+func (s *mockRFBServer) handleConn(conn net.Conn) error {
+	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+	if _, err := conn.Write([]byte("RFB 003.889\n")); err != nil {
+		return err
+	}
+	var ver [12]byte
+	if _, err := io.ReadFull(conn, ver[:]); err != nil {
+		return err
+	}
+	if string(ver[:]) != "RFB 003.889\n" {
+		return errors.New("unexpected client version")
+	}
+	if _, err := conn.Write([]byte{2, 30, 33}); err != nil {
+		return err
+	}
+	var chosen [1]byte
+	if _, err := io.ReadFull(conn, chosen[:]); err != nil {
+		return err
+	}
+	if chosen[0] != 30 {
+		return errors.New("client did not select type 30")
+	}
+
+	prime, err := rand.Prime(rand.Reader, 512)
+	if err != nil {
+		return err
+	}
+	keyLen := 64
+	g := big.NewInt(5)
+	sPriv := big.NewInt(1337)
+	sPub := new(big.Int).Exp(g, sPriv, prime)
+
+	primeBytes := make([]byte, keyLen)
+	prime.FillBytes(primeBytes)
+	sPubBytes := make([]byte, keyLen)
+	sPub.FillBytes(sPubBytes)
+
+	var dhHdr [4]byte
+	binary.BigEndian.PutUint16(dhHdr[0:2], 5)
+	binary.BigEndian.PutUint16(dhHdr[2:4], uint16(keyLen))
+	pkt := append(dhHdr[:], primeBytes...)
+	pkt = append(pkt, sPubBytes...)
+	if _, err := conn.Write(pkt); err != nil {
+		return err
+	}
+
+	encCreds := make([]byte, 128)
+	if _, err := io.ReadFull(conn, encCreds); err != nil {
+		return err
+	}
+	cPubBytes := make([]byte, keyLen)
+	if _, err := io.ReadFull(conn, cPubBytes); err != nil {
+		return err
+	}
+	cPub := new(big.Int).SetBytes(cPubBytes)
+	shared := new(big.Int).Exp(cPub, sPriv, prime)
+	sharedBytes := make([]byte, keyLen)
+	shared.FillBytes(sharedBytes)
+	wrapKey := md5.Sum(sharedBytes)
+
+	user, pass, err := decryptARDBlock(wrapKey, encCreds)
+	if err != nil {
+		return err
+	}
+	if user != s.wantUser || pass != s.wantPass {
+		var failRes [4]byte
+		binary.BigEndian.PutUint32(failRes[:], 1)
+		_, _ = conn.Write(failRes[:])
+		return nil
+	}
+	var okRes [4]byte
+	if _, err := conn.Write(okRes[:]); err != nil {
+		return err
+	}
+
+	var clientInit [1]byte
+	if _, err := io.ReadFull(conn, clientInit[:]); err != nil {
+		return err
+	}
+	if clientInit[0] != 0xc1 {
+		return errors.New("expected ClientInit 0xc1")
+	}
+
+	flags := uint32(0x52)
+	if s.sessionOffer {
+		flags |= 0x04
+	}
+	nameBytes := []byte("MockMac")
+	extName := make([]byte, 22+len(nameBytes))
+	binary.BigEndian.PutUint32(extName[2:6], flags)
+	copy(extName[22:], nameBytes)
+
+	serverInit := make([]byte, 24+len(extName))
+	binary.BigEndian.PutUint16(serverInit[0:2], 1920)
+	binary.BigEndian.PutUint16(serverInit[2:4], 1080)
+	binary.BigEndian.PutUint32(serverInit[20:24], uint32(len(extName)))
+	copy(serverInit[24:], extName)
+	if _, err := conn.Write(serverInit); err != nil {
+		return err
+	}
+
+	if s.sessionOffer {
+		offer := make([]byte, 2+74)
+		binary.BigEndian.PutUint16(offer[0:2], 74)
+		binary.BigEndian.PutUint16(offer[2:4], 1)
+		binary.BigEndian.PutUint32(offer[4:8], 0x5)
+		copy(offer[12:], "ConsoleUser")
+		if _, err := conn.Write(offer); err != nil {
+			return err
+		}
+		ansLen, err := rfbReadU16(conn)
+		if err != nil {
+			return err
+		}
+		ansBody := make([]byte, ansLen)
+		if _, err := io.ReadFull(conn, ansBody); err != nil {
+			return err
+		}
+		if len(ansBody) != 200 || ansBody[6] != 2 {
+			return errors.New("expected SessionSelect Command 2")
+		}
+		u2, p2, err := decryptARDBlock(wrapKey, ansBody[72:200])
+		if err != nil {
+			return err
+		}
+		verdict := make([]byte, 2+80)
+		binary.BigEndian.PutUint16(verdict[0:2], 80)
+		binary.BigEndian.PutUint16(verdict[2:4], 1)
+		if u2 != s.wantUser || p2 != s.wantPass {
+			verdict[4] = 1
+		}
+		if _, err := conn.Write(verdict); err != nil {
+			return err
+		}
+		if verdict[4] != 0 {
+			return nil
+		}
+	}
+
+	var viewerInfo [66]byte
+	if _, err := io.ReadFull(conn, viewerInfo[:]); err != nil {
+		return err
+	}
+	var setMode [4]byte
+	if _, err := io.ReadFull(conn, setMode[:]); err != nil {
+		return err
+	}
+	var setEnc1 [12]byte
+	if _, err := io.ReadFull(conn, setEnc1[:]); err != nil {
+		return err
+	}
+	var setEnc2 [8]byte
+	if _, err := io.ReadFull(conn, setEnc2[:]); err != nil {
+		return err
+	}
+
+	var recKey [16]byte
+	var recIV [16]byte
+	_, _ = io.ReadFull(rand.Reader, recKey[:])
+	_, _ = io.ReadFull(rand.Reader, recIV[:])
+
+	wrapBlk, err := aes.NewCipher(wrapKey[:])
+	if err != nil {
+		return err
+	}
+	var wrappedKey [16]byte
+	var wrappedIV [16]byte
+	wrapBlk.Encrypt(wrappedKey[:], recKey[:])
+	wrapBlk.Encrypt(wrappedIV[:], recIV[:])
+
+	rekey := make([]byte, 4+12+36)
+	rekey[0] = 0x00
+	binary.BigEndian.PutUint16(rekey[2:4], 1)
+	binary.BigEndian.PutUint32(rekey[12:16], 0x44f)
+	binary.BigEndian.PutUint32(rekey[16:20], 1)
+	copy(rekey[20:36], wrappedKey[:])
+	copy(rekey[36:52], wrappedIV[:])
+	if _, err := conn.Write(rekey); err != nil {
+		return err
+	}
+
+	_ = conn.SetDeadline(time.Time{})
+	recBlk, err := aes.NewCipher(recKey[:])
+	if err != nil {
+		return err
+	}
+	decMode := cipher.NewCBCDecrypter(recBlk, recIV[:])
+	var seq uint32
+
+	for {
+		ctLen, err := rfbReadU16(conn)
+		if err != nil {
+			return err
+		}
+		if ctLen == 0 || ctLen%16 != 0 {
+			return errors.New("invalid encrypted record length")
+		}
+		ct := make([]byte, ctLen)
+		if _, err := io.ReadFull(conn, ct); err != nil {
+			return err
+		}
+		plain := make([]byte, ctLen)
+		decMode.CryptBlocks(plain, ct)
+		if len(plain) < 22 {
+			return errors.New("record too short")
+		}
+		payloadPart := plain[:len(plain)-20]
+		macPart := plain[len(plain)-20:]
+		h := sha1.New()
+		var seqBuf [4]byte
+		binary.BigEndian.PutUint32(seqBuf[:], seq)
+		h.Write(seqBuf[:])
+		h.Write(payloadPart)
+		if !bytes.Equal(h.Sum(nil), macPart) {
+			return errors.New("record SHA-1 mismatch")
+		}
+		seq++
+
+		bodyLen := int(binary.BigEndian.Uint16(payloadPart[0:2]))
+		if 2+bodyLen > len(payloadPart) {
+			return errors.New("invalid record body length")
+		}
+		body := payloadPart[2 : 2+bodyLen]
+		if len(body) == 0 {
+			continue
+		}
+		switch body[0] {
+		case 0x09:
+			if len(body) >= 8 {
+				interval := binary.BigEndian.Uint32(body[4:8])
+				if interval == rfbDisarmIntervalUS {
+					s.gotDisarm.Store(true)
+				}
+			}
+		case 0x10:
+			if len(body) != 18 {
+				return errors.New("invalid 0x10 message length")
+			}
+			var dec [16]byte
+			recBlk.Decrypt(dec[:], body[2:18])
+			if dec[10] == 0xff {
+				if dec[11] == 0x01 {
+					s.gotClick.Store(true)
+				}
+			} else if dec[0] == 0xff {
+				down := dec[1] == 1
+				keysym := binary.BigEndian.Uint32(dec[2:6])
+				if down {
+					if keysym == rfbKeysymReturn {
+						s.gotReturn.Store(true)
+						s.mu.Lock()
+						typed := string(s.typedRunes)
+						s.mu.Unlock()
+						if typed == s.wantPass {
+							s.locked.Store(false)
+						}
+					} else if keysym != rfbKeysymShiftL {
+						r := rune(keysym)
+						if keysym >= 0x01000000 {
+							r = rune(keysym & 0x00ffffff)
+						}
+						s.mu.Lock()
+						s.typedRunes = append(s.typedRunes, r)
+						s.mu.Unlock()
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestContractHeadlessRFBAndSeamlessUX(t *testing.T) {
+	for _, bad := range []string{"192.168.1.10:5900", "example.com:5900", "0.0.0.0:5900", "127.0.0.1", ""} {
+		if err := ValidateLoopbackRFBAddr(bad); err == nil {
+			t.Fatalf("ValidateLoopbackRFBAddr(%q) unexpectedly succeeded", bad)
+		}
+	}
+	for _, okAddr := range []string{"127.0.0.1:5900", "[::1]:5900", "localhost:5900"} {
+		if err := ValidateLoopbackRFBAddr(okAddr); err != nil {
+			t.Fatalf("ValidateLoopbackRFBAddr(%q) failed: %v", okAddr, err)
+		}
+	}
+
+	srv := startMockAppleRFBServer(t, "e2e", "Ab!9z", true, true)
+	ctx := context.Background()
+
+	_, wrongErr := DialHeadlessRFB(ctx, RFBClientOptions{
+		Addr:     srv.addr(),
+		User:     "e2e",
+		Password: "wrong",
+	})
+	if !errors.Is(wrongErr, ErrRFBAuthFailed) {
+		t.Fatalf("expected ErrRFBAuthFailed for wrong password, got %v", wrongErr)
+	}
+
+	client, err := DialHeadlessRFB(ctx, RFBClientOptions{
+		Addr:     srv.addr(),
+		User:     "e2e",
+		Password: "Ab!9z",
+	})
+	if err != nil {
+		t.Fatalf("DialHeadlessRFB failed: %v", err)
+	}
+	defer client.Close()
+
+	unlocked, err := client.UnlockIfLocked(ctx, RFBClientOptions{
+		User:           "e2e",
+		Password:       "Ab!9z",
+		ClickHoldoff:   5 * time.Millisecond,
+		PostClickDelay: 5 * time.Millisecond,
+		KeyDelay:       1 * time.Millisecond,
+		UnlockWait:     2 * time.Second,
+		IsLockedFn: func(string) bool {
+			return srv.locked.Load()
+		},
+	})
+	if err != nil {
+		t.Fatalf("UnlockIfLocked failed: %v", err)
+	}
+	if !unlocked {
+		t.Fatal("expected unlocked=true for initially locked session")
+	}
+	if !srv.gotClick.Load() || !srv.gotReturn.Load() {
+		t.Fatalf("expected click and Return keystroke, got click=%t return=%t", srv.gotClick.Load(), srv.gotReturn.Load())
+	}
+	deadline := time.Now().Add(time.Second)
+	for !srv.gotDisarm.Load() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !srv.gotDisarm.Load() {
+		t.Fatal("expected AutoFrameBufferUpdate disarm (0xffffffff) after unlock")
+	}
+	if !client.Alive() {
+		t.Fatal("expected headless RFB client to remain alive after unlock")
+	}
+	if err := client.Close(); err != nil {
+		t.Fatalf("client Close failed: %v", err)
+	}
+	select {
+	case <-client.Done():
+	case <-time.After(time.Second):
+		t.Fatal("expected Done channel to close after client.Close()")
+	}
+	srv.mu.Lock()
+	sErr := srv.serverErr
+	srv.mu.Unlock()
+	if sErr != nil {
+		t.Fatalf("mock RFB server error: %v", sErr)
+	}
+}
+
+type fakeRFBSession struct {
+	alive  atomic.Bool
+	closed atomic.Int32
+}
+
+func newFakeRFBSession() *fakeRFBSession {
+	s := &fakeRFBSession{}
+	s.alive.Store(true)
+	return s
+}
+
+func (s *fakeRFBSession) Alive() bool { return s.alive.Load() }
+func (s *fakeRFBSession) Close() error {
+	s.alive.Store(false)
+	s.closed.Add(1)
+	return nil
+}
+
+func TestRFBKeepaliveManagerLifecycleAndCircuitBreaker(t *testing.T) {
+	now := time.Date(2026, 12, 31, 10, 0, 0, 0, time.UTC)
+	hasKey := true
+	locked := false
+	dialCalls := 0
+	var currentSess *fakeRFBSession
+	var dialErr error
+
+	mgr := NewRFBKeepaliveManager(nil)
+	mgr.NowFn = func() time.Time { return now }
+	mgr.HasKeychainFn = func(string) bool { return hasKey }
+	mgr.ReadKeychainFn = func(string) (string, error) { return "secret", nil }
+	mgr.IsLockedFn = func(string) bool { return locked }
+	mgr.ConnectFn = func(_ context.Context, _ RFBClientOptions) (RFBKeepaliveSession, bool, error) {
+		dialCalls++
+		if dialErr != nil {
+			return nil, false, dialErr
+		}
+		currentSess = newFakeRFBSession()
+		wasLocked := locked
+		locked = false
+		return currentSess, wasLocked, nil
+	}
+
+	st := mgr.EnsureUsers(context.Background(), []string{"e2e"})
+	if dialCalls != 1 || !st["e2e"].Active || st["e2e"].State != HeadlessStateActive {
+		t.Fatalf("expected initial connect, dialCalls=%d status=%+v", dialCalls, st["e2e"])
+	}
+
+	st = mgr.EnsureUsers(context.Background(), []string{"e2e"})
+	if dialCalls != 1 || !st["e2e"].Active {
+		t.Fatalf("expected existing alive session reuse, dialCalls=%d", dialCalls)
+	}
+
+	firstSess := currentSess
+	locked = true
+	st = mgr.EnsureUsers(context.Background(), []string{"e2e"})
+	if dialCalls != 2 || firstSess.closed.Load() != 1 || !st["e2e"].Active {
+		t.Fatalf("expected reconnect when screen locked, dialCalls=%d closed=%d status=%+v", dialCalls, firstSess.closed.Load(), st["e2e"])
+	}
+
+	currentSess.alive.Store(false)
+	dialErr = ErrRFBAuthFailed
+	for i := 1; i <= maxRFBAuthFailures; i++ {
+		now = now.Add(10 * time.Minute)
+		st = mgr.EnsureUsers(context.Background(), []string{"e2e"})
+	}
+	if st["e2e"].State != HeadlessStateAuthErr || dialCalls != 2+maxRFBAuthFailures {
+		t.Fatalf("expected auth circuit breaker after %d failures, dialCalls=%d status=%+v", maxRFBAuthFailures, dialCalls, st["e2e"])
+	}
+	now = now.Add(1 * time.Hour)
+	st = mgr.EnsureUsers(context.Background(), []string{"e2e"})
+	if dialCalls != 2+maxRFBAuthFailures || st["e2e"].State != HeadlessStateAuthErr {
+		t.Fatalf("circuit breaker must block further auth retries, dialCalls=%d status=%+v", dialCalls, st["e2e"])
+	}
+
+	mgr.ResetBackoff()
+	dialErr = nil
+	st = mgr.EnsureUsers(context.Background(), []string{"e2e"})
+	if !st["e2e"].Active {
+		t.Fatalf("expected recovery after ResetBackoff, status=%+v", st["e2e"])
+	}
+
+	hasKey = false
+	lastSess := currentSess
+	st = mgr.EnsureUsers(context.Background(), []string{"e2e"})
+	if len(st) != 0 || lastSess.closed.Load() != 1 {
+		t.Fatalf("expected session closed when keychain deleted, len=%d closed=%d", len(st), lastSess.closed.Load())
+	}
+	mgr.CloseAll()
+}
+
+func TestWatchdogEngineHeadlessKeepaliveAndBinaryVersion(t *testing.T) {
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "watchdog-state.json")
+	eventsPath := filepath.Join(dir, "events.jsonl")
+
+	prevVer := Version
+	Version = "v0.4.2-test"
+	defer func() { Version = prevVer }()
+
+	locked := true
+	started := 0
+	var fakeSess *fakeRFBSession
+
+	rfbMgr := NewRFBKeepaliveManager(nil)
+	rfbMgr.HasKeychainFn = func(u string) bool { return u == "e2e" }
+	rfbMgr.ReadKeychainFn = func(string) (string, error) { return "secret", nil }
+	rfbMgr.IsLockedFn = func(string) bool { return locked }
+	rfbMgr.ConnectFn = func(_ context.Context, _ RFBClientOptions) (RFBKeepaliveSession, bool, error) {
+		fakeSess = newFakeRFBSession()
+		locked = false
+		return fakeSess, true, nil
+	}
+
+	mgr := &RunnerManager{
+		Config: Config{User: "e2e"},
+	}
+	eng := &WatchdogEngine{
+		Manager:          mgr,
+		Interval:         30 * time.Second,
+		KeepAwakeEnabled: false,
+		AquaWatchdog:     true,
+		StatePath:        statePath,
+		EventsPath:       eventsPath,
+		RFBKeepalive:     rfbMgr,
+		ScanRunnersFn: func() ([]RunnerView, []string, error) {
+			return []RunnerView{{
+				ID:          "demo",
+				Mode:        RunnerModeOffscreen,
+				User:        "e2e",
+				SessionType: RunnerSessionAqua,
+				State:       RunnerStatePendingAqua,
+				DirExists:   true,
+				PlistExists: true,
+			}}, nil, nil
+		},
+		AquaProbeFn: func(_, _ string) (bool, string) {
+			return !locked, "probed"
+		},
+		StartRunnerFn: func(id, mode, user string) (RunnerReceipt, error) {
+			started++
+			return RunnerReceipt{OK: true}, nil
+		},
+	}
+
+	if err := eng.Step(); err != nil {
+		t.Fatalf("Step failed: %v", err)
+	}
+	st := eng.State()
+	if st.BinaryVersion != "v0.4.2-test" {
+		t.Fatalf("expected BinaryVersion=v0.4.2-test, got %q", st.BinaryVersion)
+	}
+	if !st.HeadlessKeepalive["e2e"].Active {
+		t.Fatalf("expected active headless keepalive, got %+v", st.HeadlessKeepalive)
+	}
+	if started != 1 {
+		t.Fatalf("expected pending_aqua runner resumed on same tick after headless unlock, got starts=%d", started)
+	}
+
+	eng.Shutdown()
+	if fakeSess == nil || fakeSess.closed.Load() != 1 {
+		t.Fatal("expected Shutdown to close headless RFB session")
+	}
+	if len(eng.State().HeadlessKeepalive) != 0 {
+		t.Fatalf("expected HeadlessKeepalive cleared on Shutdown, got %+v", eng.State().HeadlessKeepalive)
+	}
+}
+
+func TestWatchdogRestartAndUpgradeReload(t *testing.T) {
+	home := "/Users/dev"
+	host := newFakeHost(RunnerModeHost, "dev", 501, home)
+	plistPath := WatchdogPlistPath(home)
+	host.files[plistPath] = []byte("<plist/>")
+	host.launchd[WatchdogLabel] = LaunchdStatus{Loaded: true, State: "running", PID: 1234}
+
+	mgr := &RunnerManager{
+		GOOS:         "darwin",
+		GOARCH:       "arm64",
+		WatchdogHost: host,
+	}
+
+	dryRec, err := mgr.WatchdogRestart(true)
+	if err != nil || !dryRec.OK || len(dryRec.PlannedChanges) != 1 || len(host.kickstarts) != 0 {
+		t.Fatalf("unexpected dry-run restart: rec=%+v err=%v kickstarts=%v", dryRec, err, host.kickstarts)
+	}
+
+	rec, err := mgr.WatchdogRestart(false)
+	if err != nil || !rec.OK {
+		t.Fatalf("WatchdogRestart failed: rec=%+v err=%v", rec, err)
+	}
+	if len(host.kickstarts) != 1 || host.kickstarts[0] != WatchdogLabel {
+		t.Fatalf("expected in-place kickstart of %s, got %v", WatchdogLabel, host.kickstarts)
+	}
+
+	prevReload := upgradeReloadWatchdogFn
+	prevAgent := upgradeRefreshAgentFn
+	defer func() {
+		upgradeReloadWatchdogFn = prevReload
+		upgradeRefreshAgentFn = prevAgent
+	}()
+	reloaded := 0
+	refreshed := 0
+	upgradeReloadWatchdogFn = func(io.Writer) { reloaded++ }
+	upgradeRefreshAgentFn = func(string, io.Writer) { refreshed++ }
+
+	var buf bytes.Buffer
+	postUpgradeReload("/usr/local/bin/aquarun", true, &buf)
+	if reloaded != 0 || refreshed != 0 {
+		t.Fatalf("expected --no-reload to skip hooks, got reloaded=%d refreshed=%d", reloaded, refreshed)
+	}
+	postUpgradeReload("/usr/local/bin/aquarun", false, &buf)
+	if reloaded != 1 || refreshed != 1 {
+		t.Fatalf("expected postUpgradeReload to reload watchdog and refresh agent, got reloaded=%d refreshed=%d", reloaded, refreshed)
+	}
+}
+
+func TestRunnerDoctorOutdatedWatchdogAndFixSafeRemediations(t *testing.T) {
+	prevVer := Version
+	Version = "v0.5.0"
+	defer func() { Version = prevVer }()
+
+	hostHome := "/Users/dev"
+	offHome := "/Users/e2e"
+	hostH := newFakeHost(RunnerModeHost, "dev", 501, hostHome)
+	offH := newFakeHost(RunnerModeOffscreen, "e2e", 502, offHome)
+
+	screensaverIdle := "300"
+	offH.runFn = func(cmd string, _ []byte) ([]byte, error) {
+		switch {
+		case strings.Contains(cmd, screensaverReadCmd):
+			return []byte(screensaverIdle + "\n"), nil
+		case strings.Contains(cmd, screensaverWriteCmd):
+			screensaverIdle = "0"
+			return nil, nil
+		default:
+			return nil, nil
+		}
+	}
+
+	setupRunner := func(id string, manualStop, healthy bool) {
+		dir := filepath.Join(offHome, ".local", "share", "aquarun", "runners", id)
+		label := RunnerLabelPrefix + id
+		plistPath := filepath.Join(offHome, "Library", "LaunchAgents", label+".plist")
+		rec := RunnerRecord{
+			ID:            id,
+			Mode:          RunnerModeOffscreen,
+			User:          "e2e",
+			SessionType:   RunnerSessionAqua,
+			Dir:           dir,
+			Label:         label,
+			ManualStopped: manualStop,
+		}
+		_ = WriteRunnerRecord(offH, offHome, rec)
+		if healthy {
+			offH.dirs[dir] = true
+			offH.files[filepath.Join(dir, ".runner")] = []byte(`{"agentName":"mac","gitHubUrl":"https://github.com/acme/repo"}`)
+			offH.files[filepath.Join(dir, "runsvc.sh")] = []byte("#!/bin/sh\n")
+			offH.perms[filepath.Join(dir, "runsvc.sh")] = 0o755
+			offH.files[plistPath] = []byte(`<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>Label</key><string>` + label + `</string></dict></plist>`)
+		}
+	}
+	setupRunner("auto-start", false, true)
+	setupRunner("manual-stop", true, true)
+	setupRunner("broken-runner", false, false)
+
+	wdPlist := WatchdogPlistPath(hostHome)
+	wdStatePath := WatchdogStatePath(hostHome)
+	hostH.files[wdPlist] = []byte("<plist/>")
+	hostH.launchd[WatchdogLabel] = LaunchdStatus{Loaded: true, State: "running", PID: 9001}
+	oldStateRaw, _ := jsonMarshalIndentNewline(WatchdogState{
+		PID:                 9001,
+		BinaryVersion:       "v0.4.1",
+		UpdatedAt:           time.Now().UTC().Format(time.RFC3339),
+		KeepAwakeEnabled:    true,
+		KeepAwakeActive:     true,
+		AquaWatchdogEnabled: true,
+		HeadlessKeepalive: map[string]HeadlessKeepaliveStatus{
+			"e2e": {Active: false, State: HeadlessStateAuthErr, LastError: "SecurityResult=1"},
+		},
+	})
+	hostH.files[wdStatePath] = oldStateRaw
+
+	mgr := &RunnerManager{
+		GOOS:         "darwin",
+		GOARCH:       "arm64",
+		Config:       Config{User: "e2e"},
+		FlagUser:     "e2e",
+		WatchdogHost: hostH,
+		HostFactoryForUser: func(mode, _ string) (RunnerHost, error) {
+			if mode == RunnerModeHost {
+				return hostH, nil
+			}
+			return offH, nil
+		},
+		PMSetFn:    func() (string, error) { return "AC Power:\n sleep 0\n", nil },
+		DiskFreeFn: func(string) (uint64, error) { return 50 << 30, nil },
+		Sleep:      func(time.Duration) {},
+	}
+
+	before, err := mgr.Doctor()
+	if err != nil {
+		t.Fatalf("Doctor failed: %v", err)
+	}
+	foundVersionWarn := false
+	foundAuthWarn := false
+	for _, chk := range before.Checks {
+		if chk.Name == "Aqua watchdog" && chk.Status == "WARN" && strings.Contains(chk.Fix, "watchdog restart") {
+			foundVersionWarn = true
+		}
+		if chk.Name == "Headless keepalive" && chk.Status == "WARN" && strings.Contains(chk.Fix, "--save-keychain") {
+			foundAuthWarn = true
+		}
+	}
+	if !foundVersionWarn || !foundAuthWarn {
+		t.Fatalf("expected watchdog version WARN and headless auth WARN, got %+v", before.Checks)
+	}
+
+	after, err := mgr.DoctorFix()
+	if err != nil {
+		t.Fatalf("DoctorFix failed: %v", err)
+	}
+	if screensaverIdle != "0" {
+		t.Fatalf("expected DoctorFix to set screensaver idleTime=0, got %q", screensaverIdle)
+	}
+	if len(hostH.kickstarts) != 1 || hostH.kickstarts[0] != WatchdogLabel {
+		t.Fatalf("expected DoctorFix to reload outdated watchdog, got kickstarts=%v", hostH.kickstarts)
+	}
+	startedAuto := false
+	startedManual := false
+	startedBroken := false
+	for _, p := range offH.bootstrapped {
+		switch {
+		case strings.Contains(p, RunnerLabelPrefix+"auto-start"):
+			startedAuto = true
+		case strings.Contains(p, RunnerLabelPrefix+"manual-stop"):
+			startedManual = true
+		case strings.Contains(p, RunnerLabelPrefix+"broken-runner"):
+			startedBroken = true
+		}
+	}
+	if !startedAuto || startedManual || startedBroken {
+		t.Fatalf("DoctorFix start boundaries violated: auto=%t manual=%t broken=%t", startedAuto, startedManual, startedBroken)
+	}
+	if len(after.Fixed) < 3 {
+		t.Fatalf("expected at least 3 recorded fixes, got %+v", after.Fixed)
+	}
+}
+
+func TestPrivilegedPowerHelperAndConnectKeychainFlags(t *testing.T) {
+	prevRead := privilegedPMSetReadFn
+	prevWrite := privilegedPMSetWriteFn
+	defer func() {
+		privilegedPMSetReadFn = prevRead
+		privilegedPMSetWriteFn = prevWrite
+	}()
+
+	writeCalls := 0
+	privilegedPMSetWriteFn = func() error {
+		writeCalls++
+		return nil
+	}
+	privilegedPMSetReadFn = func() (string, error) { return "AC Power:\n sleep 10\n", nil }
+
+	var out, errOut bytes.Buffer
+	applyPrivilegedPowerSetting(true, &out, &errOut)
+	if writeCalls != 0 {
+		t.Fatalf("expected --skip-power to skip pmset write, got %d", writeCalls)
+	}
+
+	privilegedPMSetReadFn = func() (string, error) { return "AC Power:\n sleep 0\n", nil }
+	applyPrivilegedPowerSetting(false, &out, &errOut)
+	if writeCalls != 0 {
+		t.Fatalf("expected sleep=0 to be idempotent, got %d writes", writeCalls)
+	}
+
+	privilegedPMSetReadFn = func() (string, error) { return "AC Power:\n sleep 1\n", nil }
+	applyPrivilegedPowerSetting(false, &out, &errOut)
+	if writeCalls != 1 {
+		t.Fatalf("expected sleep=1 to invoke pmset write once, got %d", writeCalls)
+	}
+
+	prevDel := keychainDeleteFn
+	defer func() { keychainDeleteFn = prevDel }()
+	deletedUser := ""
+	keychainDeleteFn = func(u string) error {
+		deletedUser = u
+		return nil
+	}
+	var cOut bytes.Buffer
+	if rc := connectVirtualDesktopWithOptions(connectOptions{User: "e2e", SaveKeychain: true, DeleteKeychain: true}, &cOut); rc != 2 {
+		t.Fatalf("expected rc=2 for conflicting keychain flags, got %d", rc)
+	}
+	if rc := connectVirtualDesktopWithOptions(connectOptions{User: "e2e", DeleteKeychain: true}, &cOut); rc != 0 || deletedUser != "e2e" {
+		t.Fatalf("expected rc=0 and deletedUser=e2e, got rc=%d user=%q", rc, deletedUser)
+	}
+
+	prevVer := Version
+	Version = "v0.5.0"
+	defer func() { Version = prevVer }()
+	if watchdogSupportsSIGUSR1(&WatchdogStatus{Running: true, PID: 100, AquaWatchdogEnabled: true, BinaryVersion: ""}) {
+		t.Fatal("must not send SIGUSR1 to legacy watchdog without BinaryVersion")
+	}
+	if watchdogSupportsSIGUSR1(&WatchdogStatus{Running: true, PID: 100, AquaWatchdogEnabled: true, BinaryVersion: "v0.4.1"}) {
+		t.Fatal("must not send SIGUSR1 to outdated watchdog version")
+	}
+	if !watchdogSupportsSIGUSR1(&WatchdogStatus{Running: true, PID: 100, AquaWatchdogEnabled: true, BinaryVersion: "v0.5.0"}) {
+		t.Fatal("expected matching watchdog version to support SIGUSR1")
+	}
+}

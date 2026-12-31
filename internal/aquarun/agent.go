@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 
 	aquarunassets "github.com/sunny0826/aquarun"
@@ -215,7 +216,11 @@ func RunStatus(argv []string) int {
 	userOK := false
 	sshOK := false
 	sessionOnline := false
+	headlessKeychain := false
+	screensaverState := ""
+	var warnings []string
 	if runtime.GOOS == "darwin" {
+		headlessKeychain = HasOffscreenKeychainPassword(user)
 		if uid, err := ResolveTargetUID(user, LookupUserID, os.Getuid()); err != nil {
 			userDetail = fmt.Sprintf("%s (%v)", user, err)
 			sessionState = "unavailable"
@@ -226,6 +231,7 @@ func RunStatus(argv []string) int {
 				sessionState = "unknown"
 			} else if pErr := ParseConsoleSession(raw, uid, user, CurrentUsername()); pErr != nil {
 				sessionState = fmt.Sprintf("offline (run '%s')", connectCmd)
+				warnings = append(warnings, "offscreen Aqua session is locked or offline")
 			} else {
 				sessionOnline = true
 				sessionState = fmt.Sprintf("online & unlocked (gui/%d)", uid)
@@ -233,6 +239,13 @@ func RunStatus(argv []string) int {
 			if _, sErr := sshRun(user, sshKey, "true", nil); sErr == nil {
 				sshOK = true
 				sshState = "ok"
+				ssChk := CheckOffscreenScreensaverSSH(user, sshKey)
+				if ssChk.Status == "PASS" {
+					screensaverState = "disabled (idleTime=0)"
+				} else {
+					screensaverState = ssChk.Detail
+					warnings = append(warnings, "offscreen screensaver auto-lock enabled")
+				}
 			} else {
 				sshState = fmt.Sprintf("failed (run '%s')", initCmd)
 			}
@@ -259,9 +272,45 @@ func RunStatus(argv []string) int {
 	recommendedCmd, nextStep := StatusGuidance(runtime.GOOS, cfgExists, userOK, sshOK, sessionOnline, len(agents) > 0, user, cfgPath)
 
 	var githubRunners *RunnerStatusSummary
+	var watchdogStatus *WatchdogStatus
 	if runtime.GOOS == "darwin" {
 		if summary, ok := quickLocalRunnerStatus(home); ok && summary.Total > 0 {
 			githubRunners = &summary
+			if summary.Degraded > 0 {
+				warnings = append(warnings, fmt.Sprintf("%d degraded runner(s)", summary.Degraded))
+			}
+			if summary.PausedScreenLocked > 0 {
+				warnings = append(warnings, fmt.Sprintf("%d runner(s) paused due to screen lock", summary.PausedScreenLocked))
+			}
+			if summary.PendingAqua > 0 {
+				warnings = append(warnings, fmt.Sprintf("%d runner(s) pending Aqua unlock", summary.PendingAqua))
+			}
+		}
+		wdMgr := &RunnerManager{ConfigPath: cfgPath, Config: cfg, FlagUser: user, SSHKey: sshKey}
+		if ws := wdMgr.InspectWatchdogStatus(); ws != nil && (ws.Installed || ws.Running) {
+			watchdogStatus = ws
+			if !ws.Running && githubRunners != nil && githubRunners.Total > 0 {
+				warnings = append(warnings, "watchdog is installed but not running")
+			}
+			if ws.Running && strings.TrimSpace(ws.BinaryVersion) != "" && Version != "dev" && ws.BinaryVersion != Version {
+				warnings = append(warnings, fmt.Sprintf("watchdog version %s differs from CLI %s", ws.BinaryVersion, Version))
+			}
+			if ws.Running && len(ws.HeadlessKeepalive) > 0 {
+				var authUsers []string
+				for u, hs := range ws.HeadlessKeepalive {
+					if hs.State == HeadlessStateAuthErr {
+						authUsers = append(authUsers, u)
+					}
+				}
+				sort.Strings(authUsers)
+				for _, u := range authUsers {
+					warnings = append(warnings, fmt.Sprintf("headless RFB auth failed for %s", u))
+				}
+			}
+		}
+		if recommendedCmd == "" && len(warnings) > 0 {
+			recommendedCmd = "aquarun doctor --fix"
+			nextStep = "Auto-fixes safe issues (screensaver auto-lock, watchdog restart/start, idle runners) without sudo."
 		}
 	}
 
@@ -273,14 +322,18 @@ func RunStatus(argv []string) int {
 			ConfigExists       bool                 `json:"config_exists"`
 			TargetUser         string               `json:"target_user"`
 			AquaSession        string               `json:"aqua_session"`
+			HeadlessKeychain   bool                 `json:"headless_keychain,omitempty"`
+			Screensaver        string               `json:"screensaver,omitempty"`
 			LoopbackSSH        string               `json:"loopback_ssh"`
 			SharedRoot         string               `json:"shared_root"`
 			PreservePaths      []string             `json:"preserve_paths,omitempty"`
 			ExtraPaths         []string             `json:"extra_paths,omitempty"`
 			AgentHooks         []string             `json:"agent_hooks"`
+			Watchdog           *WatchdogStatus      `json:"watchdog,omitempty"`
+			GitHubRunners      *RunnerStatusSummary `json:"github_runners,omitempty"`
+			Warnings           []string             `json:"warnings,omitempty"`
 			RecommendedCommand string               `json:"recommended_command,omitempty"`
 			NextStep           string               `json:"next_step,omitempty"`
-			GitHubRunners      *RunnerStatusSummary `json:"github_runners,omitempty"`
 		}{
 			Version:            Version,
 			Platform:           runtime.GOOS + "/" + runtime.GOARCH,
@@ -288,14 +341,18 @@ func RunStatus(argv []string) int {
 			ConfigExists:       cfgExists,
 			TargetUser:         userDetail,
 			AquaSession:        sessionState,
+			HeadlessKeychain:   headlessKeychain,
+			Screensaver:        screensaverState,
 			LoopbackSSH:        sshState,
 			SharedRoot:         cfg.SharedRoot,
 			PreservePaths:      cfg.PreservePaths,
 			ExtraPaths:         cfg.ExtraPaths,
 			AgentHooks:         agents,
+			Watchdog:           watchdogStatus,
+			GitHubRunners:      githubRunners,
+			Warnings:           warnings,
 			RecommendedCommand: recommendedCmd,
 			NextStep:           nextStep,
-			GitHubRunners:      githubRunners,
 		}
 		raw, _ := json.MarshalIndent(payload, "", "  ")
 		fmt.Println(string(raw))
@@ -306,6 +363,16 @@ func RunStatus(argv []string) int {
 	fmt.Printf("  config:         %s\n", cfgState)
 	fmt.Printf("  target user:    %s\n", userDetail)
 	fmt.Printf("  aqua session:   %s\n", sessionState)
+	if runtime.GOOS == "darwin" {
+		if headlessKeychain {
+			fmt.Printf("  headless auth:  Keychain configured (zero-window RFB enabled)\n")
+		} else {
+			fmt.Printf("  headless auth:  not configured (optional: 'aquarun connect --save-keychain')\n")
+		}
+	}
+	if screensaverState != "" {
+		fmt.Printf("  screensaver:    %s\n", screensaverState)
+	}
 	fmt.Printf("  loopback ssh:   %s\n", sshState)
 	fmt.Printf("  shared root:    %s\n", cfg.SharedRoot)
 	if len(cfg.PreservePaths) > 0 {
@@ -315,8 +382,26 @@ func RunStatus(argv []string) int {
 		fmt.Printf("  extra paths:    %s\n", strings.Join(cfg.ExtraPaths, ", "))
 	}
 	fmt.Printf("  agent hooks:    %s\n", agentSummary)
+	if watchdogStatus != nil {
+		if watchdogStatus.Running {
+			verInfo := ""
+			if strings.TrimSpace(watchdogStatus.BinaryVersion) != "" {
+				verInfo = " " + watchdogStatus.BinaryVersion
+			}
+			hlInfo := ""
+			if summary := FormatHeadlessKeepaliveSummary(watchdogStatus.HeadlessKeepalive); summary != "" {
+				hlInfo = " headless=[" + summary + "]"
+			}
+			fmt.Printf("  watchdog:       running (pid=%d%s keep_awake=%t aqua_watchdog=%t%s)\n", watchdogStatus.PID, verInfo, watchdogStatus.KeepAwakeActive, watchdogStatus.AquaWatchdogEnabled, hlInfo)
+		} else {
+			fmt.Printf("  watchdog:       stopped (installed=%t)\n", watchdogStatus.Installed)
+		}
+	}
 	if githubRunners != nil {
 		fmt.Printf("  github runners: %d total (%s)\n", githubRunners.Total, githubRunners.Compact())
+	}
+	if len(warnings) > 0 {
+		fmt.Printf("  warnings:       %s\n", strings.Join(warnings, "; "))
 	}
 	if recommendedCmd != "" {
 		fmt.Printf("  next step:      %s\n", recommendedCmd)

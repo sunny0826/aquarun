@@ -20,6 +20,61 @@ type privilegedInitOptions struct {
 	User         string
 	SSHPubKey    string
 	SkipXCUITest bool
+	SkipPower    bool
+}
+
+var (
+	privilegedPMSetReadFn   = defaultPrivilegedPMSetRead
+	privilegedPMSetWriteFn  = defaultPrivilegedPMSetWrite
+	privilegedScreensaverFn = defaultPrivilegedDisableScreensaver
+)
+
+func defaultPrivilegedPMSetRead() (string, error) {
+	out, err := exec.Command("/usr/bin/pmset", "-g", "custom").CombinedOutput()
+	return string(out), err
+}
+
+func defaultPrivilegedPMSetWrite() error {
+	out, err := exec.Command("/usr/bin/pmset", "-c", "sleep", "0").CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("pmset -c sleep 0: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func defaultPrivilegedDisableScreensaver(uid, gid int, homeDir string) error {
+	cmd := exec.Command("/usr/bin/defaults", "-currentHost", "write", "com.apple.screensaver", "idleTime", "-int", "0")
+	cmd.Env = []string{"HOME=" + homeDir, "PATH=/usr/bin:/bin:/usr/sbin:/sbin"}
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		Credential: &syscall.Credential{
+			Uid: uint32(uid),
+			Gid: uint32(gid),
+		},
+	}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("disable screensaver for uid=%d: %w (%s)", uid, err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func applyPrivilegedPowerSetting(skipPower bool, out, errOut io.Writer) {
+	if skipPower {
+		fmt.Fprintln(out, "[4/4] Skipped AC power sleep setting (--skip-power)")
+		return
+	}
+	raw, err := privilegedPMSetReadFn()
+	if err == nil {
+		if sleepSec, ok := ParsePMSetACSleep(raw); ok && sleepSec == 0 {
+			fmt.Fprintln(out, "[4/4] AC power sleep already disabled (sleep=0)")
+			return
+		}
+	}
+	if err := privilegedPMSetWriteFn(); err != nil {
+		fmt.Fprintf(errOut, "[4/4] WARN: %v\n", err)
+		return
+	}
+	fmt.Fprintln(out, "[4/4] Disabled AC power sleep (pmset -c sleep 0)")
 }
 
 func isDevToolsSecurityEnabled() bool {
@@ -352,7 +407,7 @@ func RunPrivilegedInit(opts privilegedInitOptions) int {
 		return 2
 	}
 	if opts.User == "" {
-		fmt.Fprintln(os.Stderr, "Usage: sudo aquarun init --privileged --user <name> [--ssh-pubkey <path>] [--skip-xcuitest]")
+		fmt.Fprintln(os.Stderr, "Usage: sudo aquarun init --privileged --user <name> [--ssh-pubkey <path>] [--skip-xcuitest] [--skip-power]")
 		return 2
 	}
 	if err := ValidateUsername(opts.User); err != nil {
@@ -370,47 +425,47 @@ func RunPrivilegedInit(opts privilegedInitOptions) int {
 	uid, err := LookupUserID(opts.User)
 	if err != nil {
 		if !isTerminal(os.Stdin) {
-			fmt.Fprintf(os.Stderr, "[1/3] ERROR: user %q does not exist and stdin is not a TTY; run in an interactive terminal or create %q in System Settings -> Users & Groups.\n", opts.User, opts.User)
+			fmt.Fprintf(os.Stderr, "[1/4] ERROR: user %q does not exist and stdin is not a TTY; run in an interactive terminal or create %q in System Settings -> Users & Groups.\n", opts.User, opts.User)
 			return 1
 		}
-		fmt.Printf("[1/3] Creating local administrator user %q (you will be prompted securely for credentials)...\n", opts.User)
+		fmt.Printf("[1/4] Creating local administrator user %q (you will be prompted securely for credentials)...\n", opts.User)
 		cmd := exec.Command("/usr/sbin/sysadminctl", "interactive", "-addUser", opts.User, "-fullName", opts.User, "-password", "-", "-admin")
 		cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 		_ = cmd.Run()
 		uid, err = LookupUserID(opts.User)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "[1/3] ERROR: user %q still not found after sysadminctl; create it in System Settings -> Users & Groups and re-run.\n", opts.User)
+			fmt.Fprintf(os.Stderr, "[1/4] ERROR: user %q still not found after sysadminctl; create it in System Settings -> Users & Groups and re-run.\n", opts.User)
 			return 1
 		}
-		fmt.Printf("[1/3] Created macOS user %s (uid=%d)\n", opts.User, uid)
+		fmt.Printf("[1/4] Created macOS user %s (uid=%d)\n", opts.User, uid)
 	} else {
-		fmt.Printf("[1/3] Found macOS user %s (uid=%d)\n", opts.User, uid)
+		fmt.Printf("[1/4] Found macOS user %s (uid=%d)\n", opts.User, uid)
 	}
 
 	if err := ValidatePrivilegedTargetUID(opts.User, uid, sudoUser); err != nil {
-		fmt.Fprintf(os.Stderr, "[1/3] ERROR: %v\n", err)
+		fmt.Fprintf(os.Stderr, "[1/4] ERROR: %v\n", err)
 		return 2
 	}
 
+	u, g, homeDir, hErr := lookupUserHomeAndGID(opts.User)
 	if strings.TrimSpace(opts.SSHPubKey) != "" {
 		rawPub, rErr := os.ReadFile(opts.SSHPubKey)
 		if rErr != nil {
-			fmt.Fprintf(os.Stderr, "[2/3] ERROR: read public key %s: %v\n", opts.SSHPubKey, rErr)
+			fmt.Fprintf(os.Stderr, "[2/4] ERROR: read public key %s: %v\n", opts.SSHPubKey, rErr)
 			return 1
 		}
-		u, g, homeDir, hErr := lookupUserHomeAndGID(opts.User)
 		if hErr != nil {
-			fmt.Fprintf(os.Stderr, "[2/3] ERROR: %v\n", hErr)
+			fmt.Fprintf(os.Stderr, "[2/4] ERROR: %v\n", hErr)
 			return 1
 		}
 		st, kErr := InstallAuthorizedKeyFile(homeDir, string(rawPub), u, g, os.Chown)
 		if kErr != nil {
-			fmt.Fprintf(os.Stderr, "[2/3] ERROR: install authorized_keys: %v\n", kErr)
+			fmt.Fprintf(os.Stderr, "[2/4] ERROR: install authorized_keys: %v\n", kErr)
 			return 1
 		}
-		fmt.Printf("[2/3] Authorized loopback-only SSH key in %s/.ssh/authorized_keys (%s)\n", homeDir, st)
+		fmt.Printf("[2/4] Authorized loopback-only SSH key in %s/.ssh/authorized_keys (%s)\n", homeDir, st)
 	} else {
-		fmt.Println("[2/3] Skipped SSH key authorization (no --ssh-pubkey provided)")
+		fmt.Println("[2/4] Skipped SSH key authorization (no --ssh-pubkey provided)")
 	}
 	for _, grp := range []string{"com.apple.access_ssh", "com.apple.access_screensharing"} {
 		if added, gErr := addUserToExistingAccessGroup(grp, opts.User); gErr != nil {
@@ -419,18 +474,25 @@ func RunPrivilegedInit(opts privilegedInitOptions) int {
 			fmt.Printf("      Added %s to %s\n", opts.User, grp)
 		}
 	}
+	if hErr == nil {
+		if ssErr := privilegedScreensaverFn(u, g, homeDir); ssErr != nil {
+			fmt.Fprintf(os.Stderr, "      WARN: %v\n", ssErr)
+		} else {
+			fmt.Printf("      Disabled screensaver auto-lock for %s (idleTime=0)\n", opts.User)
+		}
+	}
 
 	if opts.SkipXCUITest {
-		fmt.Println("[3/3] Skipped XCUITest switches (--skip-xcuitest)")
+		fmt.Println("[3/4] Skipped XCUITest switches (--skip-xcuitest)")
 	} else {
 		if !isDevToolsSecurityEnabled() {
 			if out, dErr := exec.Command("/usr/sbin/DevToolsSecurity", "-enable").CombinedOutput(); dErr != nil {
-				fmt.Fprintf(os.Stderr, "[3/3] WARN: DevToolsSecurity -enable failed: %v (%s)\n", dErr, strings.TrimSpace(string(out)))
+				fmt.Fprintf(os.Stderr, "[3/4] WARN: DevToolsSecurity -enable failed: %v (%s)\n", dErr, strings.TrimSpace(string(out)))
 			} else {
-				fmt.Println("[3/3] Enabled DevToolsSecurity")
+				fmt.Println("[3/4] Enabled DevToolsSecurity")
 			}
 		} else {
-			fmt.Println("[3/3] DevToolsSecurity already enabled")
+			fmt.Println("[3/4] DevToolsSecurity already enabled")
 		}
 		if !isAutomationModeEnabled() {
 			if out, aErr := exec.Command("/usr/bin/automationmodetool", "enable-automationmode-without-authentication").CombinedOutput(); aErr != nil {
@@ -443,6 +505,8 @@ func RunPrivilegedInit(opts privilegedInitOptions) int {
 		}
 	}
 
-	fmt.Println("\nPrivileged setup complete. Re-run 'aquarun init --non-interactive' (or 'aquarun connect') as your normal user.")
+	applyPrivilegedPowerSetting(opts.SkipPower, os.Stdout, os.Stderr)
+
+	fmt.Println("\nPrivileged setup complete. Re-run 'aquarun init --non-interactive' (or 'aquarun connect --save-keychain') as your normal user.")
 	return 0
 }

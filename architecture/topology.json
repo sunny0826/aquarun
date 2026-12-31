@@ -181,6 +181,22 @@
       ]
     },
     {
+      "id": "loopback_rfb_headless",
+      "from": "runner_watchdog",
+      "to": "macos_screensharing",
+      "protocol": "rfb-003.889-dh-aes",
+      "bind_scope": "loopback",
+      "host": "127.0.0.1",
+      "port": 5900,
+      "security_controls": [
+        "loopback-only-dial",
+        "rfb-type30-dh",
+        "aes128-cbc-record-layer",
+        "macos-keychain-only",
+        "auth-failure-circuit-breaker"
+      ]
+    },
+    {
       "id": "aqua_launchd_bootstrap",
       "from": "aquarun_cli",
       "to": "aquarun_exec_worker",
@@ -327,6 +343,12 @@
       "path": "~/.cache/aquarun/ssh/cm-<hash>.sock",
       "dir_perm": "0700",
       "format": "unix_socket"
+    },
+    {
+      "id": "offscreen_vnc_keychain",
+      "zone": "host_desktop",
+      "path": "keychain:aquarun.offscreen.vnc",
+      "format": "macos_keychain"
     },
     {
       "id": "runner_descriptors",

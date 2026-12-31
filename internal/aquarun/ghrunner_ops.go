@@ -760,6 +760,7 @@ type DoctorOptions struct{}
 type RunnerDoctorReport struct {
 	OK     bool          `json:"ok"`
 	Checks []DoctorCheck `json:"checks"`
+	Fixed  []string      `json:"fixed,omitempty"`
 }
 
 func (r RunnerDoctorReport) ExitCode() int {
@@ -1020,10 +1021,30 @@ func (m *RunnerManager) Doctor(_ ...DoctorOptions) (RunnerDoctorReport, error) {
 		switch {
 		case pausedCount > 0:
 			add("Aqua watchdog", "WARN", fmt.Sprintf("running=%t keep_awake_active=%t paused_screen_locked=%d (%s)", ws.Running, ws.KeepAwakeActive, pausedCount, runnerDash(ws.LastTransitionReason)), "aquarun connect --wait 0")
+		case ws.Running && strings.TrimSpace(ws.BinaryVersion) != "" && Version != "dev" && ws.BinaryVersion != Version:
+			add("Aqua watchdog", "WARN", fmt.Sprintf("running pid=%d binary_version=%s differs from CLI %s", ws.PID, ws.BinaryVersion, Version), "aquarun runner watchdog restart")
 		case ws.Running:
-			add("Aqua watchdog", "PASS", fmt.Sprintf("running pid=%d keep_awake_active=%t aqua_watchdog=%t", ws.PID, ws.KeepAwakeActive, ws.AquaWatchdogEnabled), "")
+			verSuffix := ""
+			if strings.TrimSpace(ws.BinaryVersion) != "" {
+				verSuffix = " version=" + ws.BinaryVersion
+			}
+			add("Aqua watchdog", "PASS", fmt.Sprintf("running pid=%d%s keep_awake_active=%t aqua_watchdog=%t", ws.PID, verSuffix, ws.KeepAwakeActive, ws.AquaWatchdogEnabled), "")
 		default:
 			add("Aqua watchdog", "WARN", fmt.Sprintf("not running (installed=%t); offscreen Aqua runners will not auto-pause on screen lock", ws.Installed), "aquarun runner watchdog start --keep-awake --aqua-watchdog")
+		}
+		if ws.Running && len(ws.HeadlessKeepalive) > 0 {
+			var authBad []string
+			for u, hs := range ws.HeadlessKeepalive {
+				if hs.State == HeadlessStateAuthErr {
+					authBad = append(authBad, fmt.Sprintf("%s (%s)", u, runnerDash(hs.LastError)))
+				}
+			}
+			sort.Strings(authBad)
+			if len(authBad) > 0 {
+				add("Headless keepalive", "WARN", "RFB auth failed: "+strings.Join(authBad, ", "), "aquarun connect --save-keychain")
+			} else {
+				add("Headless keepalive", "PASS", FormatHeadlessKeepaliveSummary(ws.HeadlessKeepalive), "")
+			}
 		}
 	}
 
@@ -1047,6 +1068,97 @@ func (m *RunnerManager) Doctor(_ ...DoctorOptions) (RunnerDoctorReport, error) {
 			report.OK = false
 		}
 	}
+	return report, nil
+}
+
+func (m *RunnerManager) DoctorFix() (RunnerDoctorReport, error) {
+	var fixed []string
+	fixMgr := *m
+	if strings.TrimSpace(fixMgr.Actor) == "" {
+		fixMgr.Actor = "doctor-fix"
+	}
+
+	views, _, _ := fixMgr.scanRunners(false)
+	hasOffscreenAqua := false
+	for _, v := range views {
+		if v.Mode == RunnerModeOffscreen && normalizeRunnerSessionTypeValue(v.SessionType) == RunnerSessionAqua {
+			hasOffscreenAqua = true
+		}
+	}
+	configuredOffscreen := strings.TrimSpace(fixMgr.FlagUser) != "" ||
+		strings.TrimSpace(fixMgr.EnvUser) != "" ||
+		HasExplicitConfig(fixMgr.ConfigPath, fixMgr.EnvUser, fixMgr.FlagUser)
+
+	if hasOffscreenAqua || configuredOffscreen {
+		if host, err := fixMgr.hostForMode(RunnerModeOffscreen); err == nil {
+			ssChk := CheckOffscreenScreensaverHost(host)
+			if ssChk.Status != "PASS" {
+				if EnsureOffscreenScreensaverDisabledHost(host) {
+					fixed = append(fixed, fmt.Sprintf("Disabled offscreen screensaver auto-lock for %s (idleTime=0)", host.User()))
+				}
+			}
+		}
+	}
+
+	if ws := fixMgr.InspectWatchdogStatus(); ws != nil && (ws.Installed || ws.Running || hasOffscreenAqua) {
+		switch {
+		case !ws.Running:
+			keepAwake := hasOffscreenAqua || ws.KeepAwakeEnabled
+			aquaWD := true
+			if rec, err := fixMgr.WatchdogStart(WatchdogOptions{KeepAwake: &keepAwake, AquaWatchdog: &aquaWD}); err == nil && rec.OK {
+				fixed = append(fixed, fmt.Sprintf("Started %s", WatchdogLabel))
+			}
+		case strings.TrimSpace(ws.BinaryVersion) != "" && Version != "dev" && ws.BinaryVersion != Version:
+			if rec, err := fixMgr.WatchdogRestart(false); err == nil && rec.OK {
+				fixed = append(fixed, fmt.Sprintf("Reloaded outdated %s (%s -> %s)", WatchdogLabel, ws.BinaryVersion, Version))
+			}
+		}
+	}
+
+	isRealHost := fixMgr.HostFactory == nil && fixMgr.HostFactoryForUser == nil && fixMgr.WatchdogHost == nil
+	if isRealHost && (hasOffscreenAqua || configuredOffscreen) {
+		user := strings.TrimSpace(fixMgr.offscreenUser())
+		if host, err := fixMgr.hostForMode(RunnerModeOffscreen); err == nil {
+			if ready, _ := host.AquaSessionReady(); !ready && HasOffscreenKeychainPassword(user) {
+				if ws := fixMgr.InspectWatchdogStatus(); watchdogSupportsSIGUSR1(ws) {
+					if signalRunningWatchdogWake(ws.PID) == nil {
+						deadline := time.Now().Add(10 * time.Second)
+						for time.Now().Before(deadline) {
+							if ok, _ := host.AquaSessionReady(); ok {
+								fixed = append(fixed, fmt.Sprintf("Unlocked offscreen Aqua session headlessly for %s", user))
+								break
+							}
+							fixMgr.sleep(500 * time.Millisecond)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	views, _, _ = fixMgr.scanRunners(false)
+	for _, v := range views {
+		if v.ManualStopped || v.State == RunnerStateDegraded || isRunningState(v.State) {
+			continue
+		}
+		if !v.DirExists || !v.PlistExists {
+			continue
+		}
+		if normalizeRunnerSessionTypeValue(v.SessionType) == RunnerSessionAqua {
+			if ready, _ := fixMgr.aquaReadyForTarget(v.Mode, v.User); !ready {
+				continue
+			}
+		}
+		if rec, err := fixMgr.startRunnerOn(v.ID, v.Mode, v.User, false); err == nil && rec.OK {
+			fixed = append(fixed, fmt.Sprintf("Started runner %s (%s/%s)", v.ID, v.Mode, v.User))
+		}
+	}
+
+	report, err := m.Doctor()
+	if err != nil {
+		return report, err
+	}
+	report.Fixed = fixed
 	return report, nil
 }
 

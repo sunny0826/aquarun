@@ -72,7 +72,7 @@ func Main(argv []string) int {
 		case "runner":
 			return RunGHRunner(argv[1:])
 		case "peek":
-			return RunConnect(append([]string{"--force", "--wait", "0"}, argv[1:]...))
+			return RunConnect(append([]string{"--force", "--window", "--keep-window", "--wait", "0"}, argv[1:]...))
 		case "auto":
 			return RunAuto(argv[1:])
 		case "status":
@@ -103,10 +103,10 @@ func Main(argv []string) int {
 	fs.Usage = func() {
 		fmt.Fprintln(os.Stderr, "Usage:")
 		fmt.Fprintln(os.Stderr, "  aquarun init [flags]           One-time setup (non-TTY / --non-interactive --json runs no-sudo setup, installs agent hooks, and returns next_actions)")
-		fmt.Fprintln(os.Stderr, "  aquarun connect [flags]        Open & wait for secondary virtual desktop (use once after reboot)")
+		fmt.Fprintln(os.Stderr, "  aquarun connect [flags]        Connect secondary virtual desktop (headless via --save-keychain or native Screen Sharing)")
 		fmt.Fprintln(os.Stderr, "  aquarun peek [flags]           Open Screen Sharing window immediately to watch/debug tests live")
-		fmt.Fprintln(os.Stderr, "  aquarun status [--json]        Instant overview of session, SSH, config, and agent hooks")
-		fmt.Fprintln(os.Stderr, "  aquarun doctor [--json]        Diagnose prerequisites with exact fix commands")
+		fmt.Fprintln(os.Stderr, "  aquarun status [--json]        Instant overview of session, watchdog, runners, and health")
+		fmt.Fprintln(os.Stderr, "  aquarun doctor [--fix] [--json] Diagnose prerequisites and optionally auto-fix safe issues")
 		fmt.Fprintln(os.Stderr, "  aquarun check [flags]          Fast preflight check (Aqua session + Metal GPU)")
 		fmt.Fprintln(os.Stderr, "  aquarun auto [flags] -- <cmd>  CI-friendly auto mode (offscreen if online, foreground on unconfigured runners, exit 75 if offline)")
 		fmt.Fprintln(os.Stderr, "  aquarun config [action]        View or edit preserve_paths / extra_paths without touching JSON")
@@ -123,6 +123,7 @@ func Main(argv []string) int {
 	var (
 		flagConfig     = fs.String("config", cfgPath, "Path to JSON config file")
 		flagDoctor     = fs.Bool("doctor", false, "Diagnose prerequisites step-by-step with exact fix commands")
+		flagFix        = fs.Bool("fix", false, "Automatically apply safe non-sudo fixes when running --doctor")
 		flagJSON       = fs.Bool("json", false, "Output JSON (supported by doctor)")
 		flagCheck      = fs.Bool("check", false, "Fast preflight check (Aqua session, SSH, and Metal GPU)")
 		flagUser       = fs.String("user", envOr("AQUARUN_USER", cfg.User), "Secondary macOS username")
@@ -164,6 +165,9 @@ func Main(argv []string) int {
 	sharedRoot := ExpandHome(*flagSharedRoot)
 
 	if *flagDoctor {
+		if *flagFix {
+			return RunDoctorFixWithConfig(*flagConfig, user, sshKey, sharedRoot, *flagJSON)
+		}
 		return RunDoctorWithOptions(user, sshKey, sharedRoot, *flagJSON)
 	}
 

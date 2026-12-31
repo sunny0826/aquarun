@@ -624,6 +624,42 @@ func TestTopologyBidirectionalVerification(t *testing.T) {
 	for _, control := range vncLink.SecurityControls {
 		mustContainFile(t, root, "internal/aquarun/setup.go", control)
 	}
+	rfbLink := links["loopback_rfb_headless"]
+	if rfbLink.BindScope != "loopback" || rfbLink.Host != "127.0.0.1" || rfbLink.Port != screens.Port || rfbLink.Protocol != "rfb-003.889-dh-aes" {
+		t.Fatalf("unexpected loopback_rfb_headless link: %+v", rfbLink)
+	}
+	rfbRequired := map[string]bool{
+		"loopback-only-dial":           false,
+		"rfb-type30-dh":                false,
+		"aes128-cbc-record-layer":      false,
+		"macos-keychain-only":          false,
+		"auth-failure-circuit-breaker": false,
+	}
+	for _, control := range rfbLink.SecurityControls {
+		rfbRequired[control] = true
+		switch control {
+		case "loopback-only-dial":
+			mustContainFile(t, root, "internal/aquarun/rfb_headless.go", "ValidateLoopbackRFBAddr", "DefaultHeadlessRFBAddr")
+		case "rfb-type30-dh":
+			mustContainFile(t, root, "internal/aquarun/rfb_headless.go", "rfbSecurityTypeAppleDH", "rfbSealARDCredentials")
+		case "aes128-cbc-record-layer":
+			mustContainFile(t, root, "internal/aquarun/rfb_headless.go", "NewCBCEncrypter", "enableRecordEncryption")
+		case "macos-keychain-only":
+			mustContainFile(t, root, "internal/aquarun/keychain.go", `"/usr/bin/security"`, `"aquarun.offscreen.vnc"`)
+		case "auth-failure-circuit-breaker":
+			mustContainFile(t, root, "internal/aquarun/rfb_keepalive.go", "maxRFBAuthFailures", "ErrRFBAuthFailed")
+		default:
+			t.Fatalf("unmapped loopback_rfb_headless control %q", control)
+		}
+	}
+	for req, seen := range rfbRequired {
+		if !seen {
+			t.Fatalf("loopback_rfb_headless missing required security control %q", req)
+		}
+	}
+	if kc, ok := storage["offscreen_vnc_keychain"]; !ok || kc.Path != "keychain:aquarun.offscreen.vnc" {
+		t.Fatalf("unexpected offscreen_vnc_keychain storage contract: %+v", kc)
+	}
 
 	uiLink := links["runner_ui_loopback_http"]
 	uiControlSnippets := map[string][]string{

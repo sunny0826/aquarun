@@ -24,6 +24,7 @@ func printRunnerWatchdogUsage() {
 	fmt.Fprintln(os.Stderr, "Usage:")
 	fmt.Fprintln(os.Stderr, "  aquarun runner watchdog start [--interval 30] [--keep-awake|--no-keep-awake] [--aqua-watchdog|--no-aqua-watchdog] [--notify-cmd <cmd>] [--dry-run] [--json]")
 	fmt.Fprintln(os.Stderr, "  aquarun runner watchdog stop [--dry-run] [--json]")
+	fmt.Fprintln(os.Stderr, "  aquarun runner watchdog restart [--dry-run] [--json]")
 	fmt.Fprintln(os.Stderr, "  aquarun runner watchdog status [--json]")
 	fmt.Fprintln(os.Stderr, "  aquarun runner watchdog run [--interval 30] [--keep-awake|--no-keep-awake] [--aqua-watchdog|--no-aqua-watchdog] [--notify-cmd <cmd>] [--once]")
 }
@@ -40,6 +41,8 @@ func runRunnerWatchdog(argv []string) int {
 		return runRunnerWatchdogStart(rest)
 	case "stop":
 		return runRunnerWatchdogStop(rest)
+	case "restart":
+		return runRunnerWatchdogRestart(rest)
 	case "status":
 		return runRunnerWatchdogStatus(rest)
 	case "run":
@@ -136,6 +139,28 @@ func runRunnerWatchdogStop(argv []string) int {
 	return printRunnerReceipt(rec, *common.json, runErr, false)
 }
 
+func runRunnerWatchdogRestart(argv []string) int {
+	cfgPath := preScanConfigFlag(argv)
+	fs := flag.NewFlagSet("aquarun runner watchdog restart", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	common := addRunnerCommonFlags(fs, cfgPath)
+	flagDryRun := fs.Bool("dry-run", false, "Preview planned actions without changing host state")
+	positional, err := parseRunnerFlags(fs, argv)
+	if err != nil {
+		rc, ok := runnerParseError(fs, argv, err)
+		if !ok {
+			return rc
+		}
+	}
+	if len(positional) > 0 {
+		fmt.Fprintln(os.Stderr, "[aquarun] ERROR: unexpected positional arguments for watchdog restart")
+		return 2
+	}
+	mgr, _ := common.manager()
+	rec, runErr := mgr.WatchdogRestart(*flagDryRun)
+	return printRunnerReceipt(rec, *common.json, runErr, false)
+}
+
 func runRunnerWatchdogStatus(argv []string) int {
 	cfgPath := preScanConfigFlag(argv)
 	fs := flag.NewFlagSet("aquarun runner watchdog status", flag.ContinueOnError)
@@ -197,6 +222,9 @@ func runRunnerWatchdogRun(argv []string) int {
 		KeepAwakeEnabled: keepAwake,
 		AquaWatchdog:     aquaWatchdog,
 		NotifyCmd:        strings.TrimSpace(*flagNotifyCmd),
+	}
+	if !*flagOnce && aquaWatchdog {
+		engine.RFBKeepalive = NewRFBKeepaliveManager(engine.logf)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

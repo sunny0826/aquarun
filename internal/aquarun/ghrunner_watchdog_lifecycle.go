@@ -229,6 +229,77 @@ func (m *RunnerManager) WatchdogStop(dryRun bool) (RunnerReceipt, error) {
 	return rec, nil
 }
 
+func (m *RunnerManager) WatchdogRestart(dryRun bool) (RunnerReceipt, error) {
+	rec := RunnerReceipt{Action: "watchdog_restart", DryRun: dryRun, Actor: m.actor()}
+	host, ok := m.watchdogHost()
+	if !ok || host == nil {
+		return failRunnerReceipt(rec, errors.New("primary host unavailable for watchdog LaunchAgent"), 1)
+	}
+	home, err := host.HomeDir()
+	if err != nil {
+		return failRunnerReceipt(rec, err, 1)
+	}
+	rec.Mode = host.Mode()
+	rec.User = host.User()
+	rec.UID = host.UID()
+	rec.HomeDir = home
+
+	plistPath := WatchdogPlistPath(home)
+	plistExists, _, _ := host.PathExists(plistPath)
+	before, _ := host.LaunchctlPrint(WatchdogLabel)
+	if !plistExists && !before.Loaded && !before.Running() {
+		return failRunnerReceipt(rec, errors.New("watchdog is not installed; run 'aquarun runner watchdog start'"), 1)
+	}
+	rec.RollbackCommand = "aquarun runner watchdog status"
+
+	if dryRun {
+		action := "kickstart"
+		summary := fmt.Sprintf("Would reload %s in place via launchctl kickstart -k (preserving plist)", WatchdogLabel)
+		if !before.Loaded && !before.Running() {
+			action = "start"
+			summary = fmt.Sprintf("Would bootstrap existing %s plist in gui/%d", WatchdogLabel, host.UID())
+		}
+		rec.PlannedChanges = []RunnerChange{
+			{Kind: "launchd", Action: action, Target: WatchdogLabel, Summary: summary},
+		}
+		rec.OK = true
+		rec.ExitCode = 0
+		rec.Summary = "dry-run: " + summary
+		return rec, nil
+	}
+
+	var changes []RunnerChange
+	if before.Loaded || before.Running() {
+		if err := host.LaunchctlKickstart(WatchdogLabel); err != nil {
+			return m.failWithEvent(rec, fmt.Errorf("reload watchdog LaunchAgent: %w", err), 1)
+		}
+		changes = append(changes, RunnerChange{Kind: "launchd", Action: "kickstart", Target: WatchdogLabel, Summary: fmt.Sprintf("Reloaded %s in place (old pid=%d)", WatchdogLabel, before.PID)})
+	} else {
+		if _, _, err := rebootstrapLaunchAgent(host, WatchdogLabel, plistPath, false, true, m.sleep); err != nil {
+			return m.failWithEvent(rec, fmt.Errorf("bootstrap watchdog LaunchAgent: %w", err), 1)
+		}
+		changes = append(changes, RunnerChange{Kind: "launchd", Action: "start", Target: WatchdogLabel, Summary: fmt.Sprintf("Bootstrapped existing %s LaunchAgent", WatchdogLabel)})
+	}
+
+	ws := m.InspectWatchdogStatus()
+	rec.Watchdog = ws
+	if ws != nil {
+		ka := ws.KeepAwakeActive
+		rec.KeepAwakeActive = &ka
+	}
+	newPID := 0
+	if ws != nil {
+		newPID = ws.PID
+	}
+	rec.Changes = changes
+	rec.OK = true
+	rec.ExitCode = 0
+	rec.Status = "running"
+	rec.Summary = fmt.Sprintf("Watchdog %s reloaded (pid %d -> %d)", WatchdogLabel, before.PID, newPID)
+	m.appendEvent(&rec, RunnerEvent{Action: "watchdog_restart", Mode: host.Mode(), User: host.User(), Status: "running", Message: rec.Summary})
+	return rec, nil
+}
+
 func (m *RunnerManager) WatchdogStatusReceipt() (RunnerReceipt, error) {
 	rec := RunnerReceipt{Action: "watchdog_status", Actor: m.actor()}
 	ws := m.InspectWatchdogStatus()

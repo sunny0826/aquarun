@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -78,6 +79,7 @@ func RunInit(argv []string) int {
 		flagSSHPubKey      = fs.String("ssh-pubkey", "", "SSH public key path for --privileged")
 		flagSharedRoot     = fs.String("shared-root", "", "Shared APFS root directory")
 		flagSkipXCUI       = fs.Bool("skip-xcuitest", false, "Skip DevToolsSecurity / automationmodetool prompts")
+		flagSkipPower      = fs.Bool("skip-power", false, "Skip AC power sleep configuration (pmset -c sleep 0) during --privileged")
 		flagSkipAgent      = fs.Bool("skip-agent", false, "Skip AI coding agent skill/rule installation")
 		flagNoConnect      = fs.Bool("no-connect", false, "Do not open Screen Sharing automatically at the end")
 		flagNonInteractive = fs.Bool("non-interactive", false, "Run all non-privileged setup automatically without prompts and print next actions")
@@ -98,6 +100,7 @@ func RunInit(argv []string) int {
 			User:         strings.TrimSpace(*flagUser),
 			SSHPubKey:    ExpandHome(*flagSSHPubKey),
 			SkipXCUITest: *flagSkipXCUI,
+			SkipPower:    *flagSkipPower,
 		})
 	}
 
@@ -266,6 +269,116 @@ func RunInit(argv []string) int {
 	return RunDoctor(user, sshKey, sharedRoot)
 }
 
+type connectOptions struct {
+	ConfigPath     string
+	User           string
+	SSHKey         string
+	Port           int
+	WaitSeconds    int
+	Force          bool
+	Window         bool
+	KeepWindow     bool
+	SaveKeychain   bool
+	DeleteKeychain bool
+}
+
+var (
+	hideScreenSharingFn = defaultHideScreenSharingApp
+	wakeWatchdogRFBFn   = defaultEnsureHeadlessWatchdog
+)
+
+func defaultHideScreenSharingApp() error {
+	if runtime.GOOS != "darwin" {
+		return nil
+	}
+	script := `tell application "System Events" to if exists process "Screen Sharing" then set visible of process "Screen Sharing" to false`
+	return exec.Command("/usr/bin/osascript", "-e", script).Run()
+}
+
+func signalRunningWatchdogWake(pid int) error {
+	if pid <= 0 {
+		return errors.New("invalid watchdog pid")
+	}
+	return syscall.Kill(pid, syscall.SIGUSR1)
+}
+
+func watchdogSupportsSIGUSR1(ws *WatchdogStatus) bool {
+	if ws == nil || !ws.Running || ws.PID <= 0 || !ws.AquaWatchdogEnabled {
+		return false
+	}
+	if strings.TrimSpace(ws.BinaryVersion) == "" {
+		return false
+	}
+	if Version != "dev" && ws.BinaryVersion != Version {
+		return false
+	}
+	return true
+}
+
+func defaultEnsureHeadlessWatchdog(cfgPath, user, sshKey string, out io.Writer) (int, error) {
+	cfg := LoadConfig(cfgPath)
+	mgr := &RunnerManager{
+		ConfigPath: cfgPath,
+		Config:     cfg,
+		FlagUser:   user,
+		SSHKey:     sshKey,
+		Actor:      "connect",
+	}
+	ws := mgr.InspectWatchdogStatus()
+	if watchdogSupportsSIGUSR1(ws) {
+		if err := signalRunningWatchdogWake(ws.PID); err != nil {
+			return 0, fmt.Errorf("signal running watchdog (pid=%d): %w", ws.PID, err)
+		}
+		return ws.PID, nil
+	}
+	if ws != nil && ws.Running && ws.AquaWatchdogEnabled {
+		if rec, err := mgr.WatchdogRestart(false); err == nil && rec.OK {
+			if rec.Watchdog != nil && rec.Watchdog.PID > 0 {
+				return rec.Watchdog.PID, nil
+			}
+			return 0, nil
+		}
+	}
+	keepAwake := true
+	aquaWatchdog := true
+	if ws != nil && ws.Installed {
+		keepAwake = ws.KeepAwakeEnabled
+	}
+	rec, err := mgr.WatchdogStart(WatchdogOptions{
+		KeepAwake:    &keepAwake,
+		AquaWatchdog: &aquaWatchdog,
+	})
+	if err != nil || !rec.OK {
+		if err == nil {
+			err = errors.New(rec.Summary)
+		}
+		return 0, err
+	}
+	if rec.Watchdog != nil && rec.Watchdog.PID > 0 {
+		return rec.Watchdog.PID, nil
+	}
+	return 0, nil
+}
+
+func readHeadlessAuthFailure(user string) (string, bool) {
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return "", false
+	}
+	st, err := ReadWatchdogState(WatchdogStatePath(home))
+	if err != nil || len(st.HeadlessKeepalive) == 0 {
+		return "", false
+	}
+	hs, ok := st.HeadlessKeepalive[strings.TrimSpace(user)]
+	if !ok {
+		return "", false
+	}
+	if hs.State == HeadlessStateAuthErr {
+		return hs.LastError, true
+	}
+	return "", false
+}
+
 func RunConnect(argv []string) int {
 	return runConnectWithOutput(argv, os.Stdout)
 }
@@ -284,12 +397,16 @@ func runConnectWithOutput(argv []string, out io.Writer) int {
 	fs := flag.NewFlagSet("aquarun connect", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	var (
-		_          = fs.String("config", cfgPath, "Config file path")
-		flagUser   = fs.String("user", envOr("AQUARUN_USER", cfg.User), "Secondary macOS username")
-		flagSSHKey = fs.String("ssh-key", envOr("AQUARUN_SSH_KEY", cfg.SSHKey), "SSH private key path")
-		flagPort   = fs.Int("port", defaultVNCTunnelPort, "Local loopback port forwarded to 127.0.0.1:5900")
-		flagWait   = fs.Int("wait", 120, "Seconds to wait for GUI session unlock (0 = do not wait)")
-		flagForce  = fs.Bool("force", false, "Open Screen Sharing window even if session is already active")
+		_                  = fs.String("config", cfgPath, "Config file path")
+		flagUser           = fs.String("user", envOr("AQUARUN_USER", cfg.User), "Secondary macOS username")
+		flagSSHKey         = fs.String("ssh-key", envOr("AQUARUN_SSH_KEY", cfg.SSHKey), "SSH private key path")
+		flagPort           = fs.Int("port", defaultVNCTunnelPort, "Local loopback port forwarded to 127.0.0.1:5900")
+		flagWait           = fs.Int("wait", 120, "Seconds to wait for GUI session unlock (0 = do not wait)")
+		flagForce          = fs.Bool("force", false, "Reconnect even if session is already active")
+		flagWindow         = fs.Bool("window", false, "Open native Screen Sharing.app window instead of headless RFB keepalive")
+		flagKeepWindow     = fs.Bool("keep-window", false, "Do not auto-hide Screen Sharing.app window after unlock")
+		flagSaveKeychain   = fs.Bool("save-keychain", false, "Store offscreen user password in macOS Keychain for zero-window headless connect")
+		flagDeleteKeychain = fs.Bool("delete-keychain", false, "Delete stored offscreen user password from macOS Keychain")
 	)
 	if err := fs.Parse(argv); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -297,7 +414,18 @@ func runConnectWithOutput(argv []string, out io.Writer) int {
 		}
 		return 2
 	}
-	return connectVirtualDesktopTo(strings.TrimSpace(*flagUser), ExpandHome(*flagSSHKey), *flagPort, *flagWait, *flagForce, out)
+	return connectVirtualDesktopWithOptions(connectOptions{
+		ConfigPath:     cfgPath,
+		User:           strings.TrimSpace(*flagUser),
+		SSHKey:         ExpandHome(*flagSSHKey),
+		Port:           *flagPort,
+		WaitSeconds:    *flagWait,
+		Force:          *flagForce,
+		Window:         *flagWindow,
+		KeepWindow:     *flagKeepWindow,
+		SaveKeychain:   *flagSaveKeychain,
+		DeleteKeychain: *flagDeleteKeychain,
+	}, out)
 }
 
 func ConnectVirtualDesktop(user, sshKey string, port, waitSeconds int, force bool) int {
@@ -305,19 +433,64 @@ func ConnectVirtualDesktop(user, sshKey string, port, waitSeconds int, force boo
 }
 
 func connectVirtualDesktopTo(user, sshKey string, port, waitSeconds int, force bool, out io.Writer) int {
+	return connectVirtualDesktopWithOptions(connectOptions{
+		ConfigPath:  DefaultConfigPath(),
+		User:        user,
+		SSHKey:      sshKey,
+		Port:        port,
+		WaitSeconds: waitSeconds,
+		Force:       force,
+	}, out)
+}
+
+func connectVirtualDesktopWithOptions(opts connectOptions, out io.Writer) int {
 	if out == nil {
 		out = os.Stdout
 	}
+	user := strings.TrimSpace(opts.User)
+	sshKey := opts.SSHKey
+	port := opts.Port
+	if port <= 0 {
+		port = defaultVNCTunnelPort
+	}
+	if opts.SaveKeychain && opts.DeleteKeychain {
+		fmt.Fprintln(os.Stderr, "[aquarun] ERROR: --save-keychain and --delete-keychain cannot both be set")
+		return 2
+	}
+	if opts.DeleteKeychain {
+		if err := DeleteOffscreenKeychainPassword(user); err != nil {
+			fmt.Fprintf(os.Stderr, "[aquarun] ERROR: %v\n", err)
+			return 1
+		}
+		fmt.Fprintf(out, "[aquarun] Removed macOS Keychain credential for %q (service=%s).\n", user, OffscreenVNCKeychainService)
+		return 0
+	}
+	if opts.SaveKeychain {
+		fmt.Fprintf(out, "[aquarun] Saving login password for %q into macOS Keychain (service=%s)...\n", user, OffscreenVNCKeychainService)
+		if err := SaveOffscreenKeychainPasswordInteractive(user, os.Stdin, out, os.Stderr); err != nil {
+			fmt.Fprintf(os.Stderr, "[aquarun] ERROR: %v\n", err)
+			return 1
+		}
+		fmt.Fprintf(out, "[aquarun] Saved macOS Keychain credential for %q; headless zero-window connect is now enabled.\n", user)
+	}
+
 	uid, err := ResolveTargetUID(user, LookupUserID, os.Getuid())
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[aquarun] ERROR: %v\n", err)
 		return 2
 	}
 	caller := CurrentUsername()
-	if !force {
+	hasKeychain := HasOffscreenKeychainPassword(user)
+
+	if !opts.Force && !opts.Window {
 		if raw, err := exec.Command("ioreg", "-n", "Root", "-d1", "-a").Output(); err == nil {
 			if ParseConsoleSession(raw, uid, user, caller) == nil {
 				_ = EnsureOffscreenScreensaverDisabled(user, sshKey)
+				if hasKeychain && opts.SaveKeychain {
+					if pid, wErr := wakeWatchdogRFBFn(opts.ConfigPath, user, sshKey, out); wErr == nil {
+						fmt.Fprintf(out, "[aquarun] Activated headless keepalive in %s (pid=%d); you may safely close Screen Sharing.\n", WatchdogLabel, pid)
+					}
+				}
 				fmt.Fprintf(out, "[aquarun] Already connected: user=%s uid=%d Aqua session is active and unlocked.\n", user, uid)
 				return 0
 			}
@@ -327,6 +500,36 @@ func connectVirtualDesktopTo(user, sshKey string, port, waitSeconds int, force b
 	if !tcpListening(5900) {
 		fmt.Fprintln(os.Stderr, "[aquarun] ERROR: Screen Sharing (port 5900) is not listening. Enable it in System Settings -> General -> Sharing.")
 		return 1
+	}
+
+	if !opts.Window && hasKeychain {
+		_ = EnsureOffscreenScreensaverDisabled(user, sshKey)
+		pid, wErr := wakeWatchdogRFBFn(opts.ConfigPath, user, sshKey, out)
+		if wErr == nil {
+			fmt.Fprintf(out, "[aquarun] Connecting headlessly to %s (uid=%d) via %s (pid=%d, zero windows)...\n", user, uid, WatchdogLabel, pid)
+			if opts.WaitSeconds <= 0 {
+				return 0
+			}
+			deadline := time.Now().Add(time.Duration(opts.WaitSeconds) * time.Second)
+			for time.Now().Before(deadline) {
+				if raw, iErr := exec.Command("ioreg", "-n", "Root", "-d1", "-a").Output(); iErr == nil {
+					if ParseConsoleSession(raw, uid, user, caller) == nil {
+						if _, gErr := sshRun(user, sshKey, fmt.Sprintf("launchctl print gui/%d >/dev/null 2>&1", uid), nil); gErr == nil {
+							fmt.Fprintf(out, "[aquarun] Connected headlessly (zero windows)! user=%s uid=%d Aqua session is ready.\n", user, uid)
+							return 0
+						}
+					}
+				}
+				if authMsg, failed := readHeadlessAuthFailure(user); failed {
+					fmt.Fprintf(os.Stderr, "[aquarun] ERROR: headless RFB auth failed for %q (%s). Re-run 'aquarun connect --save-keychain' or use 'aquarun connect --window'.\n", user, authMsg)
+					return 1
+				}
+				time.Sleep(500 * time.Millisecond)
+			}
+			fmt.Fprintf(os.Stderr, "[aquarun] Timed out waiting for headless unlock of %s; check 'aquarun status' or fall back to 'aquarun connect --window'.\n", user)
+			return 1
+		}
+		fmt.Fprintf(os.Stderr, "[aquarun] WARN: headless keepalive unavailable (%v); falling back to Screen Sharing window.\n", wErr)
 	}
 
 	if !tcpListening(port) {
@@ -340,8 +543,8 @@ func connectVirtualDesktopTo(user, sshKey string, port, waitSeconds int, force b
 			tunnelArgs = append(tunnelArgs, "-i", sshKey)
 		}
 		tunnelArgs = append(tunnelArgs, "-fNL", fmt.Sprintf("127.0.0.1:%d:127.0.0.1:5900", port), fmt.Sprintf("%s@127.0.0.1", user))
-		if out, err := exec.Command("ssh", tunnelArgs...).CombinedOutput(); err != nil {
-			fmt.Fprintf(os.Stderr, "[aquarun] ERROR: start loopback SSH tunnel on :%d: %v (%s)\n", port, err, strings.TrimSpace(string(out)))
+		if tOut, err := exec.Command("ssh", tunnelArgs...).CombinedOutput(); err != nil {
+			fmt.Fprintf(os.Stderr, "[aquarun] ERROR: start loopback SSH tunnel on :%d: %v (%s)\n", port, err, strings.TrimSpace(string(tOut)))
 			fmt.Fprintf(os.Stderr, "         Run 'aquarun init' first if passwordless SSH is not configured.\n")
 			return 1
 		}
@@ -353,20 +556,26 @@ func connectVirtualDesktopTo(user, sshKey string, port, waitSeconds int, force b
 	fmt.Fprintf(out, "[aquarun] Opening %s ...\n", vncURL)
 	fmt.Fprintf(out, "          1. Log in as %q\n", user)
 	fmt.Fprintln(out, "          2. Choose 'Log in as yourself' (independent virtual display)")
-	fmt.Fprintln(out, "          3. Minimize the Screen Sharing window (do not log out)")
+	fmt.Fprintln(out, "          3. Press Cmd+H to hide Screen Sharing (do not close or log out); or run 'aquarun connect --save-keychain' for zero-window mode")
 	if err := exec.Command("open", vncURL).Run(); err != nil {
 		fmt.Fprintf(os.Stderr, "[aquarun] WARN: failed to open %s automatically: %v\n", vncURL, err)
 	}
 
-	if waitSeconds <= 0 {
+	if opts.WaitSeconds <= 0 {
 		return 0
 	}
-	fmt.Fprintf(out, "[aquarun] Waiting up to %ds for %s (uid=%d) Aqua session...\n", waitSeconds, user, uid)
-	deadline := time.Now().Add(time.Duration(waitSeconds) * time.Second)
+	fmt.Fprintf(out, "[aquarun] Waiting up to %ds for %s (uid=%d) Aqua session...\n", opts.WaitSeconds, user, uid)
+	deadline := time.Now().Add(time.Duration(opts.WaitSeconds) * time.Second)
 	for time.Now().Before(deadline) {
 		if raw, err := exec.Command("ioreg", "-n", "Root", "-d1", "-a").Output(); err == nil {
 			if ParseConsoleSession(raw, uid, user, caller) == nil {
 				if _, gErr := sshRun(user, sshKey, fmt.Sprintf("launchctl print gui/%d >/dev/null 2>&1", uid), nil); gErr == nil {
+					if !opts.KeepWindow && !opts.Force {
+						if hideErr := hideScreenSharingFn(); hideErr == nil {
+							fmt.Fprintf(out, "[aquarun] Connected and hid Screen Sharing! user=%s uid=%d Aqua session is ready.\n", user, uid)
+							return 0
+						}
+					}
 					fmt.Fprintf(out, "[aquarun] Connected! user=%s uid=%d Aqua session is ready.\n", user, uid)
 					return 0
 				}
