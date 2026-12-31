@@ -14,7 +14,6 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -50,7 +49,7 @@ type RunOptions struct {
 	Output        io.Writer
 	NoGUILock     bool
 	sshRunFn      func(user, sshKey, remoteCmd string, stdin []byte) ([]byte, error)
-	probeWorkerFn func(user, sshKey string, uid int, label string) (LaunchdStatus, error)
+	probeWorkerFn func(ctx context.Context, user, sshKey string, uid int, label string) (LaunchdStatus, error)
 	pollInterval  time.Duration
 	probeInterval time.Duration
 	nowFn         func() time.Time
@@ -96,13 +95,17 @@ func sshControlArgs(user, sshKey string) []string {
 }
 
 func sshRun(user, sshKey, remoteCmd string, stdin []byte) ([]byte, error) {
+	return sshRunContext(context.Background(), user, sshKey, remoteCmd, stdin)
+}
+
+func sshRunContext(ctx context.Context, user, sshKey, remoteCmd string, stdin []byte) ([]byte, error) {
 	base := SSHBaseArgs(user, sshKey)
 	ctrl := sshControlArgs(user, sshKey)
 	args := make([]string, 0, len(ctrl)+len(base)+1)
 	args = append(args, ctrl...)
 	args = append(args, base...)
 	args = append(args, remoteCmd)
-	cmd := exec.Command("ssh", args...)
+	cmd := exec.CommandContext(ctx, "ssh", args...)
 	if stdin != nil {
 		cmd.Stdin = bytes.NewReader(stdin)
 	}
@@ -141,11 +144,6 @@ func ensureRemoteBinary(user, sshKey, sharedRoot string, runSSH sshRunFunc) (str
 		return "", fmt.Errorf("stage aquarun binary for %s: %w (%s)", user, err, strings.TrimSpace(string(out)))
 	}
 	return remoteBin, nil
-}
-
-func probeLaunchAgentOverSSH(user, sshKey string, uid int, label string) (LaunchdStatus, error) {
-	host := &sshRunnerHost{user: user, sshKey: sshKey, uid: uid}
-	return host.LaunchctlPrint(label)
 }
 
 func randomHex(n int) string {
@@ -253,90 +251,20 @@ func RunInAquaSession(opts RunOptions) (int, error) {
 		_, _ = runSSH(opts.User, opts.SSHKey, cleanup, nil)
 	}()
 
-	sigCh := make(chan os.Signal, 2)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-	defer signal.Stop(sigCh)
-
-	outWriter := opts.Output
-	if outWriter == nil {
-		outWriter = os.Stdout
-	}
-	var offset int64
-	drainLog := func() {
-		f, err := os.Open(logPath)
-		if err != nil {
-			return
-		}
-		defer f.Close()
-		if _, err := f.Seek(offset, io.SeekStart); err != nil {
-			return
-		}
-		n, _ := io.Copy(outWriter, f)
-		offset += n
-	}
-
-	readExitCode := func() (int, bool, error) {
-		raw, err := os.ReadFile(exitFile)
-		if err != nil {
-			return 0, false, nil
-		}
-		text := strings.TrimSpace(string(raw))
-		if text == "" {
-			return 0, false, nil
-		}
-		rc, parseErr := strconv.Atoi(text)
-		if parseErr != nil {
-			return 0, false, fmt.Errorf("invalid exit code %q", text)
-		}
-		return rc, true, nil
-	}
-
-	deadline := nowFn().Add(time.Duration(opts.Timeout) * time.Second)
-	nextProbe := nowFn().Add(probeInterval)
-	deadConfirmations := 0
-	for {
-		drainLog()
-		rc, done, readErr := readExitCode()
-		if readErr != nil {
-			drainLog()
-			return 1, readErr
-		}
-		if done {
-			drainLog()
-			return rc, nil
-		}
-		now := nowFn()
-		if !now.Before(deadline) {
-			drainLog()
-			fmt.Fprintf(os.Stderr, "\n[aquarun] Timed out after %ds\n", opts.Timeout)
-			return 124, nil
-		}
-		if !now.Before(nextProbe) {
-			nextProbe = now.Add(probeInterval)
-			status, probeErr := probeWorker(opts.User, opts.SSHKey, opts.UID, label)
-			if probeErr != nil || status.Running() {
-				deadConfirmations = 0
-			} else {
-				deadConfirmations++
-				if deadConfirmations >= workerDeadConfirmations {
-					drainLog()
-					if rc, done, readErr := readExitCode(); readErr != nil {
-						return 1, readErr
-					} else if done {
-						return rc, nil
-					}
-					return 1, fmt.Errorf("offscreen worker %s exited without writing exit code", label)
-				}
-			}
-		}
-		select {
-		case <-sigCh:
-			drainLog()
-			fmt.Fprintln(os.Stderr, "\n[aquarun] Interrupted; stopping offscreen Aqua job...")
-			return 130, nil
-		case <-time.After(pollInterval):
-		}
-	}
+	return waitForWorker(workerWaitOptions{
+		User:          opts.User,
+		SSHKey:        opts.SSHKey,
+		UID:           opts.UID,
+		Label:         label,
+		LogPath:       logPath,
+		ExitFile:      exitFile,
+		Timeout:       opts.Timeout,
+		Output:        opts.Output,
+		ProbeWorker:   probeWorker,
+		PollInterval:  pollInterval,
+		ProbeInterval: probeInterval,
+		Now:           nowFn,
+	})
 }
 
 func writeExitCode(exitFile string, rc int) error {
@@ -421,6 +349,7 @@ func ExecJobFile(path, fallbackExitFile string) int {
 
 	if len(spec.Command) == 0 {
 		fmt.Fprintln(os.Stderr, "[aquarun] empty command in job spec")
+		rc = 2
 		return 2
 	}
 	bin := spec.Command[0]

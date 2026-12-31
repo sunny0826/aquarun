@@ -2,8 +2,10 @@ package aquarun
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -53,7 +55,7 @@ func fakeWorkerSSHRun(t *testing.T, onBootstrap func(runDir string, plistCmd str
 	}
 }
 
-func baseFastFailRunOptions(sharedRoot string, probe func(string, string, int, string) (LaunchdStatus, error)) RunOptions {
+func baseFastFailRunOptions(sharedRoot string, probe func(context.Context, string, string, int, string) (LaunchdStatus, error)) RunOptions {
 	return RunOptions{
 		User:          "offscreen",
 		UID:           599,
@@ -141,7 +143,7 @@ func TestRunInAquaSessionFailsFastWhenWorkerGone(t *testing.T) {
 	sharedRoot := t.TempDir()
 	var mu sync.Mutex
 	probes := 0
-	opts := baseFastFailRunOptions(sharedRoot, func(string, string, int, string) (LaunchdStatus, error) {
+	opts := baseFastFailRunOptions(sharedRoot, func(context.Context, string, string, int, string) (LaunchdStatus, error) {
 		mu.Lock()
 		probes++
 		mu.Unlock()
@@ -174,7 +176,7 @@ func TestRunInAquaSessionFailsFastWhenWorkerGone(t *testing.T) {
 
 func TestRunInAquaSessionFailsFastWhenWorkerLoadedButNotRunning(t *testing.T) {
 	sharedRoot := t.TempDir()
-	opts := baseFastFailRunOptions(sharedRoot, func(string, string, int, string) (LaunchdStatus, error) {
+	opts := baseFastFailRunOptions(sharedRoot, func(context.Context, string, string, int, string) (LaunchdStatus, error) {
 		return LaunchdStatus{Loaded: true, State: "exited", LastExitCode: 9, HasLastExit: true}, nil
 	})
 	opts.sshRunFn = fakeWorkerSSHRun(t, nil)
@@ -189,7 +191,7 @@ func TestRunInAquaSessionDoesNotFailFastOnTransientNotRunning(t *testing.T) {
 	sharedRoot := t.TempDir()
 	var mu sync.Mutex
 	calls := 0
-	opts := baseFastFailRunOptions(sharedRoot, func(string, string, int, string) (LaunchdStatus, error) {
+	opts := baseFastFailRunOptions(sharedRoot, func(context.Context, string, string, int, string) (LaunchdStatus, error) {
 		mu.Lock()
 		calls++
 		c := calls
@@ -221,7 +223,7 @@ func TestRunInAquaSessionIgnoresProbeErrors(t *testing.T) {
 	sharedRoot := t.TempDir()
 	var mu sync.Mutex
 	calls := 0
-	opts := baseFastFailRunOptions(sharedRoot, func(string, string, int, string) (LaunchdStatus, error) {
+	opts := baseFastFailRunOptions(sharedRoot, func(context.Context, string, string, int, string) (LaunchdStatus, error) {
 		mu.Lock()
 		calls++
 		mu.Unlock()
@@ -251,11 +253,24 @@ func TestRunInAquaSessionIgnoresProbeErrors(t *testing.T) {
 
 func TestRunInAquaSessionPrefersExitCodeOverDeadWorker(t *testing.T) {
 	sharedRoot := t.TempDir()
-	opts := baseFastFailRunOptions(sharedRoot, func(string, string, int, string) (LaunchdStatus, error) {
+	var mu sync.Mutex
+	var exitPath string
+	calls := 0
+	opts := baseFastFailRunOptions(sharedRoot, func(context.Context, string, string, int, string) (LaunchdStatus, error) {
+		mu.Lock()
+		calls++
+		c := calls
+		path := exitPath
+		mu.Unlock()
+		if c == workerDeadConfirmations && path != "" {
+			_ = writeExitCode(path, 3)
+		}
 		return LaunchdStatus{}, nil
 	})
 	opts.sshRunFn = fakeWorkerSSHRun(t, func(runDir string, _ string) {
-		_ = writeExitCode(filepath.Join(runDir, "exit_code"), 3)
+		mu.Lock()
+		exitPath = filepath.Join(runDir, "exit_code")
+		mu.Unlock()
 	})
 
 	rc, err := RunInAquaSession(opts)
@@ -265,11 +280,130 @@ func TestRunInAquaSessionPrefersExitCodeOverDeadWorker(t *testing.T) {
 	if rc != 3 {
 		t.Fatalf("expected rc 3, got %d", rc)
 	}
+	mu.Lock()
+	gotCalls := calls
+	mu.Unlock()
+	if gotCalls != workerDeadConfirmations {
+		t.Fatalf("expected exit code recheck after %d dead probes, got %d probes", workerDeadConfirmations, gotCalls)
+	}
+}
+
+func TestRunInAquaSessionFailsFastWhenGUISessionDomainGone(t *testing.T) {
+	sharedRoot := t.TempDir()
+	var mu sync.Mutex
+	probes := 0
+	opts := baseFastFailRunOptions(sharedRoot, func(context.Context, string, string, int, string) (LaunchdStatus, error) {
+		mu.Lock()
+		probes++
+		mu.Unlock()
+		return LaunchdStatus{}, fmt.Errorf("%w: Could not find domain for user gui: 599", errWorkerDomainGone)
+	})
+	opts.sshRunFn = fakeWorkerSSHRun(t, nil)
+
+	rc, err := RunInAquaSession(opts)
+	if err == nil || rc != 1 {
+		t.Fatalf("expected fast failure rc=1, got rc=%d err=%v", rc, err)
+	}
+	if !strings.Contains(err.Error(), "exited without writing exit code") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	mu.Lock()
+	gotProbes := probes
+	mu.Unlock()
+	if gotProbes != workerDeadConfirmations {
+		t.Fatalf("expected %d probes, got %d", workerDeadConfirmations, gotProbes)
+	}
+}
+
+func TestRunInAquaSessionBoundsSlowProbeByDeadline(t *testing.T) {
+	sharedRoot := t.TempDir()
+	var exitPath string
+	var probeElapsed time.Duration
+	var lateWrite sync.WaitGroup
+	opts := baseFastFailRunOptions(sharedRoot, func(ctx context.Context, _, _ string, _ int, _ string) (LaunchdStatus, error) {
+		start := time.Now()
+		<-ctx.Done()
+		probeElapsed = time.Since(start)
+		path := exitPath
+		lateWrite.Add(1)
+		go func() {
+			defer lateWrite.Done()
+			time.Sleep(50 * time.Millisecond)
+			if path != "" {
+				_ = writeExitCode(path, 7)
+			}
+		}()
+		return LaunchdStatus{}, ctx.Err()
+	})
+	opts.sshRunFn = fakeWorkerSSHRun(t, func(runDir string, _ string) {
+		exitPath = filepath.Join(runDir, "exit_code")
+	})
+	opts.Timeout = 1
+	opts.probeInterval = 600 * time.Millisecond
+
+	start := time.Now()
+	rc, err := RunInAquaSession(opts)
+	lateWrite.Wait()
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if rc != 124 {
+		t.Fatalf("expected timeout rc 124, got %d", rc)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("expected probe to be bounded by deadline, took %s", elapsed)
+	}
+	if probeElapsed >= opts.probeInterval {
+		t.Fatalf("expected probe budget to be shortened by remaining time, probe ran %s", probeElapsed)
+	}
+}
+
+func TestIsLaunchdDomainMissingOutput(t *testing.T) {
+	cases := []struct {
+		output string
+		want   bool
+	}{
+		{"Bad request.\nCould not find domain for user gui: 59999\n", true},
+		{"Could not find specified domain", true},
+		{"Could not find service local.aquarun.1 in domain for user gui: 501", false},
+		{"ssh: connect to host 127.0.0.1 port 22: Connection refused", false},
+		{"", false},
+	}
+	for _, tc := range cases {
+		if got := isLaunchdDomainMissingOutput(tc.output); got != tc.want {
+			t.Fatalf("isLaunchdDomainMissingOutput(%q) = %t, want %t", tc.output, got, tc.want)
+		}
+	}
+}
+
+func TestExecJobFileWritesReturnedExitCodeForEmptyCommand(t *testing.T) {
+	dir := t.TempDir()
+	exitFile := filepath.Join(dir, "exit_code")
+	raw, err := json.Marshal(JobSpec{Workdir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobPath := filepath.Join(dir, "job.json")
+	if err := os.WriteFile(jobPath, raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rc := ExecJobFile(jobPath, exitFile)
+	if rc != 2 {
+		t.Fatalf("expected rc 2, got %d", rc)
+	}
+	got, err := os.ReadFile(exitFile)
+	if err != nil {
+		t.Fatalf("expected exit code file: %v", err)
+	}
+	if strings.TrimSpace(string(got)) != "2" {
+		t.Fatalf("expected exit code 2, got %q", string(got))
+	}
 }
 
 func TestRunInAquaSessionPassesExitFileToWorker(t *testing.T) {
 	sharedRoot := t.TempDir()
-	opts := baseFastFailRunOptions(sharedRoot, func(string, string, int, string) (LaunchdStatus, error) {
+	opts := baseFastFailRunOptions(sharedRoot, func(context.Context, string, string, int, string) (LaunchdStatus, error) {
 		return LaunchdStatus{Loaded: true, PID: 1, State: "running"}, nil
 	})
 	var plistText string
