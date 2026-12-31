@@ -285,7 +285,7 @@ func TestGovernanceZeroDocCodeIntersection(t *testing.T) {
 	}
 	cliInvocations := []string{
 		"init", "check", "connect", "runner", "doctor", "status", "auto",
-		"peek", "clean", "config", "upgrade", "install-agent",
+		"peek", "screenshot", "clean", "config", "upgrade", "install-agent",
 	}
 	backtickedLiterals := []string{"`75`", "`124`", "`130`", "`e2e`"}
 	symbols := exportedSymbols(t, root)
@@ -752,6 +752,33 @@ func TestTopologyBidirectionalVerification(t *testing.T) {
 		}
 	}
 	mustContainFile(t, root, "internal/aquarun/preflight.go", "DefaultHeadlessRFBAddr", "DialHeadlessRFB", "ReadOffscreenKeychainPassword", "errOffscreenScreenLocked", "AcquireRFBUnlockLock")
+	rfbScreenshot := links["loopback_rfb_screenshot"]
+	if rfbScreenshot.From != "aquarun_cli" || rfbScreenshot.To != "macos_screensharing" || rfbScreenshot.BindScope != "loopback" || rfbScreenshot.Host != "127.0.0.1" || rfbScreenshot.Port != screens.Port || rfbScreenshot.Protocol != "rfb-003.889-dh-aes" {
+		t.Fatalf("unexpected loopback_rfb_screenshot link: %+v", rfbScreenshot)
+	}
+	screenshotRequired := map[string]bool{
+		"loopback-only-dial":           false,
+		"rfb-type30-dh":                false,
+		"aes128-cbc-record-layer":      false,
+		"macos-keychain-only":          false,
+		"read-only-no-input-injection": false,
+	}
+	for _, control := range rfbScreenshot.SecurityControls {
+		if _, ok := screenshotRequired[control]; !ok {
+			t.Fatalf("unmapped loopback_rfb_screenshot control %q", control)
+		}
+		screenshotRequired[control] = true
+	}
+	for req, seen := range screenshotRequired {
+		if !seen {
+			t.Fatalf("loopback_rfb_screenshot missing required security control %q", req)
+		}
+	}
+	mustContainFile(t, root, "internal/aquarun/screenshot.go", "DefaultHeadlessRFBAddr", "ReadOffscreenKeychainPassword", "CaptureHeadlessRFBScreenshot")
+	rfbShotText := mustRead(t, filepath.Join(root, "internal", "aquarun", "rfb_screenshot.go"))
+	if strings.Contains(rfbShotText, "sendEncryptedKey") || strings.Contains(rfbShotText, "sendEncryptedPointer") {
+		t.Fatal("rfb_screenshot.go must remain read-only and never inject keyboard or pointer events")
+	}
 	if kc, ok := storage["offscreen_vnc_keychain"]; !ok || kc.Path != "keychain:aquarun.offscreen.vnc" {
 		t.Fatalf("unexpected offscreen_vnc_keychain storage contract: %+v", kc)
 	}

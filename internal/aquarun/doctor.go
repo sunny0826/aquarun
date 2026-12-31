@@ -1,13 +1,16 @@
 package aquarun
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -94,6 +97,9 @@ func RunDoctorFixWithConfig(cfgPath, user, sshKey, sharedRoot string, asJSON boo
 					if EnsureOffscreenScreensaverDisabled(user, sshKey) {
 						fixed = append(fixed, fmt.Sprintf("Disabled offscreen screensaver auto-lock for %s (idleTime=0)", user))
 					}
+				}
+				if pruned := pruneStaleRemoteBinaries(user, sshKey, sharedRoot, nil); pruned > 0 {
+					fixed = append(fixed, fmt.Sprintf("Pruned %d stale staged aquarun binary(ies) under %s", pruned, filepath.Join(sharedRoot, "bin")))
 				}
 			}
 			raw, err := exec.Command("ioreg", "-n", "Root", "-d1", "-a").Output()
@@ -265,6 +271,10 @@ func runDoctorInternal(user, sshKey, sharedRoot string, asJSON bool, fixed []str
 		})
 	}
 
+	if chk, ok := checkXcodeFirstLaunchFn(); ok {
+		checks = append(checks, chk)
+	}
+
 	if aquaOK && uidErr == nil {
 		rcM, out, err := ProbeMetal(user, uid, sshKey, sharedRoot)
 		if err == nil && rcM == 0 && strings.Contains(out, "Metal:") && !strings.Contains(out, "NONE") {
@@ -316,4 +326,68 @@ func printDoctorResultWithFixed(checks []DoctorCheck, fixed []string, asJSON boo
 	rc, out := formatDoctorWithTTY(checks, isTTY(os.Stdout))
 	fmt.Println(out)
 	return rc
+}
+
+var checkXcodeFirstLaunchFn = defaultCheckXcodeFirstLaunch
+
+func isXcodeAppDeveloperDir(devDir string) bool {
+	trimmed := strings.TrimRight(strings.TrimSpace(devDir), "/")
+	return strings.HasSuffix(trimmed, ".app/Contents/Developer")
+}
+
+func evaluateXcodeFirstLaunchCheck(devDir string, firstLaunchErr error, firstLaunchOut string) (DoctorCheck, bool) {
+	if !isXcodeAppDeveloperDir(devDir) {
+		return DoctorCheck{}, false
+	}
+	if firstLaunchErr == nil {
+		return DoctorCheck{
+			Name:   "Xcode first launch",
+			Status: "PASS",
+			Detail: "system components installed",
+		}, true
+	}
+	detail := "system components or license pending (needed for XCUITest)"
+	var exitErr *exec.ExitError
+	if errors.As(firstLaunchErr, &exitErr) {
+		detail = fmt.Sprintf("pending (exit %d; system components or license required for XCUITest)", exitErr.ExitCode())
+	} else if line := strings.TrimSpace(firstLine(firstLaunchOut)); line != "" {
+		detail = line
+	}
+	return DoctorCheck{
+		Name:   "Xcode first launch",
+		Status: "WARN",
+		Detail: detail,
+		Fix:    "sudo xcodebuild -runFirstLaunch",
+	}, true
+}
+
+func defaultCheckXcodeFirstLaunch() (DoctorCheck, bool) {
+	if runtime.GOOS != "darwin" {
+		return DoctorCheck{}, false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	devOut, devErr := exec.CommandContext(ctx, "xcode-select", "-p").Output()
+	cancel()
+	if devErr != nil {
+		return DoctorCheck{}, false
+	}
+	devDir := strings.TrimSpace(string(devOut))
+	if !isXcodeAppDeveloperDir(devDir) {
+		return DoctorCheck{}, false
+	}
+	flCtx, flCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	flOut, flErr := exec.CommandContext(flCtx, "xcodebuild", "-checkFirstLaunchStatus").CombinedOutput()
+	flCancel()
+	return evaluateXcodeFirstLaunchCheck(devDir, flErr, string(flOut))
+}
+
+func parsePrunedCount(raw string) int {
+	for _, line := range strings.Split(raw, "\n") {
+		if after, ok := strings.CutPrefix(strings.TrimSpace(line), "PRUNED="); ok {
+			if n, err := strconv.Atoi(strings.TrimSpace(after)); err == nil && n >= 0 {
+				return n
+			}
+		}
+	}
+	return 0
 }

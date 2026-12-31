@@ -171,29 +171,24 @@ func ensureRemoteBinary(user, sshKey, sharedRoot string, runSSH sshRunFunc) (str
 	if runSSH == nil {
 		runSSH = sshRun
 	}
-	exe, err := os.Executable()
+	binName, data, err := currentRemoteBinaryName()
 	if err != nil {
-		return "", fmt.Errorf("resolve executable: %w", err)
+		return "", err
 	}
-	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
-		exe = resolved
-	}
-	data, err := os.ReadFile(exe)
-	if err != nil {
-		return "", fmt.Errorf("read executable %s: %w", exe, err)
-	}
-	sum := sha256.Sum256(data)
 	binDir := filepath.Join(sharedRoot, "bin")
-	remoteBin := filepath.Join(binDir, "aquarun-"+hex.EncodeToString(sum[:6]))
-	checkCmd := fmt.Sprintf("[ -x %s ] && echo READY", ShellQuote(remoteBin))
+	runsDir := filepath.Join(sharedRoot, "runs")
+	remoteBin := filepath.Join(binDir, binName)
+	pruneCmd := buildPruneStaleRemoteBinariesCmd(binDir, runsDir, remoteBin, false)
+	checkCmd := fmt.Sprintf("[ -x %s ] && { %s; echo READY; }", ShellQuote(remoteBin), pruneCmd)
 	if out, err := runSSH(user, sshKey, checkCmd, nil); err == nil && strings.Contains(string(out), "READY") {
 		return remoteBin, nil
 	}
 	tmpBin := fmt.Sprintf("%s.tmp.%d", remoteBin, time.Now().UnixNano())
 	uploadCmd := fmt.Sprintf(
-		"mkdir -p %s && chmod 755 %s %s && cat > %s && chmod 755 %s && mv %s %s",
+		"mkdir -p %s && chmod 755 %s %s && cat > %s && chmod 755 %s && mv %s %s && { %s; }",
 		ShellQuote(binDir), ShellQuote(sharedRoot), ShellQuote(binDir),
 		ShellQuote(tmpBin), ShellQuote(tmpBin), ShellQuote(tmpBin), ShellQuote(remoteBin),
+		pruneCmd,
 	)
 	if out, err := runSSH(user, sshKey, uploadCmd, data); err != nil {
 		return "", fmt.Errorf("stage aquarun binary for %s: %w (%s)", user, err, strings.TrimSpace(string(out)))

@@ -3,6 +3,7 @@ package aquarun
 import (
 	"crypto/cipher"
 	"encoding/binary"
+	"image"
 	"io"
 )
 
@@ -19,82 +20,123 @@ type rfbDisplayPoint struct {
 	Y uint16
 }
 
-func parseRFBDisplayInfoClickPoint(fbu []byte, serverWidth, serverHeight uint16) (rfbDisplayPoint, bool) {
-	if len(fbu) < 18 || fbu[0] != 0x00 {
-		return rfbDisplayPoint{}, false
+type rfbDisplayRect struct {
+	ID     uint32
+	Main   bool
+	Bounds image.Rectangle
+}
+
+type rfbDisplayLayout struct {
+	Displays  []rfbDisplayRect
+	MainIndex int
+}
+
+func parseRFBDisplayInfoPayload(payload []byte, serverWidth, serverHeight uint16) (rfbDisplayLayout, bool) {
+	if len(payload) < rfbDisplayInfoHeaderLen {
+		return rfbDisplayLayout{}, false
 	}
-	if binary.BigEndian.Uint16(fbu[2:4]) == 0 {
-		return rfbDisplayPoint{}, false
-	}
-	if binary.BigEndian.Uint32(fbu[12:16]) != rfbEncodingDisplayInfo {
-		return rfbDisplayPoint{}, false
-	}
-	dataLen := int(binary.BigEndian.Uint16(fbu[16:18]))
-	if dataLen < rfbDisplayInfoHeaderLen || 18+dataLen > len(fbu) {
-		return rfbDisplayPoint{}, false
-	}
-	payload := fbu[18 : 18+dataLen]
 	logicalW := binary.BigEndian.Uint16(payload[2:4])
 	logicalH := binary.BigEndian.Uint16(payload[4:6])
 	pixelW := binary.BigEndian.Uint16(payload[6:8])
 	pixelH := binary.BigEndian.Uint16(payload[8:10])
 	activeID := binary.BigEndian.Uint32(payload[10:14])
 	count := int(binary.BigEndian.Uint16(payload[18:20]))
-	if count <= 0 || dataLen != rfbDisplayInfoHeaderLen+count*rfbDisplayInfoEntryLen {
-		return rfbDisplayPoint{}, false
+	if count <= 0 || len(payload) != rfbDisplayInfoHeaderLen+count*rfbDisplayInfoEntryLen {
+		return rfbDisplayLayout{}, false
 	}
 
-	chosen := 0
+	usePixel := false
+	var boundW, boundH uint16
+	switch {
+	case serverWidth == pixelW && serverHeight == pixelH && pixelW > 0 && pixelH > 0:
+		usePixel = true
+		boundW, boundH = pixelW, pixelH
+	case serverWidth == logicalW && serverHeight == logicalH && logicalW > 0 && logicalH > 0:
+		usePixel = false
+		boundW, boundH = logicalW, logicalH
+	default:
+		return rfbDisplayLayout{}, false
+	}
+
+	displays := make([]rfbDisplayRect, 0, count)
+	mainIdx := 0
 	foundMain := false
 	for i := 0; i < count; i++ {
 		off := rfbDisplayInfoHeaderLen + i*rfbDisplayInfoEntryLen
-		if binary.BigEndian.Uint32(payload[off+36:off+40])&rfbDisplayFlagMain != 0 {
-			chosen = i
-			foundMain = true
-			break
+		id := binary.BigEndian.Uint32(payload[off+16 : off+20])
+		lTop := binary.BigEndian.Uint16(payload[off+20 : off+22])
+		lLeft := binary.BigEndian.Uint16(payload[off+22 : off+24])
+		lBottom := binary.BigEndian.Uint16(payload[off+24 : off+26])
+		lRight := binary.BigEndian.Uint16(payload[off+26 : off+28])
+		pTop := binary.BigEndian.Uint16(payload[off+28 : off+30])
+		pLeft := binary.BigEndian.Uint16(payload[off+30 : off+32])
+		pBottom := binary.BigEndian.Uint16(payload[off+32 : off+34])
+		pRight := binary.BigEndian.Uint16(payload[off+34 : off+36])
+		flags := binary.BigEndian.Uint32(payload[off+36 : off+40])
+
+		var top, left, bottom, right uint16
+		if usePixel {
+			top, left, bottom, right = pTop, pLeft, pBottom, pRight
+			if (right <= left || bottom <= top) && logicalW == pixelW && logicalH == pixelH {
+				top, left, bottom, right = lTop, lLeft, lBottom, lRight
+			}
+		} else {
+			top, left, bottom, right = lTop, lLeft, lBottom, lRight
 		}
+		if right <= left || bottom <= top || right > boundW || bottom > boundH {
+			return rfbDisplayLayout{}, false
+		}
+		isMain := flags&rfbDisplayFlagMain != 0
+		if isMain && !foundMain {
+			mainIdx = i
+			foundMain = true
+		}
+		displays = append(displays, rfbDisplayRect{
+			ID:     id,
+			Main:   isMain,
+			Bounds: image.Rect(int(left), int(top), int(right), int(bottom)),
+		})
 	}
 	if !foundMain && activeID != 0xffffffff {
-		for i := 0; i < count; i++ {
-			off := rfbDisplayInfoHeaderLen + i*rfbDisplayInfoEntryLen
-			if binary.BigEndian.Uint32(payload[off+16:off+20]) == activeID {
-				chosen = i
+		for i, d := range displays {
+			if d.ID == activeID {
+				mainIdx = i
 				break
 			}
 		}
 	}
+	return rfbDisplayLayout{
+		Displays:  displays,
+		MainIndex: mainIdx,
+	}, true
+}
 
-	off := rfbDisplayInfoHeaderLen + chosen*rfbDisplayInfoEntryLen
-	lTop := binary.BigEndian.Uint16(payload[off+20 : off+22])
-	lLeft := binary.BigEndian.Uint16(payload[off+22 : off+24])
-	lBottom := binary.BigEndian.Uint16(payload[off+24 : off+26])
-	lRight := binary.BigEndian.Uint16(payload[off+26 : off+28])
-	pTop := binary.BigEndian.Uint16(payload[off+28 : off+30])
-	pLeft := binary.BigEndian.Uint16(payload[off+30 : off+32])
-	pBottom := binary.BigEndian.Uint16(payload[off+32 : off+34])
-	pRight := binary.BigEndian.Uint16(payload[off+34 : off+36])
+func parseRFBDisplayInfoLayout(fbu []byte, serverWidth, serverHeight uint16) (rfbDisplayLayout, bool) {
+	if len(fbu) < 18 || fbu[0] != 0x00 {
+		return rfbDisplayLayout{}, false
+	}
+	if binary.BigEndian.Uint16(fbu[2:4]) == 0 {
+		return rfbDisplayLayout{}, false
+	}
+	if binary.BigEndian.Uint32(fbu[12:16]) != rfbEncodingDisplayInfo {
+		return rfbDisplayLayout{}, false
+	}
+	dataLen := int(binary.BigEndian.Uint16(fbu[16:18]))
+	if dataLen < rfbDisplayInfoHeaderLen || 18+dataLen > len(fbu) {
+		return rfbDisplayLayout{}, false
+	}
+	return parseRFBDisplayInfoPayload(fbu[18:18+dataLen], serverWidth, serverHeight)
+}
 
-	var boundW, boundH uint16
-	var top, left, bottom, right uint16
-	switch {
-	case serverWidth == pixelW && serverHeight == pixelH && pixelW > 0 && pixelH > 0:
-		boundW, boundH = pixelW, pixelH
-		top, left, bottom, right = pTop, pLeft, pBottom, pRight
-		if (right <= left || bottom <= top) && logicalW == pixelW && logicalH == pixelH {
-			top, left, bottom, right = lTop, lLeft, lBottom, lRight
-		}
-	case serverWidth == logicalW && serverHeight == logicalH && logicalW > 0 && logicalH > 0:
-		boundW, boundH = logicalW, logicalH
-		top, left, bottom, right = lTop, lLeft, lBottom, lRight
-	default:
+func parseRFBDisplayInfoClickPoint(fbu []byte, serverWidth, serverHeight uint16) (rfbDisplayPoint, bool) {
+	layout, ok := parseRFBDisplayInfoLayout(fbu, serverWidth, serverHeight)
+	if !ok || len(layout.Displays) == 0 {
 		return rfbDisplayPoint{}, false
 	}
-	if right <= left || bottom <= top || right > boundW || bottom > boundH {
-		return rfbDisplayPoint{}, false
-	}
+	b := layout.Displays[layout.MainIndex].Bounds
 	return rfbDisplayPoint{
-		X: left + (right-left)/2,
-		Y: top + (bottom-top)/2,
+		X: uint16(b.Min.X + b.Dx()/2),
+		Y: uint16(b.Min.Y + b.Dy()/2),
 	}, true
 }
 

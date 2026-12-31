@@ -1,0 +1,229 @@
+package aquarun
+
+import (
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestEvaluateXcodeFirstLaunchCheck(t *testing.T) {
+	if _, ok := evaluateXcodeFirstLaunchCheck("/Library/Developer/CommandLineTools", errors.New("exit 1"), ""); ok {
+		t.Fatal("command line tools path must not emit Xcode first launch check")
+	}
+	if _, ok := evaluateXcodeFirstLaunchCheck("", nil, ""); ok {
+		t.Fatal("empty developer dir must be skipped")
+	}
+
+	passChk, ok := evaluateXcodeFirstLaunchCheck("/Applications/Xcode.app/Contents/Developer", nil, "")
+	if !ok || passChk.Status != "PASS" || passChk.Name != "Xcode first launch" {
+		t.Fatalf("expected PASS check, got ok=%t chk=%+v", ok, passChk)
+	}
+
+	exitCmd := exec.Command("/bin/sh", "-c", "exit 69")
+	exitErr := exitCmd.Run()
+	warnChk, ok := evaluateXcodeFirstLaunchCheck("/Applications/Xcode.app/Contents/Developer", exitErr, "")
+	if !ok || warnChk.Status != "WARN" {
+		t.Fatalf("expected WARN check on exit 69, got ok=%t chk=%+v", ok, warnChk)
+	}
+	if !strings.Contains(warnChk.Detail, "exit 69") {
+		t.Fatalf("expected exit 69 in detail, got %q", warnChk.Detail)
+	}
+	if warnChk.Fix != "sudo xcodebuild -runFirstLaunch" {
+		t.Fatalf("unexpected fix hint: %q", warnChk.Fix)
+	}
+
+	licenseChk, ok := evaluateXcodeFirstLaunchCheck("/Applications/Xcode-beta.app/Contents/Developer/", errors.New("failed"), "Agreeing to the Xcode/Apple SDKs license requires admin privileges")
+	if !ok || licenseChk.Status != "WARN" || !strings.Contains(licenseChk.Detail, "Agreeing to the Xcode") {
+		t.Fatalf("expected first line of output in detail, got ok=%t chk=%+v", ok, licenseChk)
+	}
+}
+
+func TestPruneStaleRemoteBinariesShellSafety(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "R&D")
+	binDir := filepath.Join(root, "bin")
+	runsDir := filepath.Join(root, "runs")
+	activeRunDir := filepath.Join(runsDir, "run-active")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(activeRunDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	keepBin := filepath.Join(binDir, "aquarun-001122334455")
+	staleBin1 := filepath.Join(binDir, "aquarun-aabbccddeeff")
+	staleBin2 := filepath.Join(binDir, "aquarun-112233445566")
+	inUseBin := filepath.Join(binDir, "aquarun-deadbeefcafe")
+	freshTmp := filepath.Join(binDir, "aquarun-abcdef012345.tmp.12345")
+	oldTmp := filepath.Join(binDir, "aquarun-fedcba987654.tmp.11111")
+	oldTmpBak := filepath.Join(binDir, "aquarun-fedcba987654.tmp.11111.bak")
+	unmanaged1 := filepath.Join(binDir, "aquarun-helper")
+	unmanaged2 := filepath.Join(binDir, "aquarun-short123")
+	unrelated := filepath.Join(binDir, "helper-other")
+
+	for _, p := range []string{keepBin, staleBin1, staleBin2, inUseBin, freshTmp, oldTmp, oldTmpBak, unmanaged1, unmanaged2, unrelated} {
+		if err := os.WriteFile(p, []byte("bin"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	symlinkBin := filepath.Join(binDir, "aquarun-998877665544")
+	if err := os.Symlink(keepBin, symlinkBin); err != nil {
+		t.Fatal(err)
+	}
+	oldTime := time.Now().Add(-2 * time.Hour)
+	for _, p := range []string{oldTmp, oldTmpBak} {
+		if err := os.Chtimes(p, oldTime, oldTime); err != nil {
+			t.Fatal(err)
+		}
+	}
+	plistBytes := buildLaunchAgentPlist("local.aquarun.run-active", []string{inUseBin, "_exec", "/tmp/job.json"}, DefaultPath, "/tmp/out.log")
+	if !strings.Contains(string(plistBytes), "R&amp;D") {
+		t.Fatalf("expected XML-escaped shared root in plist: %s", string(plistBytes))
+	}
+	if err := os.WriteFile(filepath.Join(activeRunDir, "local.aquarun.run-active.plist"), plistBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cmdStr := buildPruneStaleRemoteBinariesCmd(binDir, runsDir, keepBin, true)
+	out, err := exec.Command("/bin/sh", "-c", cmdStr).CombinedOutput()
+	if err != nil {
+		t.Fatalf("prune shell command failed: %v (%s)", err, string(out))
+	}
+	if got := parsePrunedCount(string(out)); got != 3 {
+		t.Fatalf("expected PRUNED=3 (2 stale + 1 old tmp), got %d (out=%q)", got, string(out))
+	}
+
+	for _, mustExist := range []string{keepBin, inUseBin, freshTmp, oldTmpBak, unmanaged1, unmanaged2, unrelated, symlinkBin} {
+		if _, err := os.Lstat(mustExist); err != nil {
+			t.Fatalf("expected %s to be preserved: %v", filepath.Base(mustExist), err)
+		}
+	}
+	for _, mustRemove := range []string{staleBin1, staleBin2, oldTmp} {
+		if _, err := os.Lstat(mustRemove); !os.IsNotExist(err) {
+			t.Fatalf("expected %s to be removed, stat err=%v", filepath.Base(mustRemove), err)
+		}
+	}
+}
+
+func TestPruneStaleRemoteBinariesFailClosedOnUnreadablePlist(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses chmod 000 read restriction")
+	}
+	root := t.TempDir()
+	binDir := filepath.Join(root, "bin")
+	runDir := filepath.Join(root, "runs", "run-locked")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(runDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	keepBin := filepath.Join(binDir, "aquarun-001122334455")
+	candBin := filepath.Join(binDir, "aquarun-aabbccddeeff")
+	for _, p := range []string{keepBin, candBin} {
+		if err := os.WriteFile(p, []byte("bin"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	plistPath := filepath.Join(runDir, "local.aquarun.run-locked.plist")
+	if err := os.WriteFile(plistPath, []byte("<plist></plist>"), 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(plistPath, 0o644) })
+
+	cmdStr := buildPruneStaleRemoteBinariesCmd(binDir, filepath.Join(root, "runs"), keepBin, true)
+	out, err := exec.Command("/bin/sh", "-c", cmdStr).CombinedOutput()
+	if err != nil {
+		t.Fatalf("prune shell command failed: %v (%s)", err, string(out))
+	}
+	if got := parsePrunedCount(string(out)); got != 0 {
+		t.Fatalf("expected fail-closed PRUNED=0 with unreadable plist, got %d", got)
+	}
+	if _, err := os.Stat(candBin); err != nil {
+		t.Fatalf("candidate binary must be preserved when plist cannot be read: %v", err)
+	}
+}
+
+func TestPruneStaleRemoteBinariesZshEmptyRunsAndEmptyBin(t *testing.T) {
+	zshPath, err := exec.LookPath("zsh")
+	if err != nil {
+		t.Skip("zsh not installed")
+	}
+	root := filepath.Join(t.TempDir(), "R&D")
+	binDir := filepath.Join(root, "bin")
+	runsDir := filepath.Join(root, "runs")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(runsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	keepBin := filepath.Join(binDir, "aquarun-001122334455")
+	staleBin := filepath.Join(binDir, "aquarun-aabbccddeeff")
+	if err := os.WriteFile(keepBin, []byte("bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(staleBin, []byte("bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	pruneCmd := buildPruneStaleRemoteBinariesCmd(binDir, runsDir, keepBin, true)
+	checkCmd := "[ -x " + ShellQuote(keepBin) + " ] && { " + pruneCmd + "; echo READY; }"
+	out, runErr := exec.Command(zshPath, "-f", "-c", checkCmd).CombinedOutput()
+	if runErr != nil {
+		t.Fatalf("zsh -f -c failed on empty runs dir: %v (%s)", runErr, string(out))
+	}
+	if !strings.Contains(string(out), "READY") || parsePrunedCount(string(out)) != 1 {
+		t.Fatalf("unexpected zsh output: %q", string(out))
+	}
+	if _, err := os.Stat(staleBin); !os.IsNotExist(err) {
+		t.Fatalf("expected stale binary removed under zsh, stat err=%v", err)
+	}
+
+	emptyBin := filepath.Join(root, "empty-bin")
+	if err := os.MkdirAll(emptyBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	emptyCmd := buildPruneStaleRemoteBinariesCmd(emptyBin, runsDir, filepath.Join(emptyBin, "aquarun-001122334455"), true)
+	out2, err2 := exec.Command(zshPath, "-f", "-c", emptyCmd).CombinedOutput()
+	if err2 != nil {
+		t.Fatalf("zsh -f -c failed on empty bin dir: %v (%s)", err2, string(out2))
+	}
+	if parsePrunedCount(string(out2)) != 0 {
+		t.Fatalf("expected PRUNED=0 on empty bin dir, got %q", string(out2))
+	}
+}
+
+func TestEnsureRemoteBinaryPrunesOnHitAndUpload(t *testing.T) {
+	sharedRoot := t.TempDir()
+	var hitCmds []string
+	_, err := ensureRemoteBinary("e2e", "/tmp/k", sharedRoot, func(user, sshKey, remoteCmd string, stdin []byte) ([]byte, error) {
+		hitCmds = append(hitCmds, remoteCmd)
+		return []byte("READY\n"), nil
+	})
+	if err != nil {
+		t.Fatalf("ensureRemoteBinary hit failed: %v", err)
+	}
+	if len(hitCmds) != 1 || !strings.Contains(hitCmds[0], "echo READY") || !strings.Contains(hitCmds[0], "grep -Fq") {
+		t.Fatalf("expected single check+prune command on hit, got %v", hitCmds)
+	}
+
+	var missCmds []string
+	_, err = ensureRemoteBinary("e2e", "/tmp/k", sharedRoot, func(user, sshKey, remoteCmd string, stdin []byte) ([]byte, error) {
+		missCmds = append(missCmds, remoteCmd)
+		if len(missCmds) == 1 {
+			return nil, errors.New("missing")
+		}
+		return nil, nil
+	})
+	if err != nil {
+		t.Fatalf("ensureRemoteBinary upload failed: %v", err)
+	}
+	if len(missCmds) != 2 || !strings.Contains(missCmds[1], "mv ") || !strings.Contains(missCmds[1], "grep -Fq") {
+		t.Fatalf("expected upload+prune command on miss, got %v", missCmds)
+	}
+}
