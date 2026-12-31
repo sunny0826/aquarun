@@ -12,7 +12,7 @@ import (
 )
 
 const (
-	offscreenUnlockTimeout             = 30 * time.Second
+	offscreenUnlockTimeout              = 30 * time.Second
 	offscreenWatchdogUnlockPollInterval = 250 * time.Millisecond
 )
 
