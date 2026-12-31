@@ -227,7 +227,7 @@ func TestWatchdogPublishesStartupStateAndHandlesEarlySIGUSR1(t *testing.T) {
 	}
 
 	e := &WatchdogEngine{
-		Manager:      &RunnerManager{Config: Config{User: "e2e"}},
+		Manager:      &RunnerManager{Config: Config{User: "offscreen_probe"}},
 		AquaWatchdog: true,
 		StatePath:    statePath,
 		EventsPath:   filepath.Join(dir, "events.jsonl"),
