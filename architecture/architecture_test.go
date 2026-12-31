@@ -657,6 +657,25 @@ func TestTopologyBidirectionalVerification(t *testing.T) {
 			t.Fatalf("loopback_rfb_headless missing required security control %q", req)
 		}
 	}
+	rfbPreflight := links["loopback_rfb_preflight"]
+	if rfbPreflight.From != "aquarun_cli" || rfbPreflight.To != "macos_screensharing" || rfbPreflight.BindScope != "loopback" || rfbPreflight.Host != "127.0.0.1" || rfbPreflight.Port != screens.Port || rfbPreflight.Protocol != "rfb-003.889-dh-aes" {
+		t.Fatalf("unexpected loopback_rfb_preflight link: %+v", rfbPreflight)
+	}
+	preflightRequired := map[string]bool{
+		"loopback-only-dial":      false,
+		"rfb-type30-dh":           false,
+		"aes128-cbc-record-layer": false,
+		"macos-keychain-only":     false,
+	}
+	for _, control := range rfbPreflight.SecurityControls {
+		preflightRequired[control] = true
+	}
+	for req, seen := range preflightRequired {
+		if !seen {
+			t.Fatalf("loopback_rfb_preflight missing required security control %q", req)
+		}
+	}
+	mustContainFile(t, root, "internal/aquarun/preflight.go", "DefaultHeadlessRFBAddr", "DialHeadlessRFB", "ReadOffscreenKeychainPassword", "errOffscreenScreenLocked")
 	if kc, ok := storage["offscreen_vnc_keychain"]; !ok || kc.Path != "keychain:aquarun.offscreen.vnc" {
 		t.Fatalf("unexpected offscreen_vnc_keychain storage contract: %+v", kc)
 	}

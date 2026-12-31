@@ -53,6 +53,7 @@ type RunOptions struct {
 	pollInterval  time.Duration
 	probeInterval time.Duration
 	nowFn         func() time.Time
+	preflightFn   func(user string) error
 }
 
 type sshRunFunc func(user, sshKey, remoteCmd string, stdin []byte) ([]byte, error)
@@ -195,6 +196,13 @@ func RunInAquaSession(opts RunOptions) (int, error) {
 			}
 		}
 		defer func() { _ = lock.Release() }()
+	}
+	preflight := opts.preflightFn
+	if preflight == nil {
+		preflight = defaultOffscreenPreflight
+	}
+	if err := preflight(opts.User); err != nil {
+		return 1, err
 	}
 	remoteBin, err := ensureRemoteBinary(opts.User, opts.SSHKey, opts.SharedRoot, runSSH)
 	if err != nil {

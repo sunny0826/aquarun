@@ -69,6 +69,7 @@ func baseFastFailRunOptions(sharedRoot string, probe func(context.Context, strin
 		probeWorkerFn: probe,
 		pollInterval:  time.Millisecond,
 		probeInterval: 5 * time.Millisecond,
+		preflightFn:   func(string) error { return nil },
 	}
 }
 
