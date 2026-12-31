@@ -500,48 +500,48 @@ func TestRFBKeepaliveManagerLifecycleAndCircuitBreaker(t *testing.T) {
 		return currentSess, wasLocked, nil
 	}
 
-	st := mgr.EnsureUsers(context.Background(), []string{"e2e"})
-	if dialCalls != 1 || !st["e2e"].Active || st["e2e"].State != HeadlessStateActive {
-		t.Fatalf("expected initial connect, dialCalls=%d status=%+v", dialCalls, st["e2e"])
+	st := mgr.EnsureUsers(context.Background(), []string{"offscreen_probe"})
+	if dialCalls != 1 || !st["offscreen_probe"].Active || st["offscreen_probe"].State != HeadlessStateActive {
+		t.Fatalf("expected initial connect, dialCalls=%d status=%+v", dialCalls, st["offscreen_probe"])
 	}
 
-	st = mgr.EnsureUsers(context.Background(), []string{"e2e"})
-	if dialCalls != 1 || !st["e2e"].Active {
+	st = mgr.EnsureUsers(context.Background(), []string{"offscreen_probe"})
+	if dialCalls != 1 || !st["offscreen_probe"].Active {
 		t.Fatalf("expected existing alive session reuse, dialCalls=%d", dialCalls)
 	}
 
 	firstSess := currentSess
 	locked = true
-	st = mgr.EnsureUsers(context.Background(), []string{"e2e"})
-	if dialCalls != 2 || firstSess.closed.Load() != 1 || !st["e2e"].Active {
-		t.Fatalf("expected reconnect when screen locked, dialCalls=%d closed=%d status=%+v", dialCalls, firstSess.closed.Load(), st["e2e"])
+	st = mgr.EnsureUsers(context.Background(), []string{"offscreen_probe"})
+	if dialCalls != 2 || firstSess.closed.Load() != 1 || !st["offscreen_probe"].Active {
+		t.Fatalf("expected reconnect when screen locked, dialCalls=%d closed=%d status=%+v", dialCalls, firstSess.closed.Load(), st["offscreen_probe"])
 	}
 
 	currentSess.alive.Store(false)
 	dialErr = ErrRFBAuthFailed
 	for i := 1; i <= maxRFBAuthFailures; i++ {
 		now = now.Add(10 * time.Minute)
-		st = mgr.EnsureUsers(context.Background(), []string{"e2e"})
+		st = mgr.EnsureUsers(context.Background(), []string{"offscreen_probe"})
 	}
-	if st["e2e"].State != HeadlessStateAuthErr || dialCalls != 2+maxRFBAuthFailures {
-		t.Fatalf("expected auth circuit breaker after %d failures, dialCalls=%d status=%+v", maxRFBAuthFailures, dialCalls, st["e2e"])
+	if st["offscreen_probe"].State != HeadlessStateAuthErr || dialCalls != 2+maxRFBAuthFailures {
+		t.Fatalf("expected auth circuit breaker after %d failures, dialCalls=%d status=%+v", maxRFBAuthFailures, dialCalls, st["offscreen_probe"])
 	}
 	now = now.Add(1 * time.Hour)
-	st = mgr.EnsureUsers(context.Background(), []string{"e2e"})
-	if dialCalls != 2+maxRFBAuthFailures || st["e2e"].State != HeadlessStateAuthErr {
-		t.Fatalf("circuit breaker must block further auth retries, dialCalls=%d status=%+v", dialCalls, st["e2e"])
+	st = mgr.EnsureUsers(context.Background(), []string{"offscreen_probe"})
+	if dialCalls != 2+maxRFBAuthFailures || st["offscreen_probe"].State != HeadlessStateAuthErr {
+		t.Fatalf("circuit breaker must block further auth retries, dialCalls=%d status=%+v", dialCalls, st["offscreen_probe"])
 	}
 
 	mgr.ResetBackoff()
 	dialErr = nil
-	st = mgr.EnsureUsers(context.Background(), []string{"e2e"})
-	if !st["e2e"].Active {
-		t.Fatalf("expected recovery after ResetBackoff, status=%+v", st["e2e"])
+	st = mgr.EnsureUsers(context.Background(), []string{"offscreen_probe"})
+	if !st["offscreen_probe"].Active {
+		t.Fatalf("expected recovery after ResetBackoff, status=%+v", st["offscreen_probe"])
 	}
 
 	hasKey = false
 	lastSess := currentSess
-	st = mgr.EnsureUsers(context.Background(), []string{"e2e"})
+	st = mgr.EnsureUsers(context.Background(), []string{"offscreen_probe"})
 	if len(st) != 0 || lastSess.closed.Load() != 1 {
 		t.Fatalf("expected session closed when keychain deleted, len=%d closed=%d", len(st), lastSess.closed.Load())
 	}
@@ -562,7 +562,7 @@ func TestWatchdogEngineHeadlessKeepaliveAndBinaryVersion(t *testing.T) {
 	var fakeSess *fakeRFBSession
 
 	rfbMgr := NewRFBKeepaliveManager(nil)
-	rfbMgr.HasKeychainFn = func(u string) bool { return u == "e2e" }
+	rfbMgr.HasKeychainFn = func(u string) bool { return u == "offscreen_probe" }
 	rfbMgr.ReadKeychainFn = func(string) (string, error) { return "secret", nil }
 	rfbMgr.IsLockedFn = func(string) bool { return locked }
 	rfbMgr.ConnectFn = func(_ context.Context, _ RFBClientOptions) (RFBKeepaliveSession, bool, error) {
@@ -572,7 +572,7 @@ func TestWatchdogEngineHeadlessKeepaliveAndBinaryVersion(t *testing.T) {
 	}
 
 	mgr := &RunnerManager{
-		Config: Config{User: "e2e"},
+		Config: Config{User: "offscreen_probe"},
 	}
 	eng := &WatchdogEngine{
 		Manager:          mgr,
@@ -586,7 +586,7 @@ func TestWatchdogEngineHeadlessKeepaliveAndBinaryVersion(t *testing.T) {
 			return []RunnerView{{
 				ID:          "demo",
 				Mode:        RunnerModeOffscreen,
-				User:        "e2e",
+				User:        "offscreen_probe",
 				SessionType: RunnerSessionAqua,
 				State:       RunnerStatePendingAqua,
 				DirExists:   true,
@@ -609,7 +609,7 @@ func TestWatchdogEngineHeadlessKeepaliveAndBinaryVersion(t *testing.T) {
 	if st.BinaryVersion != "v0.4.2-test" {
 		t.Fatalf("expected BinaryVersion=v0.4.2-test, got %q", st.BinaryVersion)
 	}
-	if !st.HeadlessKeepalive["e2e"].Active {
+	if !st.HeadlessKeepalive["offscreen_probe"].Active {
 		t.Fatalf("expected active headless keepalive, got %+v", st.HeadlessKeepalive)
 	}
 	if started != 1 {
