@@ -64,18 +64,27 @@ const (
 	workerDeadConfirmations    = 2
 )
 
-func sshControlArgsForHome(home, user, sshKey string) []string {
+func sshControlSocketPath(home, user, sshKey string) string {
 	home = strings.TrimSpace(home)
 	user = strings.TrimSpace(user)
 	if home == "" || user == "" {
-		return nil
+		return ""
 	}
 	dir := filepath.Join(home, ".cache", "aquarun", "ssh")
 	sum := sha256.Sum256([]byte(user + "\x00" + ExpandHome(sshKey)))
 	sock := filepath.Join(dir, "cm-"+hex.EncodeToString(sum[:6])+".sock")
 	if len(sock) >= 96 {
+		return ""
+	}
+	return sock
+}
+
+func sshControlArgsForHome(home, user, sshKey string) []string {
+	sock := sshControlSocketPath(home, user, sshKey)
+	if sock == "" {
 		return nil
 	}
+	dir := filepath.Dir(sock)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil
 	}
@@ -95,22 +104,69 @@ func sshControlArgs(user, sshKey string) []string {
 	return sshControlArgsForHome(home, user, sshKey)
 }
 
+func removeSSHControlSocket(user, sshKey string) bool {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return false
+	}
+	sock := sshControlSocketPath(home, user, sshKey)
+	if sock == "" {
+		return false
+	}
+	info, err := os.Lstat(sock)
+	if err != nil || info.Mode()&os.ModeSocket == 0 {
+		return false
+	}
+	return os.Remove(sock) == nil
+}
+
+func isStaleSSHControlSocketOutput(output string) bool {
+	lower := strings.ToLower(output)
+	for _, marker := range []string{
+		"control socket connect(",
+		"mux_client_",
+		"master refused session request",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func sshRunWithRetry(ctx context.Context, run func(context.Context) ([]byte, error), dropSocket func() bool) ([]byte, error) {
+	out, err := run(ctx)
+	if err == nil || ctx.Err() != nil || !isStaleSSHControlSocketOutput(string(out)) {
+		return out, err
+	}
+	if dropSocket == nil || !dropSocket() {
+		return out, err
+	}
+	return run(ctx)
+}
+
 func sshRun(user, sshKey, remoteCmd string, stdin []byte) ([]byte, error) {
 	return sshRunContext(context.Background(), user, sshKey, remoteCmd, stdin)
 }
 
 func sshRunContext(ctx context.Context, user, sshKey, remoteCmd string, stdin []byte) ([]byte, error) {
-	base := SSHBaseArgs(user, sshKey)
-	ctrl := sshControlArgs(user, sshKey)
-	args := make([]string, 0, len(ctrl)+len(base)+1)
-	args = append(args, ctrl...)
-	args = append(args, base...)
-	args = append(args, remoteCmd)
-	cmd := exec.CommandContext(ctx, "ssh", args...)
-	if stdin != nil {
-		cmd.Stdin = bytes.NewReader(stdin)
-	}
-	return cmd.CombinedOutput()
+	return sshRunWithRetry(
+		ctx,
+		func(c context.Context) ([]byte, error) {
+			base := SSHBaseArgs(user, sshKey)
+			ctrl := sshControlArgs(user, sshKey)
+			args := make([]string, 0, len(ctrl)+len(base)+1)
+			args = append(args, ctrl...)
+			args = append(args, base...)
+			args = append(args, remoteCmd)
+			cmd := exec.CommandContext(c, "ssh", args...)
+			if stdin != nil {
+				cmd.Stdin = bytes.NewReader(stdin)
+			}
+			return cmd.CombinedOutput()
+		},
+		func() bool { return removeSSHControlSocket(user, sshKey) },
+	)
 }
 
 func ensureRemoteBinary(user, sshKey, sharedRoot string, runSSH sshRunFunc) (string, error) {
