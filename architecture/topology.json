@@ -197,6 +197,21 @@
       ]
     },
     {
+      "id": "loopback_rfb_preflight",
+      "from": "aquarun_cli",
+      "to": "macos_screensharing",
+      "protocol": "rfb-003.889-dh-aes",
+      "bind_scope": "loopback",
+      "host": "127.0.0.1",
+      "port": 5900,
+      "security_controls": [
+        "loopback-only-dial",
+        "rfb-type30-dh",
+        "aes128-cbc-record-layer",
+        "macos-keychain-only"
+      ]
+    },
+    {
       "id": "aqua_launchd_bootstrap",
       "from": "aquarun_cli",
       "to": "aquarun_exec_worker",

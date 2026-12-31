@@ -12,10 +12,8 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"os/signal"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"time"
 )
 
@@ -53,6 +51,9 @@ type RunOptions struct {
 	pollInterval  time.Duration
 	probeInterval time.Duration
 	nowFn         func() time.Time
+	preflightFn   func(user string) error
+	GUILockHeld   bool
+	PreflightDone bool
 }
 
 type sshRunFunc func(user, sshKey, remoteCmd string, stdin []byte) ([]byte, error)
@@ -173,29 +174,17 @@ func RunInAquaSession(opts RunOptions) (int, error) {
 	if nowFn == nil {
 		nowFn = time.Now
 	}
-	if !opts.NoGUILock {
-		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-		lock, lockErr := AcquireGUILock(ctx, GUILockOptions{
-			SharedRoot: opts.SharedRoot,
-			User:       opts.User,
-			UID:        opts.UID,
-			Timeout:    time.Duration(opts.Timeout) * time.Second,
-		})
-		stop()
-		if lockErr != nil {
-			switch {
-			case errors.Is(lockErr, ErrGUILockTimeout):
-				fmt.Fprintln(os.Stderr, "\n[aquarun] Timed out waiting for GUI session lock")
-				return 124, nil
-			case errors.Is(lockErr, ErrGUILockCanceled):
-				fmt.Fprintln(os.Stderr, "\n[aquarun] Interrupted while waiting for GUI session lock")
-				return 130, nil
-			default:
-				return 1, lockErr
-			}
-		}
-		defer func() { _ = lock.Release() }()
+	prep, prepRC, prepErr := prepareOffscreenRun(
+		opts.User, opts.UID, opts.SharedRoot, opts.Timeout,
+		opts.NoGUILock || opts.GUILockHeld, opts.PreflightDone, opts.preflightFn,
+	)
+	if prepErr != nil {
+		return 1, prepErr
 	}
+	if prepRC != 0 {
+		return prepRC, nil
+	}
+	defer prep.Release()
 	remoteBin, err := ensureRemoteBinary(opts.User, opts.SSHKey, opts.SharedRoot, runSSH)
 	if err != nil {
 		return 1, err

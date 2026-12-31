@@ -1,6 +1,7 @@
 package aquarun
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -418,5 +419,35 @@ func TestInstallShRejectsInvalidTags(t *testing.T) {
 	ghesStdin, _ := os.ReadFile(stdinLog)
 	if strings.Contains(string(ghesStdin), "enterprise_secret") || strings.Contains(string(ghesStdin), "Authorization:") {
 		t.Fatalf("enterprise token leaked to public api.github.com: %q", string(ghesStdin))
+	}
+}
+
+func TestAutoPrepFailureOutcome(t *testing.T) {
+	cases := []struct {
+		name       string
+		err        error
+		prepRC     int
+		fallbackFG bool
+		wantMode   string
+		wantRC     int
+	}{
+		{name: "locked without fallback", err: errOffscreenScreenLocked, prepRC: 1, wantMode: "unavailable", wantRC: DefaultUnavailableExitCode},
+		{name: "unknown lock without fallback", err: errOffscreenLockStateUnknown, prepRC: 1, wantMode: "unavailable", wantRC: DefaultUnavailableExitCode},
+		{name: "locked with fallback", err: errOffscreenScreenLocked, prepRC: 1, fallbackFG: true, wantMode: "foreground", wantRC: 0},
+		{name: "unknown lock with fallback", err: errOffscreenLockStateUnknown, prepRC: 1, fallbackFG: true, wantMode: "foreground", wantRC: 0},
+		{name: "lock timeout keeps 124", err: nil, prepRC: 124, fallbackFG: true, wantMode: "", wantRC: 124},
+		{name: "interrupt keeps 130", err: nil, prepRC: 130, wantMode: "", wantRC: 130},
+		{name: "non-preflight error keeps rc", err: errors.New("lock dir unwritable"), prepRC: 1, fallbackFG: true, wantMode: "", wantRC: 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mode, rc, reason := autoPrepFailureOutcome(tc.err, tc.prepRC, tc.fallbackFG, DefaultUnavailableExitCode)
+			if mode != tc.wantMode || rc != tc.wantRC {
+				t.Fatalf("got mode=%q rc=%d, want mode=%q rc=%d", mode, rc, tc.wantMode, tc.wantRC)
+			}
+			if tc.wantMode != "" && tc.err != nil && !strings.Contains(reason, tc.err.Error()) {
+				t.Fatalf("expected reason to include %q, got %q", tc.err.Error(), reason)
+			}
+		})
 	}
 }
