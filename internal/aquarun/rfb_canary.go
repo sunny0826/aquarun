@@ -5,12 +5,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"strings"
 	"time"
 )
 
-const defaultRFBCanaryTimeout = 5 * time.Second
+const (
+	defaultRFBCanaryTimeout = 5 * time.Second
+	expectedAppleRFBBanner  = "RFB 003.889"
+)
 
 type RFBCanaryResult struct {
 	Banner          string
@@ -55,8 +59,8 @@ func ProbeRFBProtocolCanary(ctx context.Context, addr string) (RFBCanaryResult, 
 		return RFBCanaryResult{}, fmt.Errorf("read RFB canary banner: %w", err)
 	}
 	bannerText := strings.TrimRight(string(banner[:]), "\r\n")
-	if !strings.HasPrefix(bannerText, "RFB ") {
-		return RFBCanaryResult{}, fmt.Errorf("unexpected RFB canary banner %q", bannerText)
+	if bannerText != expectedAppleRFBBanner {
+		return RFBCanaryResult{}, fmt.Errorf("unexpected RFB canary banner %q (want %q)", bannerText, expectedAppleRFBBanner)
 	}
 	if _, err := conn.Write([]byte("RFB 003.889\n")); err != nil {
 		return RFBCanaryResult{}, fmt.Errorf("write RFB canary version: %w", err)
@@ -94,6 +98,9 @@ func ProbeRFBProtocolCanary(ctx context.Context, addr string) (RFBCanaryResult, 
 	if err != nil {
 		return res, fmt.Errorf("read RFB canary DH generator: %w", err)
 	}
+	if gen < 2 {
+		return res, fmt.Errorf("invalid RFB canary DH generator %d", gen)
+	}
 	keyLen, err := rfbReadU16(conn)
 	if err != nil {
 		return res, fmt.Errorf("read RFB canary DH key length: %w", err)
@@ -104,6 +111,16 @@ func ProbeRFBProtocolCanary(ctx context.Context, addr string) (RFBCanaryResult, 
 	dhPayload := make([]byte, int(keyLen)*2)
 	if _, err := io.ReadFull(conn, dhPayload); err != nil {
 		return res, fmt.Errorf("read RFB canary DH challenge: %w", err)
+	}
+	prime := new(big.Int).SetBytes(dhPayload[:keyLen])
+	serverPub := new(big.Int).SetBytes(dhPayload[keyLen:])
+	maxPriv := new(big.Int).Sub(prime, big.NewInt(3))
+	if maxPriv.Sign() <= 0 {
+		return res, errors.New("invalid RFB canary DH prime")
+	}
+	maxPub := new(big.Int).Sub(prime, big.NewInt(1))
+	if serverPub.Cmp(big.NewInt(1)) <= 0 || serverPub.Cmp(maxPub) >= 0 {
+		return res, errors.New("invalid RFB canary DH server public key")
 	}
 	res.DHGenerator = gen
 	res.DHKeyBytes = keyLen

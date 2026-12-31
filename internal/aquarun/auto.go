@@ -195,6 +195,14 @@ func RunAuto(argv []string) int {
 		fmt.Fprintf(os.Stderr, "[aquarun] ERROR: %v\n", memErr)
 		return 2
 	}
+	if _, err := sanitizeWorkspaceRelPaths(preserveFlags); err != nil {
+		fmt.Fprintf(os.Stderr, "[aquarun] ERROR: invalid --preserve-path: %v\n", err)
+		return 2
+	}
+	if _, err := sanitizeWorkspaceRelPaths(syncBackFlags); err != nil {
+		fmt.Fprintf(os.Stderr, "[aquarun] ERROR: invalid --sync-back: %v\n", err)
+		return 2
+	}
 
 	envUser := strings.TrimSpace(os.Getenv("AQUARUN_USER"))
 	configured := HasExplicitConfig(cfgPath, envUser, *flagUser)
@@ -212,6 +220,11 @@ func RunAuto(argv []string) int {
 	)
 	for _, w := range warnings {
 		fmt.Fprintf(os.Stderr, "[aquarun] WARN: %s\n", w)
+	}
+	if decision.Mode == "foreground" && runtime.GOOS == "darwin" && configured {
+		if err := CheckMemoryAdmission(memoryAdmission, readMemoryPressureFn); err != nil {
+			decision = AutoDecision{Mode: "unavailable", Reason: firstLine(err.Error())}
+		}
 	}
 	writeGitHubOutputMode(decision.Mode)
 

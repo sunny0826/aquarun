@@ -228,6 +228,14 @@ func RunInAquaSession(opts RunOptions) (int, error) {
 	if nowFn == nil {
 		nowFn = time.Now
 	}
+	preservePaths, err := sanitizeWorkspaceRelPaths(opts.PreservePaths)
+	if err != nil {
+		return 1, fmt.Errorf("invalid preserve path: %w", err)
+	}
+	syncBackPaths, err := sanitizeWorkspaceRelPaths(opts.SyncBackPaths)
+	if err != nil {
+		return 1, fmt.Errorf("invalid sync-back path: %w", err)
+	}
 	prep, prepRC, prepErr := prepareOffscreenRunWithAdmission(
 		opts.User, opts.UID, opts.SharedRoot, opts.Timeout, opts.MemoryAdmission,
 		opts.NoGUILock || opts.GUILockHeld, opts.PreflightDone, opts.preflightFn,
@@ -258,8 +266,8 @@ func RunInAquaSession(opts RunOptions) (int, error) {
 		Env:           opts.EnvVars,
 		CallerUser:    CurrentUsername(),
 		UseMise:       opts.UseMise,
-		PreservePaths: cleanRelPaths(opts.PreservePaths),
-		SyncBackPaths: cleanRelPaths(opts.SyncBackPaths),
+		PreservePaths: preservePaths,
+		SyncBackPaths: syncBackPaths,
 		ExtraPaths:    cleanExtraPaths(opts.ExtraPaths),
 		ExitFile:      exitFile,
 	}
@@ -328,10 +336,11 @@ func ExecJobFile(path, fallbackExitFile string) int {
 			acl := fmt.Sprintf("user:%s allow read,write,execute,delete,append,file_inherit,directory_inherit", spec.CallerUser)
 			aclPaths := cleanRelPaths(append(append([]string{}, spec.PreservePaths...), spec.SyncBackPaths...))
 			for _, rel := range aclPaths {
-				target := filepath.Join(spec.WorkspaceRoot, rel)
-				if _, err := os.Stat(target); err == nil {
-					_ = exec.Command("chmod", "-R", "+a", acl, target).Run()
+				target, err := safeWorkspaceSubpath(spec.WorkspaceRoot, rel)
+				if err != nil {
+					continue
 				}
+				_ = exec.Command("chmod", "-R", "+a", acl, target).Run()
 			}
 		}
 		if exitFile != "" {

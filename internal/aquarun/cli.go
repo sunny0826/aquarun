@@ -235,8 +235,16 @@ func runCommand(argv []string, prep *offscreenPrep) int {
 	}
 	defer prep.Release()
 
-	preservePaths := cleanRelPaths(append(append([]string{}, cfg.PreservePaths...), preserveFlags...))
-	syncBackPaths := cleanRelPaths(syncBackFlags)
+	preservePaths, preserveErr := sanitizeWorkspaceRelPaths(append(append([]string{}, cfg.PreservePaths...), preserveFlags...))
+	if preserveErr != nil {
+		fmt.Fprintf(os.Stderr, "[aquarun] ERROR: invalid --preserve-path: %v\n", preserveErr)
+		return 2
+	}
+	syncBackPaths, syncBackErr := sanitizeWorkspaceRelPaths(syncBackFlags)
+	if syncBackErr != nil {
+		fmt.Fprintf(os.Stderr, "[aquarun] ERROR: invalid --sync-back: %v\n", syncBackErr)
+		return 2
+	}
 	excludes := append(append([]string{}, cfg.Excludes...), excludeFlags...)
 	extraPaths := cleanExtraPaths(append(append([]string{}, cfg.ExtraPaths...), extraPathFlags...))
 
