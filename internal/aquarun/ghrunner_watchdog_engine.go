@@ -536,9 +536,33 @@ func (e *WatchdogEngine) Shutdown() {
 	e.saveState()
 }
 
+func (e *WatchdogEngine) publishStartupState() {
+	intervalSec := int(e.Interval.Seconds())
+	if intervalSec <= 0 {
+		intervalSec = DefaultWatchdogIntervalSec
+	}
+	if e.state.Runners == nil {
+		e.state.Runners = map[string]WatchdogRunnerState{}
+	}
+	e.state.PID = os.Getpid()
+	e.state.BinaryVersion = Version
+	e.state.UpdatedAt = e.now().UTC().Format(time.RFC3339)
+	e.state.IntervalSec = intervalSec
+	e.state.KeepAwakeEnabled = e.KeepAwakeEnabled
+	e.state.AquaWatchdogEnabled = e.AquaWatchdog
+	e.state.NotifyCmd = strings.TrimSpace(e.NotifyCmd)
+	e.saveState()
+}
+
 func (e *WatchdogEngine) Run(ctx context.Context, once bool) error {
 	e.runCtx = ctx
 	e.LoadInitialState()
+	wakeCh := make(chan os.Signal, 1)
+	if !once {
+		signal.Notify(wakeCh, syscall.SIGUSR1)
+		defer signal.Stop(wakeCh)
+	}
+	e.publishStartupState()
 	e.logf("started pid=%d version=%s interval=%ds keep_awake=%t aqua_watchdog=%t", os.Getpid(), Version, int(e.Interval.Seconds()), e.KeepAwakeEnabled, e.AquaWatchdog)
 	defer func() {
 		e.logf("shutting down pid=%d", os.Getpid())
@@ -552,9 +576,6 @@ func (e *WatchdogEngine) Run(ctx context.Context, once bool) error {
 	if interval <= 0 {
 		interval = time.Duration(DefaultWatchdogIntervalSec) * time.Second
 	}
-	wakeCh := make(chan os.Signal, 1)
-	signal.Notify(wakeCh, syscall.SIGUSR1)
-	defer signal.Stop(wakeCh)
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {

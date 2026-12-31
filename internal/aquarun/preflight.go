@@ -11,7 +11,10 @@ import (
 	"time"
 )
 
-const offscreenUnlockTimeout = 30 * time.Second
+const (
+	offscreenUnlockTimeout             = 30 * time.Second
+	offscreenWatchdogUnlockPollInterval = 250 * time.Millisecond
+)
 
 var (
 	errOffscreenScreenLocked     = errors.New("offscreen desktop is locked")
@@ -19,15 +22,106 @@ var (
 )
 
 type offscreenUnlockOptions struct {
-	User         string
-	IsLocked     func(user string) (bool, error)
-	HasKeychain  func(user string) bool
-	ReadKeychain func(user string) (string, error)
-	Unlock       func(ctx context.Context, opts RFBClientOptions) (bool, error)
-	Timeout      time.Duration
+	User              string
+	IsLocked          func(user string) (bool, error)
+	HasKeychain       func(user string) bool
+	ReadKeychain      func(user string) (string, error)
+	TryWatchdogUnlock func(ctx context.Context, user string, isLocked func(string) (bool, error)) (bool, error)
+	Unlock            func(ctx context.Context, opts RFBClientOptions) (bool, error)
+	Timeout           time.Duration
+}
+
+func watchdogManagesOffscreenUser(ws *WatchdogStatus, cfg Config, user string) bool {
+	target := strings.TrimSpace(user)
+	if target == "" {
+		return false
+	}
+	if strings.TrimSpace(cfg.User) == target {
+		return true
+	}
+	for _, u := range cfg.AllOffscreenUsers() {
+		if strings.TrimSpace(u.User) == target {
+			return true
+		}
+	}
+	if ws != nil {
+		if _, ok := ws.HeadlessKeepalive[target]; ok {
+			return true
+		}
+		for _, rs := range ws.Runners {
+			if rs.Mode == RunnerModeOffscreen && strings.TrimSpace(rs.User) == target {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func tryWatchdogHeadlessUnlock(ctx context.Context, user string, isLocked func(string) (bool, error)) (bool, error) {
+	cfgPath := DefaultConfigPath()
+	cfg := LoadConfig(cfgPath)
+	mgr := &RunnerManager{ConfigPath: cfgPath, Config: cfg}
+	ws := mgr.InspectWatchdogStatus()
+	if !watchdogSupportsSIGUSR1(ws) || !watchdogManagesOffscreenUser(ws, cfg, user) {
+		return false, nil
+	}
+	attemptStartedAt := time.Now().UTC()
+	if err := signalRunningWatchdogWake(ws.PID); err != nil {
+		return false, nil
+	}
+	return waitForWatchdogHeadlessUnlock(ctx, user, attemptStartedAt, isLocked, readHeadlessFailureSince, offscreenWatchdogUnlockPollInterval)
+}
+
+func waitForWatchdogHeadlessUnlock(
+	ctx context.Context,
+	user string,
+	attemptStartedAt time.Time,
+	isLocked func(string) (bool, error),
+	readFailure func(user string, since time.Time) (HeadlessKeepaliveStatus, bool),
+	pollInterval time.Duration,
+) (bool, error) {
+	if pollInterval <= 0 {
+		pollInterval = offscreenWatchdogUnlockPollInterval
+	}
+	for {
+		locked, err := isLocked(user)
+		if err != nil {
+			return true, fmt.Errorf("%w for user %q while waiting for watchdog headless unlock: %v", errOffscreenLockStateUnknown, user, err)
+		}
+		if !locked {
+			return true, nil
+		}
+		if readFailure != nil {
+			if hs, failed := readFailure(user, attemptStartedAt); failed {
+				if hs.State == HeadlessStateAuthErr || isDefinitiveHeadlessAuthError(hs.LastError) {
+					return true, fmt.Errorf("%w for user %q and headless unlock failed: %s; re-run 'aquarun connect --save-keychain' or unlock with 'aquarun connect'", errOffscreenScreenLocked, user, hs.LastError)
+				}
+				return false, nil
+			}
+		}
+		t := time.NewTimer(pollInterval)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return true, fmt.Errorf("%w for user %q and headless unlock timed out waiting for watchdog; check 'aquarun status' or unlock with 'aquarun connect'", errOffscreenScreenLocked, user)
+		case <-t.C:
+		}
+	}
 }
 
 func unlockOffscreenHeadless(ctx context.Context, opts RFBClientOptions) (bool, error) {
+	unlockLock, err := AcquireRFBUnlockLock(ctx, opts.User)
+	if err != nil {
+		return false, err
+	}
+	defer unlockLock.Release()
+	if opts.IsLockedFn != nil {
+		if !opts.IsLockedFn(opts.User) {
+			return false, nil
+		}
+	} else if locked, lockErr := offscreenLockState(opts.User); lockErr == nil && !locked {
+		return false, nil
+	}
 	client, err := DialHeadlessRFB(ctx, opts)
 	if err != nil {
 		return false, err
@@ -38,12 +132,13 @@ func unlockOffscreenHeadless(ctx context.Context, opts RFBClientOptions) (bool, 
 
 func defaultOffscreenPreflight(user string) error {
 	return ensureOffscreenUnlocked(offscreenUnlockOptions{
-		User:         user,
-		IsLocked:     offscreenLockState,
-		HasKeychain:  HasOffscreenKeychainPassword,
-		ReadKeychain: ReadOffscreenKeychainPassword,
-		Unlock:       unlockOffscreenHeadless,
-		Timeout:      offscreenUnlockTimeout,
+		User:              user,
+		IsLocked:          offscreenLockState,
+		HasKeychain:       HasOffscreenKeychainPassword,
+		ReadKeychain:      ReadOffscreenKeychainPassword,
+		TryWatchdogUnlock: tryWatchdogHeadlessUnlock,
+		Unlock:            unlockOffscreenHeadless,
+		Timeout:           offscreenUnlockTimeout,
 	})
 }
 
@@ -66,16 +161,22 @@ func ensureOffscreenUnlocked(opts offscreenUnlockOptions) error {
 	if opts.HasKeychain == nil || !opts.HasKeychain(user) {
 		return fmt.Errorf("%w for user %q and no headless credentials are stored; run 'aquarun connect --save-keychain' or unlock with 'aquarun connect'", errOffscreenScreenLocked, user)
 	}
-	password, err := opts.ReadKeychain(user)
-	if err != nil {
-		return fmt.Errorf("%w for user %q and stored headless credentials could not be read: %v; re-run 'aquarun connect --save-keychain'", errOffscreenScreenLocked, user, err)
-	}
 	timeout := opts.Timeout
 	if timeout <= 0 {
 		timeout = offscreenUnlockTimeout
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
+	if opts.TryWatchdogUnlock != nil {
+		handled, wErr := opts.TryWatchdogUnlock(ctx, user, opts.IsLocked)
+		if handled {
+			return wErr
+		}
+	}
+	password, err := opts.ReadKeychain(user)
+	if err != nil {
+		return fmt.Errorf("%w for user %q and stored headless credentials could not be read: %v; re-run 'aquarun connect --save-keychain'", errOffscreenScreenLocked, user, err)
+	}
 	if _, err := opts.Unlock(ctx, RFBClientOptions{
 		Addr:     DefaultHeadlessRFBAddr,
 		User:     user,

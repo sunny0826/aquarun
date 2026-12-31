@@ -193,7 +193,8 @@
         "rfb-type30-dh",
         "aes128-cbc-record-layer",
         "macos-keychain-only",
-        "auth-failure-circuit-breaker"
+        "auth-failure-circuit-breaker",
+        "per-user-rfb-unlock-flock"
       ]
     },
     {
@@ -208,7 +209,8 @@
         "loopback-only-dial",
         "rfb-type30-dh",
         "aes128-cbc-record-layer",
-        "macos-keychain-only"
+        "macos-keychain-only",
+        "per-user-rfb-unlock-flock"
       ]
     },
     {
@@ -352,6 +354,15 @@
       "zone": "shared_apfs",
       "path": "/Users/Shared/aquarun/locks/gui-<uid>.lock",
       "fallback_path": "/tmp/aquarun-gui-<uid>.lock",
+      "forbid_tmpdir": true,
+      "format": "json"
+    },
+    {
+      "id": "rfb_unlock_lock",
+      "zone": "host_desktop",
+      "path": "~/.local/share/aquarun/locks/rfb-unlock-<user>.lock",
+      "perm": "0600",
+      "dir_perm": "0700",
       "forbid_tmpdir": true,
       "format": "json"
     },

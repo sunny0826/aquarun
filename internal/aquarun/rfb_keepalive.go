@@ -53,6 +53,7 @@ type RFBKeepaliveManager struct {
 	ReadKeychainFn func(user string) (string, error)
 	IsLockedFn     func(user string) bool
 	ConnectFn      func(ctx context.Context, opts RFBClientOptions) (RFBKeepaliveSession, bool, error)
+	UnlockLockFn   func(ctx context.Context, user string) (*RFBUnlockLock, error)
 	NowFn          func() time.Time
 	Logf           func(format string, args ...any)
 }
@@ -93,10 +94,22 @@ func (m *RFBKeepaliveManager) isLocked(user string) bool {
 	return isUserLockedInIoreg(user)
 }
 
+func (m *RFBKeepaliveManager) acquireUnlockLock(ctx context.Context, user string) (*RFBUnlockLock, error) {
+	if m.UnlockLockFn != nil {
+		return m.UnlockLockFn(ctx, user)
+	}
+	return AcquireRFBUnlockLock(ctx, user)
+}
+
 func (m *RFBKeepaliveManager) connect(ctx context.Context, opts RFBClientOptions) (RFBKeepaliveSession, bool, error) {
 	if m.ConnectFn != nil {
 		return m.ConnectFn(ctx, opts)
 	}
+	unlockLock, err := m.acquireUnlockLock(ctx, opts.User)
+	if err != nil {
+		return nil, false, err
+	}
+	defer unlockLock.Release()
 	client, err := DialHeadlessRFB(ctx, opts)
 	if err != nil {
 		return nil, false, err

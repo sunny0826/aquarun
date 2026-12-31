@@ -29,8 +29,13 @@ const (
 	defaultRFBUnlockWait         = 8 * time.Second
 	rfbDisarmIntervalUS          = uint32(0xffffffff)
 	rfbArmIntervalUS             = uint32(1000000)
+	rfbKeysymBackSpace           = uint32(0xff08)
 	rfbKeysymShiftL              = uint32(0xffe1)
+	rfbKeysymCommandL            = uint32(0xffeb)
 	rfbKeysymReturn              = uint32(0xff0d)
+	rfbMacKeyCodeANSI_A          = uint16(0x00)
+	rfbMacKeyCodeBackSpace       = uint16(0x33)
+	rfbMacKeyCodeCommandL        = uint16(0x37)
 	rfbMacKeyCodeShiftL          = uint16(0x38)
 	rfbMacKeyCodeReturn          = uint16(0x24)
 	rfbAppleKeyboardType         = uint16(0x005b)
@@ -803,6 +808,30 @@ func (c *RFBClient) tapKey(ctx context.Context, keysym uint32, keyCode uint16, u
 	return sleepWithContext(ctx, delay)
 }
 
+func (c *RFBClient) clearPasswordField(ctx context.Context, delay time.Duration) error {
+	if err := c.sendEncryptedKey(rfbKeysymCommandL, rfbMacKeyCodeCommandL, true, true); err != nil {
+		return err
+	}
+	if err := sleepWithContext(ctx, delay); err != nil {
+		_ = c.sendEncryptedKey(rfbKeysymCommandL, rfbMacKeyCodeCommandL, true, false)
+		return err
+	}
+	if err := c.tapKey(ctx, rfbRuneToKeysym('a'), rfbMacKeyCodeANSI_A, true, delay); err != nil {
+		_ = c.sendEncryptedKey(rfbKeysymCommandL, rfbMacKeyCodeCommandL, true, false)
+		return err
+	}
+	if err := c.sendEncryptedKey(rfbKeysymCommandL, rfbMacKeyCodeCommandL, true, false); err != nil {
+		return err
+	}
+	if err := sleepWithContext(ctx, delay); err != nil {
+		return err
+	}
+	if err := c.tapKey(ctx, rfbKeysymBackSpace, rfbMacKeyCodeBackSpace, true, delay); err != nil {
+		return err
+	}
+	return sleepWithContext(ctx, delay*2)
+}
+
 func (c *RFBClient) DisarmUpdates() error {
 	return c.sendMessage(rfbBuildAutoFramebufferUpdate(rfbDisarmIntervalUS, 0, 0, 0, 0))
 }
@@ -876,6 +905,10 @@ func (c *RFBClient) UnlockIfLocked(ctx context.Context, opts RFBClientOptions) (
 	if !isLocked(opts.User) {
 		_ = c.DisarmUpdates()
 		return false, nil
+	}
+
+	if err := c.clearPasswordField(ctx, keyDelay); err != nil {
+		return false, err
 	}
 
 	for _, r := range opts.Password {
