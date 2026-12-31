@@ -323,6 +323,13 @@ func signalRunningWatchdogWake(pid int) error {
 	return syscall.Kill(pid, syscall.SIGUSR1)
 }
 
+func signalRunningWatchdogSoftWake(pid int) error {
+	if pid <= 0 {
+		return errors.New("invalid watchdog pid")
+	}
+	return syscall.Kill(pid, syscall.SIGUSR2)
+}
+
 func watchdogSupportsSIGUSR1(ws *WatchdogStatus) bool {
 	if ws == nil || !ws.Running || ws.PID <= 0 || !ws.AquaWatchdogEnabled {
 		return false

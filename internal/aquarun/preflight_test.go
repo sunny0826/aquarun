@@ -341,3 +341,179 @@ func TestRunInAquaSessionRunsPreflightBeforeWorker(t *testing.T) {
 		t.Fatalf("expected preflight to run once, got %d", preflightCalls)
 	}
 }
+
+func TestEnsureOffscreenUnlockedDelegatesToWatchdogWithoutDirectDial(t *testing.T) {
+	readKeychainCalled := false
+	directUnlockCalled := false
+	err := ensureOffscreenUnlocked(offscreenUnlockOptions{
+		User:        "offscreen",
+		IsLocked:    func(string) (bool, error) { return true, nil },
+		HasKeychain: func(string) bool { return true },
+		ReadKeychain: func(string) (string, error) {
+			readKeychainCalled = true
+			return "s3cret", nil
+		},
+		TryWatchdogUnlock: func(context.Context, string, func(string) (bool, error)) (bool, error) {
+			return true, nil
+		},
+		Unlock: func(context.Context, RFBClientOptions) (bool, error) {
+			directUnlockCalled = true
+			return true, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("expected nil error when watchdog handles unlock, got %v", err)
+	}
+	if readKeychainCalled || directUnlockCalled {
+		t.Fatalf("expected no direct keychain/dial when watchdog handled unlock (read=%t direct=%t)", readKeychainCalled, directUnlockCalled)
+	}
+}
+
+func TestEnsureOffscreenUnlockedWatchdogDefinitiveAuthErrorFailsFast(t *testing.T) {
+	directUnlockCalled := false
+	err := ensureOffscreenUnlocked(offscreenUnlockOptions{
+		User:        "offscreen",
+		IsLocked:    func(string) (bool, error) { return true, nil },
+		HasKeychain: func(string) bool { return true },
+		TryWatchdogUnlock: func(context.Context, string, func(string) (bool, error)) (bool, error) {
+			return true, errOffscreenScreenLocked
+		},
+		Unlock: func(context.Context, RFBClientOptions) (bool, error) {
+			directUnlockCalled = true
+			return true, nil
+		},
+	})
+	if !errors.Is(err, errOffscreenScreenLocked) {
+		t.Fatalf("expected errOffscreenScreenLocked, got %v", err)
+	}
+	if directUnlockCalled {
+		t.Fatal("expected no direct dial after definitive watchdog auth error")
+	}
+}
+
+func TestEnsureOffscreenUnlockedWatchdogFallbackUsesDirectUnlock(t *testing.T) {
+	locked := true
+	directUnlockCalled := false
+	err := ensureOffscreenUnlocked(offscreenUnlockOptions{
+		User:         "offscreen",
+		IsLocked:     func(string) (bool, error) { return locked, nil },
+		HasKeychain:  func(string) bool { return true },
+		ReadKeychain: func(string) (string, error) { return "s3cret", nil },
+		TryWatchdogUnlock: func(context.Context, string, func(string) (bool, error)) (bool, error) {
+			return false, nil
+		},
+		Unlock: func(context.Context, RFBClientOptions) (bool, error) {
+			directUnlockCalled = true
+			locked = false
+			return true, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("unexpected error on fallback direct unlock: %v", err)
+	}
+	if !directUnlockCalled {
+		t.Fatal("expected direct unlock fallback when watchdog did not handle unlock")
+	}
+}
+
+func TestWaitForWatchdogHeadlessUnlockBehavior(t *testing.T) {
+	now := time.Now().UTC()
+
+	t.Run("succeeds_when_session_unlocks", func(t *testing.T) {
+		checks := 0
+		handled, err := waitForWatchdogHeadlessUnlock(
+			context.Background(),
+			"e2e",
+			now,
+			func(string) (bool, error) {
+				checks++
+				return checks < 2, nil
+			},
+			func(string, time.Time) (HeadlessKeepaliveStatus, bool) {
+				return HeadlessKeepaliveStatus{}, false
+			},
+			time.Millisecond,
+		)
+		if !handled || err != nil {
+			t.Fatalf("expected handled=true err=nil, got handled=%t err=%v", handled, err)
+		}
+	})
+
+	t.Run("fails_fast_on_definitive_auth_error", func(t *testing.T) {
+		handled, err := waitForWatchdogHeadlessUnlock(
+			context.Background(),
+			"e2e",
+			now,
+			func(string) (bool, error) { return true, nil },
+			func(string, time.Time) (HeadlessKeepaliveStatus, bool) {
+				return HeadlessKeepaliveStatus{
+					State:     HeadlessStateError,
+					LastError: "RFB authentication or unlock failed: SecurityResult=1",
+				}, true
+			},
+			time.Millisecond,
+		)
+		if !handled || !errors.Is(err, errOffscreenScreenLocked) {
+			t.Fatalf("expected handled definitive auth failure, got handled=%t err=%v", handled, err)
+		}
+	})
+
+	t.Run("falls_back_on_transient_watchdog_error", func(t *testing.T) {
+		handled, err := waitForWatchdogHeadlessUnlock(
+			context.Background(),
+			"e2e",
+			now,
+			func(string) (bool, error) { return true, nil },
+			func(string, time.Time) (HeadlessKeepaliveStatus, bool) {
+				return HeadlessKeepaliveStatus{
+					State:     HeadlessStateError,
+					LastError: "dial loopback RFB 127.0.0.1:5900: i/o timeout",
+				}, true
+			},
+			time.Millisecond,
+		)
+		if handled || err != nil {
+			t.Fatalf("expected handled=false err=nil for transient fallback, got handled=%t err=%v", handled, err)
+		}
+	})
+
+	t.Run("fails_closed_when_lock_state_unknown", func(t *testing.T) {
+		handled, err := waitForWatchdogHeadlessUnlock(
+			context.Background(),
+			"e2e",
+			now,
+			func(string) (bool, error) { return false, errors.New("ioreg failed") },
+			nil,
+			time.Millisecond,
+		)
+		if !handled || !errors.Is(err, errOffscreenLockStateUnknown) {
+			t.Fatalf("expected errOffscreenLockStateUnknown, got handled=%t err=%v", handled, err)
+		}
+	})
+
+	t.Run("watchdog_user_matching", func(t *testing.T) {
+		ws := &WatchdogStatus{
+			HeadlessUsers: []string{"offscreen_a", "offscreen_b"},
+			HeadlessKeepalive: map[string]HeadlessKeepaliveStatus{
+				"offscreen_c": {Active: true, State: HeadlessStateActive},
+			},
+			Runners: map[string]WatchdogRunnerState{
+				"offscreen:offscreen_d:demo": {Mode: RunnerModeOffscreen, User: "offscreen_d"},
+			},
+		}
+		for _, u := range []string{"offscreen_a", "offscreen_b", "offscreen_c", "offscreen_d"} {
+			if !watchdogManagesOffscreenUser(ws, u) {
+				t.Fatalf("expected user %q to be managed by watchdog", u)
+			}
+		}
+		if watchdogManagesOffscreenUser(ws, "other") {
+			t.Fatal("expected unmanaged user to return false")
+		}
+		if watchdogManagesOffscreenUser(ws, "") {
+			t.Fatal("expected empty user to return false")
+		}
+		if watchdogManagesOffscreenUser(nil, "offscreen_a") {
+			t.Fatal("expected nil status to return false")
+		}
+	})
+}

@@ -35,10 +35,13 @@ type mockRFBServer struct {
 	gotDisarm      atomic.Bool
 	gotClick       atomic.Bool
 	gotReturn      atomic.Bool
+	gotClearField  atomic.Bool
+	dialCount      atomic.Int32
 	mu             sync.Mutex
 	clickX         uint16
 	clickY         uint16
 	typedRunes     []rune
+	selectedAll    bool
 	serverErr      error
 	wg             sync.WaitGroup
 }
@@ -113,6 +116,7 @@ func decryptARDBlock(wrapKey [16]byte, enc []byte) (string, string, error) {
 }
 
 func (s *mockRFBServer) handleConn(conn net.Conn) error {
+	s.dialCount.Add(1)
 	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
 	if _, err := conn.Write([]byte("RFB 003.889\n")); err != nil {
 		return err
@@ -337,6 +341,7 @@ func (s *mockRFBServer) handleConn(conn net.Conn) error {
 	}
 	decMode := cipher.NewCBCDecrypter(recBlk, recIV[:])
 	var seq uint32
+	cmdDown := false
 
 	for {
 		ctLen, err := rfbReadU16(conn)
@@ -400,22 +405,44 @@ func (s *mockRFBServer) handleConn(conn net.Conn) error {
 			} else if dec[0] == 0xff {
 				down := dec[1] == 1
 				keysym := binary.BigEndian.Uint32(dec[2:6])
-				if down {
+				if keysym == rfbKeysymCommandL {
+					cmdDown = down
+				} else if down {
 					if keysym == rfbKeysymReturn {
 						s.gotReturn.Store(true)
 						s.mu.Lock()
 						typed := string(s.typedRunes)
+						s.selectedAll = false
 						s.mu.Unlock()
 						if typed == s.wantPass {
 							s.locked.Store(false)
 						}
+					} else if cmdDown && (keysym == 'a' || keysym == 'A') {
+						s.mu.Lock()
+						s.selectedAll = true
+						s.mu.Unlock()
+					} else if keysym == rfbKeysymBackSpace {
+						s.mu.Lock()
+						if s.selectedAll {
+							s.typedRunes = nil
+							s.selectedAll = false
+							s.gotClearField.Store(true)
+						} else if len(s.typedRunes) > 0 {
+							s.typedRunes = s.typedRunes[:len(s.typedRunes)-1]
+						}
+						s.mu.Unlock()
 					} else if keysym != rfbKeysymShiftL {
 						r := rune(keysym)
 						if keysym >= 0x01000000 {
 							r = rune(keysym & 0x00ffffff)
 						}
 						s.mu.Lock()
-						s.typedRunes = append(s.typedRunes, r)
+						if s.selectedAll {
+							s.typedRunes = []rune{r}
+							s.selectedAll = false
+						} else {
+							s.typedRunes = append(s.typedRunes, r)
+						}
 						s.mu.Unlock()
 					}
 				}
