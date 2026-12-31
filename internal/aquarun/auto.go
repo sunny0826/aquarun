@@ -126,6 +126,9 @@ func writeGitHubOutputMode(mode string) {
 }
 
 func autoPrepFailureOutcome(prepErr error, prepRC int, fallbackFG bool, unavailableExit int) (string, int, string) {
+	if prepErr != nil && errors.Is(prepErr, ErrMemoryPressureAdmission) {
+		return "unavailable", unavailableExit, firstLine(prepErr.Error())
+	}
 	if prepErr != nil && isOffscreenPreflightError(prepErr) {
 		detail := firstLine(prepErr.Error())
 		if fallbackFG {
@@ -151,6 +154,7 @@ func RunAuto(argv []string) int {
 		flagSSHKey          = fs.String("ssh-key", envOr("AQUARUN_SSH_KEY", cfg.SSHKey), "SSH private key path")
 		flagSharedRoot      = fs.String("shared-root", envOr("AQUARUN_SHARED_ROOT", cfg.SharedRoot), "Shared APFS root directory")
 		flagTimeout         = fs.Int("timeout", envIntOr("AQUARUN_TIMEOUT", cfg.Timeout), "Execution timeout in seconds")
+		flagMemoryAdmission = fs.String("memory-admission", envOr("AQUARUN_MEMORY_ADMISSION", cfg.MemoryAdmission), "Host memory pressure admission policy (critical, warn, off)")
 		flagUnavailableExit = fs.Int("unavailable-exit", DefaultUnavailableExitCode, "Exit code when offscreen session is configured but offline")
 		flagFallbackFG      = fs.Bool("fallback-foreground", false, "Allow running in foreground when offscreen session is offline")
 		flagNoSync          = fs.Bool("no-sync", false, "Skip workspace rsync and run inside /tmp")
@@ -186,6 +190,20 @@ func RunAuto(argv []string) int {
 		return 2
 	}
 
+	memoryAdmission, memErr := NormalizeMemoryAdmission(*flagMemoryAdmission)
+	if memErr != nil {
+		fmt.Fprintf(os.Stderr, "[aquarun] ERROR: %v\n", memErr)
+		return 2
+	}
+	if _, err := sanitizeWorkspaceRelPaths(preserveFlags); err != nil {
+		fmt.Fprintf(os.Stderr, "[aquarun] ERROR: invalid --preserve-path: %v\n", err)
+		return 2
+	}
+	if _, err := sanitizeWorkspaceRelPaths(syncBackFlags); err != nil {
+		fmt.Fprintf(os.Stderr, "[aquarun] ERROR: invalid --sync-back: %v\n", err)
+		return 2
+	}
+
 	envUser := strings.TrimSpace(os.Getenv("AQUARUN_USER"))
 	configured := HasExplicitConfig(cfgPath, envUser, *flagUser)
 	effectiveUser := strings.TrimSpace(*flagUser)
@@ -202,6 +220,11 @@ func RunAuto(argv []string) int {
 	)
 	for _, w := range warnings {
 		fmt.Fprintf(os.Stderr, "[aquarun] WARN: %s\n", w)
+	}
+	if decision.Mode == "foreground" && runtime.GOOS == "darwin" && configured {
+		if err := CheckMemoryAdmission(memoryAdmission, readMemoryPressureFn); err != nil {
+			decision = AutoDecision{Mode: "unavailable", Reason: firstLine(err.Error())}
+		}
 	}
 	writeGitHubOutputMode(decision.Mode)
 
@@ -237,7 +260,7 @@ func RunAuto(argv []string) int {
 		fmt.Fprintf(os.Stderr, "[aquarun] mode=unavailable (%s); refusing to hijack primary desktop (exit %d)\n", decision.Reason, *flagUnavailableExit)
 		return *flagUnavailableExit
 	default:
-		prep, prepRC, prepErr := prepareOffscreenRun(effectiveUser, decision.UID, ExpandHome(*flagSharedRoot), *flagTimeout, *flagNoGUILock, false, nil)
+		prep, prepRC, prepErr := prepareOffscreenRunWithAdmission(effectiveUser, decision.UID, ExpandHome(*flagSharedRoot), *flagTimeout, memoryAdmission, *flagNoGUILock, false, nil)
 		if prepErr != nil || prepRC != 0 {
 			mode, rc, reason := autoPrepFailureOutcome(prepErr, prepRC, *flagFallbackFG, *flagUnavailableExit)
 			switch mode {
@@ -260,6 +283,7 @@ func RunAuto(argv []string) int {
 			"--user", effectiveUser,
 			"--shared-root", ExpandHome(*flagSharedRoot),
 			"--timeout", fmt.Sprintf("%d", *flagTimeout),
+			"--memory-admission", memoryAdmission,
 		}
 		if sshKey != "" {
 			forward = append(forward, "--ssh-key", sshKey)

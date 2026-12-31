@@ -2,8 +2,11 @@ package aquarun
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"sort"
 	"strings"
@@ -15,6 +18,7 @@ const (
 	maxRFBAuthFailures   = 3
 	rfbInitialBackoff    = 30 * time.Second
 	rfbMaxBackoff        = 5 * time.Minute
+	rfbBackoffJitterPct  = 20
 	HeadlessStateActive  = "connected"
 	HeadlessStateBackoff = "backoff"
 	HeadlessStateAuthErr = "auth_failed"
@@ -54,6 +58,7 @@ type RFBKeepaliveManager struct {
 	IsLockedFn     func(user string) bool
 	ConnectFn      func(ctx context.Context, opts RFBClientOptions) (RFBKeepaliveSession, bool, error)
 	UnlockLockFn   func(ctx context.Context, user string) (*RFBUnlockLock, error)
+	JitterFn       func() float64
 	NowFn          func() time.Time
 	Logf           func(format string, args ...any)
 }
@@ -191,6 +196,51 @@ func rfbBackoffDuration(failures int) time.Duration {
 	return d
 }
 
+func cryptoRandUnitFloat() float64 {
+	var buf [8]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return 0.5
+	}
+	v := binary.BigEndian.Uint64(buf[:]) >> 11
+	return float64(v) / float64(uint64(1)<<53)
+}
+
+func rfbJitteredBackoff(base time.Duration, unit float64) time.Duration {
+	if base <= 0 {
+		return time.Second
+	}
+	if math.IsNaN(unit) || math.IsInf(unit, 0) {
+		unit = 0.5
+	}
+	if unit < 0 {
+		unit = 0
+	}
+	if unit > 1 {
+		unit = 1
+	}
+	delta := (int64(base) * rfbBackoffJitterPct) / 100
+	if delta <= 0 {
+		return base
+	}
+	offset := int64(math.Round(unit*float64(2*delta))) - delta
+	jittered := base + time.Duration(offset)
+	if jittered < time.Second {
+		return time.Second
+	}
+	return jittered
+}
+
+func (m *RFBKeepaliveManager) nextBackoff(failures int) time.Duration {
+	base := rfbBackoffDuration(failures)
+	unit := 0.5
+	if m.JitterFn != nil {
+		unit = m.JitterFn()
+	} else {
+		unit = cryptoRandUnitFloat()
+	}
+	return rfbJitteredBackoff(base, unit)
+}
+
 func (m *RFBKeepaliveManager) EnsureUsers(ctx context.Context, users []string) map[string]HeadlessKeepaliveStatus {
 	want := map[string]bool{}
 	ordered := make([]string, 0, len(users))
@@ -303,7 +353,7 @@ func (m *RFBKeepaliveManager) EnsureUsers(ctx context.Context, users []string) m
 			cur.consecutiveFailures++
 			cur.lastError = firstLine(readErr.Error())
 			cur.lastErrorAt = now
-			cur.nextAttemptAt = now.Add(rfbBackoffDuration(cur.consecutiveFailures))
+			cur.nextAttemptAt = now.Add(m.nextBackoff(cur.consecutiveFailures))
 			statuses[user] = HeadlessKeepaliveStatus{
 				Active:              false,
 				State:               HeadlessStateError,
@@ -340,7 +390,7 @@ func (m *RFBKeepaliveManager) EnsureUsers(ctx context.Context, users []string) m
 					state = HeadlessStateAuthErr
 				}
 			}
-			cur.nextAttemptAt = doneNow.Add(rfbBackoffDuration(cur.consecutiveFailures))
+			cur.nextAttemptAt = doneNow.Add(m.nextBackoff(cur.consecutiveFailures))
 			statuses[user] = HeadlessKeepaliveStatus{
 				Active:              false,
 				State:               state,

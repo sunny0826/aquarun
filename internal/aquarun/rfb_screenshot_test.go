@@ -366,6 +366,12 @@ func TestRunScreenshotCLIContracts(t *testing.T) {
 	}
 
 	outFile := filepath.Join(t.TempDir(), "nested", "shot.png")
+	if err := os.MkdirAll(filepath.Dir(outFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(outFile, []byte("old-private"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	rc, out, _ = captureStdoutStderr(t, func() int { return RunScreenshot([]string{"--user", "e2e", "--display", "main", "--json", outFile}) })
 	if rc != 0 {
 		t.Fatalf("expected exit 0, got rc=%d out=%q", rc, out)
@@ -377,15 +383,110 @@ func TestRunScreenshotCLIContracts(t *testing.T) {
 	if !rec.OK || rec.Width != 4 || rec.Height != 3 || rec.DisplayCount != 2 || rec.Bytes != len(pngBuf.Bytes()) {
 		t.Fatalf("unexpected receipt: %+v", rec)
 	}
+	info, err := os.Stat(outFile)
+	if err != nil {
+		t.Fatalf("stat screenshot: %v", err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("expected private 0600 screenshot permission, got %04o", info.Mode().Perm())
+	}
 	diskBytes, err := os.ReadFile(outFile)
 	if err != nil || !bytes.Equal(diskBytes, pngBuf.Bytes()) {
 		t.Fatalf("written PNG mismatch: err=%v len=%d", err, len(diskBytes))
 	}
 }
 
+func TestCaptureHeadlessRFBScreenshotLateLayoutAndPartialFrame(t *testing.T) {
+	origGrace := rfbScreenshotLayoutGraceWait
+	rfbScreenshotLayoutGraceWait = 120 * time.Millisecond
+	t.Cleanup(func() { rfbScreenshotLayoutGraceWait = origGrace })
+
+	t.Run("late_display_info_crops_main_and_allows_display_2", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		displayInfo := buildTestRFBDisplayInfoFBU(12, 8, 12, 8, 0xffffffff, []testRFBDisplayEntry{
+			{ID: 1, Scale: 1.0, Logical: [4]uint16{0, 0, 8, 6}, Pixel: [4]uint16{0, 0, 8, 6}, Flags: rfbDisplayFlagMain},
+			{ID: 2, Scale: 1.0, Logical: [4]uint16{0, 6, 8, 12}, Pixel: [4]uint16{0, 6, 8, 12}, Flags: 0},
+		})
+		srv := &mockRFBServer{
+			ln:           ln,
+			wantUser:     "e2e",
+			wantPass:     "Pass!99",
+			sessionOffer: true,
+			serverWidth:  12,
+			serverHeight: 8,
+			onEncryptedReady: func(conn net.Conn, encMode cipher.BlockMode) error {
+				var zBuf bytes.Buffer
+				zw := zlib.NewWriter(&zBuf)
+				left := buildTestZlibRectFBU(0, 0, 6, 8, 10, 20, 200, zw, &zBuf)
+				right := buildTestZlibRectFBU(6, 0, 6, 8, 200, 20, 10, zw, &zBuf)
+				if err := writeTestEncryptedRFBStream(conn, encMode, append(left, right...), 48); err != nil {
+					return err
+				}
+				time.Sleep(25 * time.Millisecond)
+				return writeTestEncryptedRFBStream(conn, encMode, displayInfo, 48)
+			},
+		}
+		srv.wg.Add(1)
+		go srv.acceptLoop()
+		t.Cleanup(func() { _ = ln.Close(); srv.wg.Wait() })
+
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		mainRes, err := CaptureHeadlessRFBScreenshot(ctx, RFBScreenshotOptions{Addr: srv.addr(), User: "e2e", Password: "Pass!99", Display: "main"})
+		if err != nil {
+			t.Fatalf("late-layout main failed: %v", err)
+		}
+		if mainRes.Width != 6 || mainRes.Height != 8 || mainRes.DisplayCount != 2 {
+			t.Fatalf("expected 6x8 display_count=2 after late 0x451, got %+v", mainRes)
+		}
+		d2Res, err := CaptureHeadlessRFBScreenshot(ctx, RFBScreenshotOptions{Addr: srv.addr(), User: "e2e", Password: "Pass!99", Display: "2"})
+		if err != nil {
+			t.Fatalf("late-layout display 2 failed: %v", err)
+		}
+		if d2Res.Width != 6 || d2Res.Height != 8 || d2Res.Display != "2" {
+			t.Fatalf("expected display 2 6x8 after late 0x451, got %+v", d2Res)
+		}
+	})
+
+	t.Run("partial_frame_without_layout_fails_instead_of_returning_half_black", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := &mockRFBServer{
+			ln:           ln,
+			wantUser:     "e2e",
+			wantPass:     "Pass!99",
+			sessionOffer: true,
+			serverWidth:  12,
+			serverHeight: 8,
+			onEncryptedReady: func(conn net.Conn, encMode cipher.BlockMode) error {
+				var zBuf bytes.Buffer
+				zw := zlib.NewWriter(&zBuf)
+				half := buildTestZlibRectFBU(0, 0, 6, 8, 10, 20, 200, zw, &zBuf)
+				return writeTestEncryptedRFBStream(conn, encMode, half, 48)
+			},
+		}
+		srv.wg.Add(1)
+		go srv.acceptLoop()
+		t.Cleanup(func() { _ = ln.Close(); srv.wg.Wait() })
+
+		ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+		defer cancel()
+		if res, err := CaptureHeadlessRFBScreenshot(ctx, RFBScreenshotOptions{Addr: srv.addr(), User: "e2e", Password: "Pass!99", Display: "main"}); err == nil {
+			t.Fatalf("expected partial frame without layout to fail, got success %+v", res)
+		}
+	})
+}
+
 func TestContractXcodeDoctorPruneAndRFBScreenshot(t *testing.T) {
 	TestEvaluateXcodeFirstLaunchCheck(t)
 	TestPruneStaleRemoteBinariesShellSafety(t)
+	TestPruneStaleRemoteBinariesFailClosedOnUnreadablePlist(t)
 	TestCaptureHeadlessRFBScreenshotEndToEndEncrypted(t)
+	TestCaptureHeadlessRFBScreenshotLateLayoutAndPartialFrame(t)
 	TestRunScreenshotCLIContracts(t)
 }

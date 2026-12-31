@@ -167,6 +167,22 @@
       ]
     },
     {
+      "id": "loopback_rsync_sync_back",
+      "from": "aquarun_cli",
+      "to": "macos_sshd",
+      "protocol": "rsync+ssh",
+      "bind_scope": "loopback",
+      "host": "127.0.0.1",
+      "port": 22,
+      "security_controls": [
+        "BatchMode=yes",
+        "StrictHostKeyChecking=accept-new",
+        "sync-back-no-links-specials",
+        "sync-back-strip-suid-sgid",
+        "sync-back-reject-traversal"
+      ]
+    },
+    {
       "id": "loopback_vnc_tunnel",
       "from": "aquarun_cli",
       "to": "macos_screensharing",
@@ -194,7 +210,22 @@
         "aes128-cbc-record-layer",
         "macos-keychain-only",
         "auth-failure-circuit-breaker",
+        "jittered-backoff",
         "per-user-rfb-unlock-flock"
+      ]
+    },
+    {
+      "id": "loopback_rfb_canary",
+      "from": "aquarun_cli",
+      "to": "macos_screensharing",
+      "protocol": "rfb-003.889-dh-canary",
+      "bind_scope": "loopback",
+      "host": "127.0.0.1",
+      "port": 5900,
+      "security_controls": [
+        "loopback-only-dial",
+        "rfb-type30-dh",
+        "no-credentials-sent"
       ]
     },
     {

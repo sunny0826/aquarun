@@ -189,6 +189,11 @@
     },
     {
       "id": "CTR-018",
+      "name": "sync_back_safety_admission_jitter_and_rfb_canary",
+      "enforced_by": "TestContractSyncBackAdmissionJitterAndRFBCanary"
+    },
+    {
+      "id": "CTR-019",
       "name": "xcode_doctor_staged_bin_prune_and_rfb_screenshot_contracts",
       "enforced_by": "TestContractXcodeDoctorPruneAndRFBScreenshot"
     }

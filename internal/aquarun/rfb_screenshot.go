@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"image"
 	"image/png"
 	"io"
+	"net"
 	"strconv"
 	"strings"
 	"time"
@@ -25,8 +27,9 @@ const (
 	rfbMaxFramebufferDim           = 16384
 	rfbMaxCompressedRectBytes      = 64 * 1024 * 1024
 	defaultRFBScreenshotTimeout    = 15 * time.Second
-	rfbPartialFrameSettleWait      = 350 * time.Millisecond
 )
+
+var rfbScreenshotLayoutGraceWait = 200 * time.Millisecond
 
 type RFBScreenshotOptions struct {
 	Addr        string
@@ -200,6 +203,11 @@ func rfbEncodeScreenshot(fb *image.RGBA, cropRect image.Rectangle, displayLabel 
 	}, nil
 }
 
+func isNetTimeoutErr(err error) bool {
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
 func CaptureHeadlessRFBScreenshot(ctx context.Context, opts RFBScreenshotOptions) (RFBScreenshotResult, error) {
 	if err := validateRFBDisplaySelector(opts.Display); err != nil {
 		return RFBScreenshotResult{}, err
@@ -220,8 +228,9 @@ func CaptureHeadlessRFBScreenshot(ctx context.Context, opts RFBScreenshotOptions
 	}
 	defer client.Close()
 
-	if deadline, ok := ctx.Deadline(); ok {
-		_ = client.conn.SetDeadline(deadline)
+	ctxDeadline, hasCtxDeadline := ctx.Deadline()
+	if hasCtxDeadline {
+		_ = client.conn.SetDeadline(ctxDeadline)
 	}
 	stopCancel := context.AfterFunc(ctx, func() {
 		_ = client.conn.SetDeadline(time.Now())
@@ -255,25 +264,34 @@ func CaptureHeadlessRFBScreenshot(ctx context.Context, opts RFBScreenshotOptions
 	var zrleDec rfbPersistentZlib
 	defer zrleDec.Close()
 	var layout *rfbDisplayLayout
-	paintedAny := false
-	firstPaintAt := time.Time{}
+	fullPaintedAt := time.Time{}
 	requestedAfterLayout := false
 
 	for {
-		if paintedAny && layout == nil {
-			settleAt := firstPaintAt.Add(rfbPartialFrameSettleWait)
-			if d, ok := ctx.Deadline(); !ok || settleAt.Before(d) {
-				_ = client.conn.SetDeadline(settleAt)
+		if layout == nil && !fullPaintedAt.IsZero() {
+			graceAt := fullPaintedAt.Add(rfbScreenshotLayoutGraceWait)
+			if !hasCtxDeadline || graceAt.Before(ctxDeadline) {
+				_ = client.conn.SetDeadline(graceAt)
+			} else {
+				_ = client.conn.SetDeadline(ctxDeadline)
 			}
+		} else if hasCtxDeadline {
+			_ = client.conn.SetDeadline(ctxDeadline)
+		} else {
+			_ = client.conn.SetDeadline(time.Time{})
 		}
+
 		msgType, err := rfbReadByte(stream)
 		if err != nil {
-			if paintedAny && layout == nil && ctx.Err() == nil {
-				cropRect, _, displayLabel, displayCount, selErr := selectRFBDisplayTarget(fbW, fbH, nil, opts.Display)
+			if layout == nil && !fullPaintedAt.IsZero() && ctx.Err() == nil && isNetTimeoutErr(err) {
+				cropRect, requiredRects, displayLabel, displayCount, selErr := selectRFBDisplayTarget(fbW, fbH, nil, opts.Display)
 				if selErr != nil {
 					return RFBScreenshotResult{}, selErr
 				}
-				return rfbEncodeScreenshot(fb, cropRect, displayLabel, displayCount)
+				if rfbAllRectsPainted(fb, requiredRects) {
+					_ = client.DisarmUpdates()
+					return rfbEncodeScreenshot(fb, cropRect, displayLabel, displayCount)
+				}
 			}
 			if ctx.Err() != nil {
 				return RFBScreenshotResult{}, fmt.Errorf("RFB screenshot timed out waiting for framebuffer: %w", ctx.Err())
@@ -312,7 +330,7 @@ func CaptureHeadlessRFBScreenshot(ctx context.Context, opts RFBScreenshotOptions
 						fbW, fbH = rw, rh
 						fb = image.NewRGBA(image.Rect(0, 0, fbW, fbH))
 						layout = nil
-						paintedAny = false
+						fullPaintedAt = time.Time{}
 						requestedAfterLayout = false
 						resized = true
 					}
@@ -332,7 +350,7 @@ func CaptureHeadlessRFBScreenshot(ctx context.Context, opts RFBScreenshotOptions
 						fbW, fbH = rw, rh
 						fb = image.NewRGBA(image.Rect(0, 0, fbW, fbH))
 						layout = nil
-						paintedAny = false
+						fullPaintedAt = time.Time{}
 						requestedAfterLayout = false
 						resized = true
 					}
@@ -349,16 +367,11 @@ func CaptureHeadlessRFBScreenshot(ctx context.Context, opts RFBScreenshotOptions
 						copyLayout := parsed
 						layout = &copyLayout
 						gotLayoutNow = true
+						fullPaintedAt = time.Time{}
 					}
 				case rfbEncodingRaw:
 					if err := rfbDecodeRawRect(fb, rx, ry, rw, rh, stream); err != nil {
 						return RFBScreenshotResult{}, fmt.Errorf("decode raw RFB rect: %w", err)
-					}
-					if rw > 0 && rh > 0 {
-						if !paintedAny {
-							firstPaintAt = time.Now()
-						}
-						paintedAny = true
 					}
 				case rfbEncodingCopyRect:
 					srcX, err := rfbReadU16(stream)
@@ -389,12 +402,6 @@ func CaptureHeadlessRFBScreenshot(ctx context.Context, opts RFBScreenshotOptions
 					if err := rfbDecodeRawRect(fb, rx, ry, rw, rh, zr); err != nil {
 						return RFBScreenshotResult{}, fmt.Errorf("decode zlib RFB rect: %w", err)
 					}
-					if rw > 0 && rh > 0 {
-						if !paintedAny {
-							firstPaintAt = time.Now()
-						}
-						paintedAny = true
-					}
 				case rfbEncodingZRLE:
 					compLen, err := rfbReadU32(stream)
 					if err != nil {
@@ -414,12 +421,6 @@ func CaptureHeadlessRFBScreenshot(ctx context.Context, opts RFBScreenshotOptions
 					if err := rfbDecodeZRLERect(fb, rx, ry, rw, rh, zr); err != nil {
 						return RFBScreenshotResult{}, fmt.Errorf("decode ZRLE RFB rect: %w", err)
 					}
-					if rw > 0 && rh > 0 {
-						if !paintedAny {
-							firstPaintAt = time.Now()
-						}
-						paintedAny = true
-					}
 				default:
 					return RFBScreenshotResult{}, fmt.Errorf("unsupported RFB rectangle encoding 0x%x", enc)
 				}
@@ -430,23 +431,29 @@ func CaptureHeadlessRFBScreenshot(ctx context.Context, opts RFBScreenshotOptions
 				}
 				continue
 			}
-			cropRect, requiredRects, displayLabel, displayCount, err := selectRFBDisplayTarget(fbW, fbH, layout, opts.Display)
-			if err != nil {
-				return RFBScreenshotResult{}, err
-			}
-			if rfbAllRectsPainted(fb, requiredRects) {
-				_ = client.DisarmUpdates()
-				return rfbEncodeScreenshot(fb, cropRect, displayLabel, displayCount)
-			}
-			if gotLayoutNow && !requestedAfterLayout {
-				requestedAfterLayout = true
-				for _, r := range requiredRects {
-					if !rfbRectFullyPainted(fb, r) {
-						if err := client.sendMessage(rfbBuildFramebufferUpdateRequest(false, uint16(r.Min.X), uint16(r.Min.Y), uint16(r.Dx()), uint16(r.Dy()))); err != nil {
-							return RFBScreenshotResult{}, err
+			if layout != nil {
+				cropRect, requiredRects, displayLabel, displayCount, err := selectRFBDisplayTarget(fbW, fbH, layout, opts.Display)
+				if err != nil {
+					return RFBScreenshotResult{}, err
+				}
+				if rfbAllRectsPainted(fb, requiredRects) {
+					_ = client.DisarmUpdates()
+					return rfbEncodeScreenshot(fb, cropRect, displayLabel, displayCount)
+				}
+				if gotLayoutNow && !requestedAfterLayout {
+					requestedAfterLayout = true
+					for _, r := range requiredRects {
+						if !rfbRectFullyPainted(fb, r) {
+							if err := client.sendMessage(rfbBuildFramebufferUpdateRequest(false, uint16(r.Min.X), uint16(r.Min.Y), uint16(r.Dx()), uint16(r.Dy()))); err != nil {
+								return RFBScreenshotResult{}, err
+							}
 						}
 					}
 				}
+				continue
+			}
+			if fullPaintedAt.IsZero() && rfbRectFullyPainted(fb, image.Rect(0, 0, fbW, fbH)) {
+				fullPaintedAt = time.Now()
 			}
 		case 0x01:
 			var hdr [5]byte

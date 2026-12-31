@@ -19,6 +19,7 @@ const (
 var (
 	errOffscreenScreenLocked     = errors.New("offscreen desktop is locked")
 	errOffscreenLockStateUnknown = errors.New("cannot determine offscreen screen lock state")
+	readMemoryPressureFn         = ReadHostMemoryPressure
 )
 
 type offscreenUnlockOptions struct {
@@ -144,6 +145,13 @@ func unlockOffscreenHeadless(ctx context.Context, opts RFBClientOptions) (bool, 
 }
 
 func defaultOffscreenPreflight(user string) error {
+	return defaultOffscreenPreflightWithAdmission(user, MemoryAdmissionCritical)
+}
+
+func defaultOffscreenPreflightWithAdmission(user, memoryAdmission string) error {
+	if err := CheckMemoryAdmission(memoryAdmission, readMemoryPressureFn); err != nil {
+		return err
+	}
 	return ensureOffscreenUnlocked(offscreenUnlockOptions{
 		User:              user,
 		IsLocked:          offscreenLockState,
@@ -156,7 +164,9 @@ func defaultOffscreenPreflight(user string) error {
 }
 
 func isOffscreenPreflightError(err error) bool {
-	return errors.Is(err, errOffscreenScreenLocked) || errors.Is(err, errOffscreenLockStateUnknown)
+	return errors.Is(err, errOffscreenScreenLocked) ||
+		errors.Is(err, errOffscreenLockStateUnknown) ||
+		errors.Is(err, ErrMemoryPressureAdmission)
 }
 
 func ensureOffscreenUnlocked(opts offscreenUnlockOptions) error {
@@ -218,6 +228,10 @@ func (p *offscreenPrep) Release() {
 }
 
 func prepareOffscreenRun(user string, uid int, sharedRoot string, timeout int, skipLock, skipPreflight bool, preflight func(string) error) (*offscreenPrep, int, error) {
+	return prepareOffscreenRunWithAdmission(user, uid, sharedRoot, timeout, MemoryAdmissionCritical, skipLock, skipPreflight, preflight)
+}
+
+func prepareOffscreenRunWithAdmission(user string, uid int, sharedRoot string, timeout int, memoryAdmission string, skipLock, skipPreflight bool, preflight func(string) error) (*offscreenPrep, int, error) {
 	prep := &offscreenPrep{}
 	if !skipLock {
 		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -244,7 +258,9 @@ func prepareOffscreenRun(user string, uid int, sharedRoot string, timeout int, s
 	}
 	if !skipPreflight {
 		if preflight == nil {
-			preflight = defaultOffscreenPreflight
+			preflight = func(u string) error {
+				return defaultOffscreenPreflightWithAdmission(u, memoryAdmission)
+			}
 		}
 		if err := preflight(user); err != nil {
 			prep.Release()

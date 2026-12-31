@@ -9,6 +9,8 @@ import (
 	"strings"
 )
 
+const stagedBinaryHexGlob = "[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]"
+
 func currentRemoteBinaryName() (string, []byte, error) {
 	exe, err := os.Executable()
 	if err != nil {
@@ -26,21 +28,56 @@ func currentRemoteBinaryName() (string, []byte, error) {
 }
 
 func buildPruneStaleRemoteBinariesCmd(binDir, runsDir, keepPath string, emitCount bool) string {
+	escapedBinDir := escapeXML(binDir)
 	var b strings.Builder
-	b.WriteString("pruned=0; ")
+	b.WriteString("pruned=0; skip_bins=0; ")
+	b.WriteString("if [ -d ")
+	b.WriteString(ShellQuote(runsDir))
+	b.WriteString(" ]; then ")
+	b.WriteString("if [ ! -r ")
+	b.WriteString(ShellQuote(runsDir))
+	b.WriteString(" ] || [ ! -x ")
+	b.WriteString(ShellQuote(runsDir))
+	b.WriteString(" ]; then skip_bins=1; else ")
+	b.WriteString("for d in ")
+	b.WriteString(ShellQuote(runsDir))
+	b.WriteString("/*; do [ -d \"$d\" ] || continue; if [ ! -r \"$d\" ] || [ ! -x \"$d\" ]; then skip_bins=1; break; fi; done; ")
+	b.WriteString("fi; fi; ")
 	b.WriteString("for f in ")
 	b.WriteString(ShellQuote(binDir))
 	b.WriteString("/aquarun-*; do ")
-	b.WriteString("[ -f \"$f\" ] || continue; ")
+	b.WriteString("[ -f \"$f\" ] && [ ! -L \"$f\" ] || continue; ")
 	b.WriteString("[ \"$f\" = ")
 	b.WriteString(ShellQuote(keepPath))
 	b.WriteString(" ] && continue; ")
-	b.WriteString("case \"$f\" in *.tmp.*) ")
+	b.WriteString("base=\"${f##*/}\"; ")
+	b.WriteString("case \"$base\" in ")
+	b.WriteString("aquarun-" + stagedBinaryHexGlob + ".tmp.[0-9]*) ")
 	b.WriteString("if [ -n \"$(find \"$f\" -maxdepth 0 -mmin +60 2>/dev/null)\" ]; then rm -f \"$f\" 2>/dev/null && pruned=$((pruned+1)) || true; fi; ")
-	b.WriteString("continue ;; esac; ")
-	b.WriteString("if grep -Fq \"$f\" ")
+	b.WriteString("continue ;; ")
+	b.WriteString("aquarun-" + stagedBinaryHexGlob + ") ;; ")
+	b.WriteString("*) continue ;; ")
+	b.WriteString("esac; ")
+	b.WriteString("[ \"$skip_bins\" -eq 1 ] && continue; ")
+	b.WriteString("in_use=0; ")
+	b.WriteString("if [ -d ")
 	b.WriteString(ShellQuote(runsDir))
-	b.WriteString("/*/*.plist 2>/dev/null; then continue; fi; ")
+	b.WriteString(" ]; then ")
+	b.WriteString("for p in ")
+	b.WriteString(ShellQuote(runsDir))
+	b.WriteString("/*/*.plist; do ")
+	b.WriteString("[ -e \"$p\" ] || continue; ")
+	b.WriteString("if [ ! -r \"$p\" ]; then in_use=1; break; fi; ")
+	b.WriteString("grep -Fq \"$f\" \"$p\" 2>/dev/null; rc=$?; ")
+	b.WriteString("if [ \"$rc\" -ne 1 ]; then in_use=1; break; fi; ")
+	if escapedBinDir != binDir {
+		b.WriteString("grep -Fq ")
+		b.WriteString(ShellQuote(escapedBinDir))
+		b.WriteString("\"/\"\"$base\" \"$p\" 2>/dev/null; rc=$?; ")
+		b.WriteString("if [ \"$rc\" -ne 1 ]; then in_use=1; break; fi; ")
+	}
+	b.WriteString("done; fi; ")
+	b.WriteString("[ \"$in_use\" -eq 1 ] && continue; ")
 	b.WriteString("rm -f \"$f\" 2>/dev/null && pruned=$((pruned+1)) || true; ")
 	b.WriteString("done")
 	if emitCount {

@@ -43,7 +43,7 @@ func TestEvaluateXcodeFirstLaunchCheck(t *testing.T) {
 }
 
 func TestPruneStaleRemoteBinariesShellSafety(t *testing.T) {
-	root := t.TempDir()
+	root := filepath.Join(t.TempDir(), "R&D")
 	binDir := filepath.Join(root, "bin")
 	runsDir := filepath.Join(root, "runs")
 	activeRunDir := filepath.Join(runsDir, "run-active")
@@ -54,25 +54,34 @@ func TestPruneStaleRemoteBinariesShellSafety(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	keepBin := filepath.Join(binDir, "aquarun-current123456")
-	staleBin1 := filepath.Join(binDir, "aquarun-stale1111111")
-	staleBin2 := filepath.Join(binDir, "aquarun-stale2222222")
-	inUseBin := filepath.Join(binDir, "aquarun-active999999")
-	freshTmp := filepath.Join(binDir, "aquarun-new000000000.tmp.12345")
-	oldTmp := filepath.Join(binDir, "aquarun-old000000000.tmp.11111")
+	keepBin := filepath.Join(binDir, "aquarun-001122334455")
+	staleBin1 := filepath.Join(binDir, "aquarun-aabbccddeeff")
+	staleBin2 := filepath.Join(binDir, "aquarun-112233445566")
+	inUseBin := filepath.Join(binDir, "aquarun-deadbeefcafe")
+	freshTmp := filepath.Join(binDir, "aquarun-abcdef012345.tmp.12345")
+	oldTmp := filepath.Join(binDir, "aquarun-fedcba987654.tmp.11111")
+	unmanaged1 := filepath.Join(binDir, "aquarun-helper")
+	unmanaged2 := filepath.Join(binDir, "aquarun-short123")
 	unrelated := filepath.Join(binDir, "helper-other")
 
-	for _, p := range []string{keepBin, staleBin1, staleBin2, inUseBin, freshTmp, oldTmp, unrelated} {
+	for _, p := range []string{keepBin, staleBin1, staleBin2, inUseBin, freshTmp, oldTmp, unmanaged1, unmanaged2, unrelated} {
 		if err := os.WriteFile(p, []byte("bin"), 0o755); err != nil {
 			t.Fatal(err)
 		}
+	}
+	symlinkBin := filepath.Join(binDir, "aquarun-998877665544")
+	if err := os.Symlink(keepBin, symlinkBin); err != nil {
+		t.Fatal(err)
 	}
 	oldTime := time.Now().Add(-2 * time.Hour)
 	if err := os.Chtimes(oldTmp, oldTime, oldTime); err != nil {
 		t.Fatal(err)
 	}
-	plistBody := "<plist><string>" + inUseBin + "</string></plist>"
-	if err := os.WriteFile(filepath.Join(activeRunDir, "local.aquarun.run-active.plist"), []byte(plistBody), 0o644); err != nil {
+	plistBytes := buildLaunchAgentPlist("local.aquarun.run-active", []string{inUseBin, "_exec", "/tmp/job.json"}, DefaultPath, "/tmp/out.log")
+	if !strings.Contains(string(plistBytes), "R&amp;D") {
+		t.Fatalf("expected XML-escaped shared root in plist: %s", string(plistBytes))
+	}
+	if err := os.WriteFile(filepath.Join(activeRunDir, "local.aquarun.run-active.plist"), plistBytes, 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -85,15 +94,54 @@ func TestPruneStaleRemoteBinariesShellSafety(t *testing.T) {
 		t.Fatalf("expected PRUNED=3 (2 stale + 1 old tmp), got %d (out=%q)", got, string(out))
 	}
 
-	for _, mustExist := range []string{keepBin, inUseBin, freshTmp, unrelated} {
-		if _, err := os.Stat(mustExist); err != nil {
+	for _, mustExist := range []string{keepBin, inUseBin, freshTmp, unmanaged1, unmanaged2, unrelated, symlinkBin} {
+		if _, err := os.Lstat(mustExist); err != nil {
 			t.Fatalf("expected %s to be preserved: %v", filepath.Base(mustExist), err)
 		}
 	}
 	for _, mustRemove := range []string{staleBin1, staleBin2, oldTmp} {
-		if _, err := os.Stat(mustRemove); !os.IsNotExist(err) {
+		if _, err := os.Lstat(mustRemove); !os.IsNotExist(err) {
 			t.Fatalf("expected %s to be removed, stat err=%v", filepath.Base(mustRemove), err)
 		}
+	}
+}
+
+func TestPruneStaleRemoteBinariesFailClosedOnUnreadablePlist(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses chmod 000 read restriction")
+	}
+	root := t.TempDir()
+	binDir := filepath.Join(root, "bin")
+	runDir := filepath.Join(root, "runs", "run-locked")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(runDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	keepBin := filepath.Join(binDir, "aquarun-001122334455")
+	candBin := filepath.Join(binDir, "aquarun-aabbccddeeff")
+	for _, p := range []string{keepBin, candBin} {
+		if err := os.WriteFile(p, []byte("bin"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	plistPath := filepath.Join(runDir, "local.aquarun.run-locked.plist")
+	if err := os.WriteFile(plistPath, []byte("<plist></plist>"), 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(plistPath, 0o644) })
+
+	cmdStr := buildPruneStaleRemoteBinariesCmd(binDir, filepath.Join(root, "runs"), keepBin, true)
+	out, err := exec.Command("/bin/sh", "-c", cmdStr).CombinedOutput()
+	if err != nil {
+		t.Fatalf("prune shell command failed: %v (%s)", err, string(out))
+	}
+	if got := parsePrunedCount(string(out)); got != 0 {
+		t.Fatalf("expected fail-closed PRUNED=0 with unreadable plist, got %d", got)
+	}
+	if _, err := os.Stat(candBin); err != nil {
+		t.Fatalf("candidate binary must be preserved when plist cannot be read: %v", err)
 	}
 }
 

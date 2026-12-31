@@ -33,7 +33,7 @@ var (
 	screenshotNowFn          = time.Now
 )
 
-func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+func writeFileAtomicPrivate(path string, data []byte) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
@@ -50,10 +50,6 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 		}
 	}()
 	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Chmod(perm); err != nil {
 		_ = tmp.Close()
 		return err
 	}
@@ -177,7 +173,7 @@ func RunScreenshot(argv []string) int {
 		}, 1)
 	}
 
-	if err := writeFileAtomic(outPath, res.PNG, 0o644); err != nil {
+	if err := writeFileAtomicPrivate(outPath, res.PNG); err != nil {
 		return emitScreenshotReceipt(*flagJSON, ScreenshotReceipt{
 			OK:    false,
 			User:  user,
