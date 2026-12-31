@@ -18,6 +18,8 @@ const (
 	DefaultTimeout    = 2400
 )
 
+var ErrConsoleSessionLocked = errors.New("offscreen GUI session is locked")
+
 var standardHomeToolDirs = []string{
 	".local/share/mise/shims",
 	".asdf/shims",
@@ -260,7 +262,7 @@ func ParseConsoleSession(ioregXML []byte, uid int, user, caller string) error {
 		)
 	}
 	if locked, ok := matched["CGSSessionScreenIsLocked"].(bool); ok && locked {
-		return fmt.Errorf("user %q GUI session is locked; unlock it via Screen Sharing first", user)
+		return fmt.Errorf("%w: user %q; unlock it via Screen Sharing first", ErrConsoleSessionLocked, user)
 	}
 	return nil
 }
@@ -277,15 +279,18 @@ func CheckOffscreenSession(user, sshKey string) (int, []string, error) {
 	if err != nil {
 		return 0, nil, fmt.Errorf("query ioreg console users: %w", err)
 	}
+	var warnings []string
 	if err := ParseConsoleSession(raw, uid, user, CurrentUsername()); err != nil {
-		return 0, nil, err
+		if !errors.Is(err, ErrConsoleSessionLocked) {
+			return 0, nil, err
+		}
+		warnings = append(warnings, fmt.Sprintf("offscreen desktop for %q is locked; aquarun will attempt headless unlock before running jobs", user))
 	}
 	probeArgs := append(SSHBaseArgs(user, sshKey), fmt.Sprintf("launchctl print gui/%d >/dev/null 2>&1 && echo AQUA_OK", uid))
 	probeOut, probeErr := exec.Command("ssh", probeArgs...).CombinedOutput()
 	if probeErr != nil || !strings.Contains(string(probeOut), "AQUA_OK") {
 		return 0, nil, fmt.Errorf("cannot reach %s@127.0.0.1 gui/%d via passwordless SSH: %s", user, uid, strings.TrimSpace(string(probeOut)))
 	}
-	var warnings []string
 	if autoOut, err := exec.Command("/usr/bin/automationmodetool").CombinedOutput(); err == nil {
 		if strings.Contains(strings.ToLower(string(autoOut)), "requires user authentication") {
 			warnings = append(warnings, "Automation Mode requires authentication (for XCUITest run: sudo automationmodetool enable-automationmode-without-authentication)")

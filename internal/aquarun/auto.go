@@ -191,8 +191,10 @@ func RunAuto(argv []string) int {
 	}
 	writeGitHubOutputMode(decision.Mode)
 
-	switch decision.Mode {
-	case "foreground":
+	runFG := func(reason string, rewriteOutput bool) int {
+		if rewriteOutput {
+			writeGitHubOutputMode("foreground")
+		}
 		fgEnv := map[string]string{}
 		for _, item := range envFlags {
 			if k, v, ok := strings.Cut(item, "="); ok {
@@ -210,12 +212,29 @@ func RunAuto(argv []string) int {
 				fgEnv["PATH"] = BuildForegroundPath(os.Getenv("PATH"), extraPaths)
 			}
 		}
-		fmt.Printf("[aquarun] mode=foreground (%s)\n", decision.Reason)
+		fmt.Printf("[aquarun] mode=foreground (%s)\n", reason)
 		return runForeground(cmdArgs, fgEnv)
+	}
+
+	switch decision.Mode {
+	case "foreground":
+		return runFG(decision.Reason, false)
 	case "unavailable":
 		fmt.Fprintf(os.Stderr, "[aquarun] mode=unavailable (%s); refusing to hijack primary desktop (exit %d)\n", decision.Reason, *flagUnavailableExit)
 		return *flagUnavailableExit
 	default:
+		prep, prepRC, prepErr := prepareOffscreenRun(effectiveUser, decision.UID, ExpandHome(*flagSharedRoot), *flagTimeout, *flagNoGUILock, false, nil)
+		if prepErr != nil || prepRC != 0 {
+			if prepRC != 0 {
+				return prepRC
+			}
+			if *flagFallbackFG && isOffscreenPreflightError(prepErr) {
+				return runFG("offscreen preflight failed, foreground fallback enabled: "+firstLine(prepErr.Error()), true)
+			}
+			fmt.Fprintf(os.Stderr, "[aquarun] mode=unavailable (%s); refusing to hijack primary desktop (exit %d)\n", firstLine(prepErr.Error()), *flagUnavailableExit)
+			return *flagUnavailableExit
+		}
+		defer prep.Release()
 		forward := []string{
 			"--config", cfgPath,
 			"--user", effectiveUser,
@@ -252,6 +271,6 @@ func RunAuto(argv []string) int {
 		}
 		forward = append(forward, "--")
 		forward = append(forward, cmdArgs...)
-		return Main(forward)
+		return runCommand(forward, prep)
 	}
 }

@@ -99,6 +99,10 @@ func Main(argv []string) int {
 		}
 	}
 
+	return runCommand(argv, nil)
+}
+
+func runCommand(argv []string, prep *offscreenPrep) int {
 	cfgPath := preScanConfigFlag(argv)
 	cfg := LoadConfig(cfgPath)
 
@@ -204,6 +208,23 @@ func Main(argv []string) int {
 		return 2
 	}
 
+	if prep == nil {
+		var prepRC int
+		var prepErr error
+		prep, prepRC, prepErr = prepareOffscreenRun(user, uid, sharedRoot, *flagTimeout, *flagNoGUILock, false, nil)
+		if prepErr != nil {
+			fmt.Fprintf(os.Stderr, "[aquarun] ERROR: %v\n", prepErr)
+			if isOffscreenPreflightError(prepErr) {
+				return 2
+			}
+			return prepRC
+		}
+		if prepRC != 0 {
+			return prepRC
+		}
+	}
+	defer prep.Release()
+
 	preservePaths := cleanRelPaths(append(append([]string{}, cfg.PreservePaths...), preserveFlags...))
 	syncBackPaths := cleanRelPaths(syncBackFlags)
 	excludes := append(append([]string{}, cfg.Excludes...), excludeFlags...)
@@ -278,6 +299,8 @@ func Main(argv []string) int {
 		SyncBackPaths: syncBackPaths,
 		ExtraPaths:    extraPaths,
 		NoGUILock:     *flagNoGUILock,
+		GUILockHeld:   true,
+		PreflightDone: true,
 	})
 	if workspaceRoot != "" && localRoot != "" && len(syncBackPaths) > 0 {
 		SyncBackWorkspacePaths(workspaceRoot, localRoot, user, sshKey, syncBackPaths)

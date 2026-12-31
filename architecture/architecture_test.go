@@ -668,6 +668,9 @@ func TestTopologyBidirectionalVerification(t *testing.T) {
 		"macos-keychain-only":     false,
 	}
 	for _, control := range rfbPreflight.SecurityControls {
+		if _, ok := preflightRequired[control]; !ok {
+			t.Fatalf("unmapped loopback_rfb_preflight control %q", control)
+		}
 		preflightRequired[control] = true
 	}
 	for req, seen := range preflightRequired {

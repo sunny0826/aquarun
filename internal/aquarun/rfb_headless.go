@@ -266,28 +266,38 @@ func rfbRuneToKeysym(r rune) uint32 {
 }
 
 func isUserLockedInIoreg(user string) bool {
+	locked, err := offscreenLockState(user)
+	return err == nil && locked
+}
+
+func offscreenLockState(user string) (bool, error) {
 	u := strings.TrimSpace(user)
 	if u == "" {
-		return false
+		return false, errors.New("offscreen user is empty")
 	}
 	out, err := exec.Command("ioreg", "-n", "Root", "-d1", "-a").Output()
 	if err != nil {
-		return false
+		return false, fmt.Errorf("query ioreg console users: %w", err)
 	}
-	return parseIoregUserLocked(out, u)
+	return parseIoregUserLockState(out, u)
 }
 
 func parseIoregUserLocked(raw []byte, user string) bool {
+	locked, err := parseIoregUserLockState(raw, user)
+	return err == nil && locked
+}
+
+func parseIoregUserLockState(raw []byte, user string) (bool, error) {
 	root, err := parsePlistXML(raw)
 	if err != nil {
-		return false
+		return false, fmt.Errorf("parse ioreg plist: %w", err)
 	}
 	if arr, ok := root.([]any); ok && len(arr) == 1 {
 		root = arr[0]
 	}
 	dict, ok := root.(map[string]any)
 	if !ok {
-		return false
+		return false, errors.New("cannot determine macOS desktop sessions from ioreg")
 	}
 	users, _ := dict["IOConsoleUsers"].([]any)
 	for _, entry := range users {
@@ -297,10 +307,10 @@ func parseIoregUserLocked(raw []byte, user string) bool {
 		}
 		if name, ok := s["kCGSSessionUserNameKey"].(string); ok && name == user {
 			locked, _ := s["CGSSessionScreenIsLocked"].(bool)
-			return locked
+			return locked, nil
 		}
 	}
-	return false
+	return false, fmt.Errorf("user %q not found in active macOS desktop sessions", user)
 }
 
 func DialHeadlessRFB(ctx context.Context, opts RFBClientOptions) (*RFBClient, error) {
