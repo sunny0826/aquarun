@@ -3,176 +3,31 @@ package aquarun
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
-func TestSSHRunWithRetryRetriesOnceOnStaleControlSocket(t *testing.T) {
-	calls := 0
-	dropped := 0
-	out, err := sshRunWithRetry(
-		context.Background(),
-		func(context.Context) ([]byte, error) {
-			calls++
-			if calls == 1 {
-				return []byte("Control socket connect(/Users/a/.cache/aquarun/ssh/cm-123.sock): Connection refused"), errors.New("exit status 255")
-			}
-			return []byte("ok"), nil
-		},
-		func() bool {
-			dropped++
-			return true
-		},
-	)
-	if err != nil {
-		t.Fatalf("expected retry to succeed, got %v", err)
-	}
-	if string(out) != "ok" {
-		t.Fatalf("unexpected output %q", string(out))
-	}
-	if calls != 2 || dropped != 1 {
-		t.Fatalf("expected 2 calls and 1 socket drop, got calls=%d dropped=%d", calls, dropped)
-	}
-}
-
-func TestSSHRunWithRetryDoesNotRetryOnRemoteCommandFailure(t *testing.T) {
-	calls := 0
-	dropped := 0
-	_, err := sshRunWithRetry(
-		context.Background(),
-		func(context.Context) ([]byte, error) {
-			calls++
-			return []byte("launchctl bootstrap gui/501: Input/output error"), errors.New("exit status 5")
-		},
-		func() bool {
-			dropped++
-			return true
-		},
-	)
-	if err == nil {
-		t.Fatalf("expected error to propagate")
-	}
-	if calls != 1 || dropped != 0 {
-		t.Fatalf("expected no retry on remote command failure, got calls=%d dropped=%d", calls, dropped)
-	}
-}
-
-func TestSSHRunWithRetryDoesNotRetryWhenContextCanceled(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	calls := 0
-	dropped := 0
-	_, err := sshRunWithRetry(
-		ctx,
-		func(context.Context) ([]byte, error) {
-			calls++
-			return []byte("mux_client_request_session: read from master failed: Broken pipe"), context.Canceled
-		},
-		func() bool {
-			dropped++
-			return true
-		},
-	)
-	if err == nil {
-		t.Fatalf("expected error to propagate")
-	}
-	if calls != 1 || dropped != 0 {
-		t.Fatalf("expected no retry after cancellation, got calls=%d dropped=%d", calls, dropped)
-	}
-}
-
-func TestSSHRunWithRetryDoesNotRetryWhenSocketKept(t *testing.T) {
-	calls := 0
-	_, err := sshRunWithRetry(
-		context.Background(),
-		func(context.Context) ([]byte, error) {
-			calls++
-			return []byte("mux_client_hello_exchange: read packet: Connection reset by peer"), errors.New("exit status 255")
-		},
-		func() bool { return false },
-	)
-	if err == nil {
-		t.Fatalf("expected error to propagate")
-	}
-	if calls != 1 {
-		t.Fatalf("expected single attempt when socket cannot be removed, got %d", calls)
-	}
-}
-
-func TestSSHRunWithRetryRetriesAtMostOnce(t *testing.T) {
-	calls := 0
-	_, err := sshRunWithRetry(
-		context.Background(),
-		func(context.Context) ([]byte, error) {
-			calls++
-			return []byte("Control socket connect(/tmp/cm.sock): Connection refused"), errors.New("exit status 255")
-		},
-		func() bool { return true },
-	)
-	if err == nil {
-		t.Fatalf("expected error after retry exhaustion")
-	}
-	if calls != 2 {
-		t.Fatalf("expected exactly 2 attempts, got %d", calls)
-	}
-}
-
-func TestIsStaleSSHControlSocketOutput(t *testing.T) {
-	cases := []struct {
-		output string
-		want   bool
-	}{
-		{"Control socket connect(/Users/a/.cache/aquarun/ssh/cm-abc.sock): Connection refused", true},
-		{"mux_client_request_session: read from master failed: Broken pipe", true},
-		{"mux_client_hello_exchange: write error: Broken pipe", true},
-		{"Master refused session request", true},
-		{"Permission denied (publickey).", false},
-		{"ssh: connect to host 127.0.0.1 port 22: Connection refused", false},
-		{"launchctl bootstrap gui/501: Input/output error", false},
-		{"", false},
-	}
-	for _, tc := range cases {
-		if got := isStaleSSHControlSocketOutput(tc.output); got != tc.want {
-			t.Fatalf("isStaleSSHControlSocketOutput(%q) = %t, want %t", tc.output, got, tc.want)
-		}
-	}
-}
-
-func TestRemoveSSHControlSocketOnlyRemovesSockets(t *testing.T) {
+func shortTempHome(t *testing.T) string {
+	t.Helper()
 	home, err := os.MkdirTemp("/tmp", "aq")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(home) })
-	t.Setenv("HOME", home)
-	sock := sshControlSocketPath(home, "e2e", "/keys/id_e2e")
-	if sock == "" {
-		t.Fatalf("expected control socket path")
-	}
-	if err := os.MkdirAll(filepath.Dir(sock), 0o700); err != nil {
+	return home
+}
+
+func createUnixSocketFile(t *testing.T, path string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		t.Fatal(err)
 	}
-
-	if removeSSHControlSocket("e2e", "/keys/id_e2e") {
-		t.Fatalf("expected false when socket is absent")
-	}
-
-	if err := os.WriteFile(sock, []byte("not a socket"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if removeSSHControlSocket("e2e", "/keys/id_e2e") {
-		t.Fatalf("expected regular file not to be removed")
-	}
-	if _, err := os.Lstat(sock); err != nil {
-		t.Fatalf("expected regular file to remain: %v", err)
-	}
-	if err := os.Remove(sock); err != nil {
-		t.Fatal(err)
-	}
-
-	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: sock, Net: "unix"})
+	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -180,10 +35,174 @@ func TestRemoveSSHControlSocketOnlyRemovesSockets(t *testing.T) {
 	if err := ln.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if !removeSSHControlSocket("e2e", "/keys/id_e2e") {
+}
+
+func TestPruneStaleSSHControlSocketRemovesStaleSocket(t *testing.T) {
+	home := shortTempHome(t)
+	t.Setenv("HOME", home)
+	sock := sshControlSocketPath(home, "e2e", "/keys/id_e2e")
+	createUnixSocketFile(t, sock)
+
+	called := 0
+	removed := pruneStaleSSHControlSocket(context.Background(), "e2e", "/keys/id_e2e", func(context.Context, string, string, string) (bool, bool) {
+		called++
+		return false, true
+	})
+	if !removed {
 		t.Fatalf("expected stale socket to be removed")
+	}
+	if called != 1 {
+		t.Fatalf("expected one health check, got %d", called)
 	}
 	if _, err := os.Lstat(sock); !os.IsNotExist(err) {
 		t.Fatalf("expected socket to be gone, stat err=%v", err)
+	}
+}
+
+func TestPruneStaleSSHControlSocketKeepsHealthySocket(t *testing.T) {
+	home := shortTempHome(t)
+	t.Setenv("HOME", home)
+	sock := sshControlSocketPath(home, "e2e", "/keys/id_e2e")
+	createUnixSocketFile(t, sock)
+
+	removed := pruneStaleSSHControlSocket(context.Background(), "e2e", "/keys/id_e2e", func(context.Context, string, string, string) (bool, bool) {
+		return true, true
+	})
+	if removed {
+		t.Fatalf("expected healthy socket to be kept")
+	}
+	if _, err := os.Lstat(sock); err != nil {
+		t.Fatalf("expected socket to remain: %v", err)
+	}
+}
+
+func TestPruneStaleSSHControlSocketKeepsSocketWhenCheckIndecisive(t *testing.T) {
+	home := shortTempHome(t)
+	t.Setenv("HOME", home)
+	sock := sshControlSocketPath(home, "e2e", "/keys/id_e2e")
+	createUnixSocketFile(t, sock)
+
+	removed := pruneStaleSSHControlSocket(context.Background(), "e2e", "/keys/id_e2e", func(context.Context, string, string, string) (bool, bool) {
+		return false, false
+	})
+	if removed {
+		t.Fatalf("expected socket to be kept when health check is indecisive")
+	}
+	if _, err := os.Lstat(sock); err != nil {
+		t.Fatalf("expected socket to remain: %v", err)
+	}
+}
+
+func TestPruneStaleSSHControlSocketIgnoresRegularFileAndMissing(t *testing.T) {
+	home := shortTempHome(t)
+	t.Setenv("HOME", home)
+	sock := sshControlSocketPath(home, "e2e", "/keys/id_e2e")
+
+	called := 0
+	check := func(context.Context, string, string, string) (bool, bool) {
+		called++
+		return false, true
+	}
+	if pruneStaleSSHControlSocket(context.Background(), "e2e", "/keys/id_e2e", check) {
+		t.Fatalf("expected false when socket is absent")
+	}
+
+	if err := os.MkdirAll(filepath.Dir(sock), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(sock, []byte("not a socket"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if pruneStaleSSHControlSocket(context.Background(), "e2e", "/keys/id_e2e", check) {
+		t.Fatalf("expected regular file not to be removed")
+	}
+	if called != 0 {
+		t.Fatalf("expected no health check for missing or non-socket paths, got %d", called)
+	}
+	if _, err := os.Lstat(sock); err != nil {
+		t.Fatalf("expected regular file to remain: %v", err)
+	}
+}
+
+func writeSSHShim(t *testing.T, checkExit int, sock, runLog string) string {
+	t.Helper()
+	dir := t.TempDir()
+	script := fmt.Sprintf(`#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "check" ]; then
+    exit %d
+  fi
+done
+if [ -S %s ]; then
+  echo "socket=present" >> %s
+else
+  echo "socket=absent" >> %s
+fi
+echo "Control socket connect(/fake/cm.sock): Connection refused"
+exit 5
+`, checkExit, ShellQuote(sock), ShellQuote(runLog), ShellQuote(runLog))
+	path := filepath.Join(dir, "ssh")
+	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+func TestSSHRunContextPrunesStaleSocketBeforeCommandAndNeverReplays(t *testing.T) {
+	home := shortTempHome(t)
+	t.Setenv("HOME", home)
+	sock := sshControlSocketPath(home, "e2e", "/keys/id_e2e")
+	createUnixSocketFile(t, sock)
+	runLog := filepath.Join(home, "runs.log")
+	shimDir := writeSSHShim(t, 255, sock, runLog)
+	t.Setenv("PATH", shimDir+":"+os.Getenv("PATH"))
+
+	out, err := sshRun("e2e", "/keys/id_e2e", "append-data", nil)
+	if err == nil {
+		t.Fatalf("expected remote failure to propagate")
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 5 {
+		t.Fatalf("expected exit status 5, got %v", err)
+	}
+	if !strings.Contains(string(out), "Control socket connect(/fake/cm.sock): Connection refused") {
+		t.Fatalf("expected remote output to be preserved, got %q", string(out))
+	}
+	raw, readErr := os.ReadFile(runLog)
+	if readErr != nil {
+		t.Fatalf("expected command to run once: %v", readErr)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) != 1 {
+		t.Fatalf("expected exactly one command execution, got %d: %q", len(lines), string(raw))
+	}
+	if lines[0] != "socket=absent" {
+		t.Fatalf("expected stale socket to be pruned before dispatch, got %q", lines[0])
+	}
+}
+
+func TestSSHRunContextKeepsHealthySocketAndRunsCommandOnce(t *testing.T) {
+	home := shortTempHome(t)
+	t.Setenv("HOME", home)
+	sock := sshControlSocketPath(home, "e2e", "/keys/id_e2e")
+	createUnixSocketFile(t, sock)
+	runLog := filepath.Join(home, "runs.log")
+	shimDir := writeSSHShim(t, 0, sock, runLog)
+	t.Setenv("PATH", shimDir+":"+os.Getenv("PATH"))
+
+	_, err := sshRun("e2e", "/keys/id_e2e", "append-data", nil)
+	if err == nil {
+		t.Fatalf("expected remote failure to propagate")
+	}
+	raw, readErr := os.ReadFile(runLog)
+	if readErr != nil {
+		t.Fatalf("expected command to run once: %v", readErr)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) != 1 || lines[0] != "socket=present" {
+		t.Fatalf("expected one run with healthy socket present, got %q", string(raw))
+	}
+	if _, statErr := os.Lstat(sock); statErr != nil {
+		t.Fatalf("expected healthy socket to remain: %v", statErr)
 	}
 }

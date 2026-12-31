@@ -62,6 +62,7 @@ const (
 	defaultWorkerPollInterval  = 250 * time.Millisecond
 	defaultWorkerProbeInterval = 2 * time.Second
 	workerDeadConfirmations    = 2
+	sshControlCheckTimeout     = 5 * time.Second
 )
 
 func sshControlSocketPath(home, user, sshKey string) string {
@@ -104,7 +105,24 @@ func sshControlArgs(user, sshKey string) []string {
 	return sshControlArgsForHome(home, user, sshKey)
 }
 
-func removeSSHControlSocket(user, sshKey string) bool {
+func sshControlSocketHealthy(ctx context.Context, user, sshKey, sock string) (bool, bool) {
+	checkCtx, cancel := context.WithTimeout(ctx, sshControlCheckTimeout)
+	defer cancel()
+	args := append(SSHBaseArgs(user, sshKey), "-O", "check", "-o", "ControlPath="+sock)
+	if err := exec.CommandContext(checkCtx, "ssh", args...).Run(); err == nil {
+		return true, true
+	} else if checkCtx.Err() != nil {
+		return false, false
+	} else {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			return false, true
+		}
+		return false, false
+	}
+}
+
+func pruneStaleSSHControlSocket(ctx context.Context, user, sshKey string, check func(context.Context, string, string, string) (bool, bool)) bool {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return false
@@ -117,32 +135,14 @@ func removeSSHControlSocket(user, sshKey string) bool {
 	if err != nil || info.Mode()&os.ModeSocket == 0 {
 		return false
 	}
+	if check == nil {
+		check = sshControlSocketHealthy
+	}
+	healthy, decisive := check(ctx, user, sshKey, sock)
+	if !decisive || healthy {
+		return false
+	}
 	return os.Remove(sock) == nil
-}
-
-func isStaleSSHControlSocketOutput(output string) bool {
-	lower := strings.ToLower(output)
-	for _, marker := range []string{
-		"control socket connect(",
-		"mux_client_",
-		"master refused session request",
-	} {
-		if strings.Contains(lower, marker) {
-			return true
-		}
-	}
-	return false
-}
-
-func sshRunWithRetry(ctx context.Context, run func(context.Context) ([]byte, error), dropSocket func() bool) ([]byte, error) {
-	out, err := run(ctx)
-	if err == nil || ctx.Err() != nil || !isStaleSSHControlSocketOutput(string(out)) {
-		return out, err
-	}
-	if dropSocket == nil || !dropSocket() {
-		return out, err
-	}
-	return run(ctx)
 }
 
 func sshRun(user, sshKey, remoteCmd string, stdin []byte) ([]byte, error) {
@@ -150,23 +150,20 @@ func sshRun(user, sshKey, remoteCmd string, stdin []byte) ([]byte, error) {
 }
 
 func sshRunContext(ctx context.Context, user, sshKey, remoteCmd string, stdin []byte) ([]byte, error) {
-	return sshRunWithRetry(
-		ctx,
-		func(c context.Context) ([]byte, error) {
-			base := SSHBaseArgs(user, sshKey)
-			ctrl := sshControlArgs(user, sshKey)
-			args := make([]string, 0, len(ctrl)+len(base)+1)
-			args = append(args, ctrl...)
-			args = append(args, base...)
-			args = append(args, remoteCmd)
-			cmd := exec.CommandContext(c, "ssh", args...)
-			if stdin != nil {
-				cmd.Stdin = bytes.NewReader(stdin)
-			}
-			return cmd.CombinedOutput()
-		},
-		func() bool { return removeSSHControlSocket(user, sshKey) },
-	)
+	if ctx.Err() == nil {
+		pruneStaleSSHControlSocket(ctx, user, sshKey, nil)
+	}
+	base := SSHBaseArgs(user, sshKey)
+	ctrl := sshControlArgs(user, sshKey)
+	args := make([]string, 0, len(ctrl)+len(base)+1)
+	args = append(args, ctrl...)
+	args = append(args, base...)
+	args = append(args, remoteCmd)
+	cmd := exec.CommandContext(ctx, "ssh", args...)
+	if stdin != nil {
+		cmd.Stdin = bytes.NewReader(stdin)
+	}
+	return cmd.CombinedOutput()
 }
 
 func ensureRemoteBinary(user, sshKey, sharedRoot string, runSSH sshRunFunc) (string, error) {
