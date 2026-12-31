@@ -125,6 +125,20 @@ func writeGitHubOutputMode(mode string) {
 	_, _ = fmt.Fprintf(f, "mode=%s\n", mode)
 }
 
+func autoPrepFailureOutcome(prepErr error, prepRC int, fallbackFG bool, unavailableExit int) (string, int, string) {
+	if prepErr != nil && isOffscreenPreflightError(prepErr) {
+		detail := firstLine(prepErr.Error())
+		if fallbackFG {
+			return "foreground", 0, "offscreen preflight failed, foreground fallback enabled: " + detail
+		}
+		return "unavailable", unavailableExit, detail
+	}
+	if prepRC != 0 {
+		return "", prepRC, ""
+	}
+	return "", 1, ""
+}
+
 func RunAuto(argv []string) int {
 	cfgPath := preScanConfigFlag(argv)
 	cfg := LoadConfig(cfgPath)
@@ -225,14 +239,20 @@ func RunAuto(argv []string) int {
 	default:
 		prep, prepRC, prepErr := prepareOffscreenRun(effectiveUser, decision.UID, ExpandHome(*flagSharedRoot), *flagTimeout, *flagNoGUILock, false, nil)
 		if prepErr != nil || prepRC != 0 {
-			if prepRC != 0 {
-				return prepRC
+			mode, rc, reason := autoPrepFailureOutcome(prepErr, prepRC, *flagFallbackFG, *flagUnavailableExit)
+			switch mode {
+			case "foreground":
+				return runFG(reason, true)
+			case "unavailable":
+				writeGitHubOutputMode("unavailable")
+				fmt.Fprintf(os.Stderr, "[aquarun] mode=unavailable (%s); refusing to hijack primary desktop (exit %d)\n", reason, rc)
+				return rc
+			default:
+				if prepErr != nil {
+					fmt.Fprintf(os.Stderr, "[aquarun] ERROR: %v\n", prepErr)
+				}
+				return rc
 			}
-			if *flagFallbackFG && isOffscreenPreflightError(prepErr) {
-				return runFG("offscreen preflight failed, foreground fallback enabled: "+firstLine(prepErr.Error()), true)
-			}
-			fmt.Fprintf(os.Stderr, "[aquarun] mode=unavailable (%s); refusing to hijack primary desktop (exit %d)\n", firstLine(prepErr.Error()), *flagUnavailableExit)
-			return *flagUnavailableExit
 		}
 		defer prep.Release()
 		forward := []string{
