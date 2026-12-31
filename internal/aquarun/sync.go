@@ -3,7 +3,9 @@ package aquarun
 import (
 	"crypto/sha1"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -99,7 +101,34 @@ func SyncWorkspace(root, user, sshKey, sharedRoot string, preservePaths, extraEx
 	return dest, nil
 }
 
+func sanitizeSyncBackRelPath(raw string) (string, error) {
+	if strings.ContainsRune(raw, '\x00') {
+		return "", errors.New("sync-back path contains NUL byte")
+	}
+	trimmed := strings.Trim(strings.TrimSpace(raw), "/")
+	if trimmed == "" || trimmed == "." {
+		return "", errors.New("sync-back path is empty")
+	}
+	if strings.Contains(trimmed, "\\") {
+		return "", fmt.Errorf("sync-back path %q contains backslash", raw)
+	}
+	for _, seg := range strings.Split(trimmed, "/") {
+		if seg == ".." {
+			return "", fmt.Errorf("sync-back path %q escapes workspace root", raw)
+		}
+	}
+	cleaned := filepath.ToSlash(filepath.Clean(trimmed))
+	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.HasPrefix(cleaned, "/") {
+		return "", fmt.Errorf("sync-back path %q escapes workspace root", raw)
+	}
+	return cleaned, nil
+}
+
 func BuildSyncBackArgs(remoteRoot, localRoot, relPath, user, sshKey string) []string {
+	cleanRel, err := sanitizeSyncBackRelPath(relPath)
+	if err != nil {
+		return nil
+	}
 	rsh := []string{"ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new"}
 	if key := ExpandHome(sshKey); key != "" {
 		rsh = append(rsh, "-i", key)
@@ -108,28 +137,93 @@ func BuildSyncBackArgs(remoteRoot, localRoot, relPath, user, sshKey string) []st
 	for i, part := range rsh {
 		quotedRsh[i] = ShellQuote(part)
 	}
-	cleanRel := strings.Trim(strings.TrimSpace(relPath), "/")
 	remoteSrc := fmt.Sprintf("%s@127.0.0.1:%s/", user, filepath.Join(remoteRoot, cleanRel))
 	localDst := filepath.Join(localRoot, cleanRel) + "/"
-	return []string{"-a", "-e", strings.Join(quotedRsh, " "), remoteSrc, localDst}
+	return []string{
+		"-r", "-t",
+		"--no-links", "--no-devices", "--no-specials", "--no-owner", "--no-group",
+		"-e", strings.Join(quotedRsh, " "),
+		remoteSrc, localDst,
+	}
+}
+
+func sanitizeSyncedBackTree(root string) error {
+	info, err := os.Lstat(root)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return os.Remove(root)
+	}
+	if !info.IsDir() {
+		return nil
+	}
+	return filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		st, err := os.Lstat(path)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return err
+		}
+		mode := st.Mode()
+		if mode&os.ModeSymlink != 0 || (!mode.IsRegular() && !mode.IsDir()) {
+			if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+				return err
+			}
+			return nil
+		}
+		if mode&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky) != 0 {
+			if err := os.Chmod(path, mode.Perm()); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 func SyncBackWorkspacePaths(remoteRoot, localRoot, user, sshKey string, relPaths []string) {
-	for _, rel := range cleanRelPaths(relPaths) {
+	absLocalRoot, rootErr := filepath.Abs(localRoot)
+	if rootErr != nil {
+		absLocalRoot = filepath.Clean(localRoot)
+	}
+	for _, rawRel := range cleanRelPaths(relPaths) {
+		rel, err := sanitizeSyncBackRelPath(rawRel)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "[aquarun] WARN: skipping unsafe sync-back path %q: %v\n", rawRel, err)
+			continue
+		}
+		localDir := filepath.Join(absLocalRoot, filepath.FromSlash(rel))
+		if relCheck, err := filepath.Rel(absLocalRoot, localDir); err != nil || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(os.PathSeparator)) {
+			fmt.Fprintf(os.Stderr, "[aquarun] WARN: skipping sync-back path outside local root: %q\n", rawRel)
+			continue
+		}
 		remoteDir := filepath.Join(remoteRoot, rel)
 		checkCmd := fmt.Sprintf("[ -d %s ] && echo EXISTS", ShellQuote(remoteDir))
 		out, err := sshRun(user, sshKey, checkCmd, nil)
 		if err != nil || !strings.Contains(string(out), "EXISTS") {
 			continue
 		}
-		localDir := filepath.Join(localRoot, rel)
 		if err := os.MkdirAll(localDir, 0o755); err != nil {
 			fmt.Fprintf(os.Stderr, "[aquarun] WARN: create sync-back dir %s: %v\n", localDir, err)
 			continue
 		}
-		args := BuildSyncBackArgs(remoteRoot, localRoot, rel, user, sshKey)
+		args := BuildSyncBackArgs(remoteRoot, absLocalRoot, rel, user, sshKey)
+		if len(args) == 0 {
+			continue
+		}
 		if out, err := exec.Command("rsync", args...).CombinedOutput(); err != nil {
 			fmt.Fprintf(os.Stderr, "[aquarun] WARN: sync-back %s failed: %v (%s)\n", rel, err, strings.TrimSpace(string(out)))
+			continue
+		}
+		if err := sanitizeSyncedBackTree(localDir); err != nil {
+			fmt.Fprintf(os.Stderr, "[aquarun] WARN: sanitize sync-back %s failed: %v\n", rel, err)
 		}
 	}
 }

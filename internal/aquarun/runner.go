@@ -31,29 +31,30 @@ type JobSpec struct {
 }
 
 type RunOptions struct {
-	User          string
-	UID           int
-	SSHKey        string
-	SharedRoot    string
-	Workdir       string
-	WorkspaceRoot string
-	Command       []string
-	EnvVars       map[string]string
-	Timeout       int
-	UseMise       bool
-	PreservePaths []string
-	SyncBackPaths []string
-	ExtraPaths    []string
-	Output        io.Writer
-	NoGUILock     bool
-	sshRunFn      func(user, sshKey, remoteCmd string, stdin []byte) ([]byte, error)
-	probeWorkerFn func(ctx context.Context, user, sshKey string, uid int, label string) (LaunchdStatus, error)
-	pollInterval  time.Duration
-	probeInterval time.Duration
-	nowFn         func() time.Time
-	preflightFn   func(user string) error
-	GUILockHeld   bool
-	PreflightDone bool
+	User            string
+	UID             int
+	SSHKey          string
+	SharedRoot      string
+	Workdir         string
+	WorkspaceRoot   string
+	Command         []string
+	EnvVars         map[string]string
+	Timeout         int
+	MemoryAdmission string
+	UseMise         bool
+	PreservePaths   []string
+	SyncBackPaths   []string
+	ExtraPaths      []string
+	Output          io.Writer
+	NoGUILock       bool
+	sshRunFn        func(user, sshKey, remoteCmd string, stdin []byte) ([]byte, error)
+	probeWorkerFn   func(ctx context.Context, user, sshKey string, uid int, label string) (LaunchdStatus, error)
+	pollInterval    time.Duration
+	probeInterval   time.Duration
+	nowFn           func() time.Time
+	preflightFn     func(user string) error
+	GUILockHeld     bool
+	PreflightDone   bool
 }
 
 type sshRunFunc func(user, sshKey, remoteCmd string, stdin []byte) ([]byte, error)
@@ -227,8 +228,8 @@ func RunInAquaSession(opts RunOptions) (int, error) {
 	if nowFn == nil {
 		nowFn = time.Now
 	}
-	prep, prepRC, prepErr := prepareOffscreenRun(
-		opts.User, opts.UID, opts.SharedRoot, opts.Timeout,
+	prep, prepRC, prepErr := prepareOffscreenRunWithAdmission(
+		opts.User, opts.UID, opts.SharedRoot, opts.Timeout, opts.MemoryAdmission,
 		opts.NoGUILock || opts.GUILockHeld, opts.PreflightDone, opts.preflightFn,
 	)
 	if prepErr != nil {

@@ -129,24 +129,25 @@ func runCommand(argv []string, prep *offscreenPrep) int {
 	}
 
 	var (
-		flagConfig     = fs.String("config", cfgPath, "Path to JSON config file")
-		flagDoctor     = fs.Bool("doctor", false, "Diagnose prerequisites step-by-step with exact fix commands")
-		flagFix        = fs.Bool("fix", false, "Automatically apply safe non-sudo fixes when running --doctor")
-		flagJSON       = fs.Bool("json", false, "Output JSON (supported by doctor)")
-		flagCheck      = fs.Bool("check", false, "Fast preflight check (Aqua session, SSH, and Metal GPU)")
-		flagUser       = fs.String("user", envOr("AQUARUN_USER", cfg.User), "Secondary macOS username")
-		flagSSHKey     = fs.String("ssh-key", envOr("AQUARUN_SSH_KEY", cfg.SSHKey), "SSH private key path")
-		flagSharedRoot = fs.String("shared-root", envOr("AQUARUN_SHARED_ROOT", cfg.SharedRoot), "Shared APFS root directory")
-		flagTimeout    = fs.Int("timeout", envIntOr("AQUARUN_TIMEOUT", cfg.Timeout), "Execution timeout in seconds")
-		flagNoSync     = fs.Bool("no-sync", false, "Skip workspace rsync and run inside /tmp")
-		flagNoMise     = fs.Bool("no-mise", false, "Skip automatic mise trust/install")
-		flagNoGUILock  = fs.Bool("no-gui-lock", envBool("AQUARUN_NO_GUI_LOCK"), "Skip the per-user GUI session lock")
-		preserveFlags  stringList
-		syncBackFlags  stringList
-		excludeFlags   stringList
-		extraPathFlags stringList
-		envFlags       stringList
-		assetFlags     stringList
+		flagConfig          = fs.String("config", cfgPath, "Path to JSON config file")
+		flagDoctor          = fs.Bool("doctor", false, "Diagnose prerequisites step-by-step with exact fix commands")
+		flagFix             = fs.Bool("fix", false, "Automatically apply safe non-sudo fixes when running --doctor")
+		flagJSON            = fs.Bool("json", false, "Output JSON (supported by doctor)")
+		flagCheck           = fs.Bool("check", false, "Fast preflight check (Aqua session, SSH, and Metal GPU)")
+		flagUser            = fs.String("user", envOr("AQUARUN_USER", cfg.User), "Secondary macOS username")
+		flagSSHKey          = fs.String("ssh-key", envOr("AQUARUN_SSH_KEY", cfg.SSHKey), "SSH private key path")
+		flagSharedRoot      = fs.String("shared-root", envOr("AQUARUN_SHARED_ROOT", cfg.SharedRoot), "Shared APFS root directory")
+		flagTimeout         = fs.Int("timeout", envIntOr("AQUARUN_TIMEOUT", cfg.Timeout), "Execution timeout in seconds")
+		flagMemoryAdmission = fs.String("memory-admission", envOr("AQUARUN_MEMORY_ADMISSION", cfg.MemoryAdmission), "Host memory pressure admission policy (critical, warn, off)")
+		flagNoSync          = fs.Bool("no-sync", false, "Skip workspace rsync and run inside /tmp")
+		flagNoMise          = fs.Bool("no-mise", false, "Skip automatic mise trust/install")
+		flagNoGUILock       = fs.Bool("no-gui-lock", envBool("AQUARUN_NO_GUI_LOCK"), "Skip the per-user GUI session lock")
+		preserveFlags       stringList
+		syncBackFlags       stringList
+		excludeFlags        stringList
+		extraPathFlags      stringList
+		envFlags            stringList
+		assetFlags          stringList
 	)
 	fs.Var(&preserveFlags, "preserve-path", "Relative path kept across syncs & granted caller ACL (repeatable)")
 	fs.Var(&syncBackFlags, "sync-back", "Relative directory synced back from offscreen workspace after run, even on failure (repeatable)")
@@ -208,12 +209,21 @@ func runCommand(argv []string, prep *offscreenPrep) int {
 		return 2
 	}
 
+	memoryAdmission, memErr := NormalizeMemoryAdmission(*flagMemoryAdmission)
+	if memErr != nil {
+		fmt.Fprintf(os.Stderr, "[aquarun] ERROR: %v\n", memErr)
+		return 2
+	}
+
 	if prep == nil {
 		var prepRC int
 		var prepErr error
-		prep, prepRC, prepErr = prepareOffscreenRun(user, uid, sharedRoot, *flagTimeout, *flagNoGUILock, false, nil)
+		prep, prepRC, prepErr = prepareOffscreenRunWithAdmission(user, uid, sharedRoot, *flagTimeout, memoryAdmission, *flagNoGUILock, false, nil)
 		if prepErr != nil {
 			fmt.Fprintf(os.Stderr, "[aquarun] ERROR: %v\n", prepErr)
+			if errors.Is(prepErr, ErrMemoryPressureAdmission) {
+				return DefaultUnavailableExitCode
+			}
 			if isOffscreenPreflightError(prepErr) {
 				return 2
 			}
@@ -285,22 +295,23 @@ func runCommand(argv []string, prep *offscreenPrep) int {
 	fmt.Printf("[aquarun] Running in %s gui/%d: %s\n", user, uid, strings.Join(quoted, " "))
 
 	rc, runErr := RunInAquaSession(RunOptions{
-		User:          user,
-		UID:           uid,
-		SSHKey:        sshKey,
-		SharedRoot:    sharedRoot,
-		Workdir:       workdir,
-		WorkspaceRoot: workspaceRoot,
-		Command:       cmdArgs,
-		EnvVars:       envVars,
-		Timeout:       *flagTimeout,
-		UseMise:       !*flagNoMise,
-		PreservePaths: preservePaths,
-		SyncBackPaths: syncBackPaths,
-		ExtraPaths:    extraPaths,
-		NoGUILock:     *flagNoGUILock,
-		GUILockHeld:   true,
-		PreflightDone: true,
+		User:            user,
+		UID:             uid,
+		SSHKey:          sshKey,
+		SharedRoot:      sharedRoot,
+		Workdir:         workdir,
+		WorkspaceRoot:   workspaceRoot,
+		Command:         cmdArgs,
+		EnvVars:         envVars,
+		Timeout:         *flagTimeout,
+		MemoryAdmission: memoryAdmission,
+		UseMise:         !*flagNoMise,
+		PreservePaths:   preservePaths,
+		SyncBackPaths:   syncBackPaths,
+		ExtraPaths:      extraPaths,
+		NoGUILock:       *flagNoGUILock,
+		GUILockHeld:     true,
+		PreflightDone:   true,
 	})
 	if workspaceRoot != "" && localRoot != "" && len(syncBackPaths) > 0 {
 		SyncBackWorkspacePaths(workspaceRoot, localRoot, user, sshKey, syncBackPaths)

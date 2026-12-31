@@ -579,6 +579,38 @@ func TestTopologyBidirectionalVerification(t *testing.T) {
 	mustContainFile(t, root, "internal/aquarun/setup_privileged.go", sshNode.AuthorizedKeyRestriction)
 	mustContainFile(t, root, "internal/aquarun/config.go", "@127.0.0.1", "BatchMode=yes", "StrictHostKeyChecking=accept-new")
 	mustContainFile(t, root, "internal/aquarun/sync.go", "BatchMode=yes", "StrictHostKeyChecking=accept-new", "@127.0.0.1")
+	syncBackLink := links["loopback_rsync_sync_back"]
+	if syncBackLink.BindScope != "loopback" || syncBackLink.Host != "127.0.0.1" || syncBackLink.Port != 22 || syncBackLink.Protocol != "rsync+ssh" {
+		t.Fatalf("unexpected loopback_rsync_sync_back link: %+v", syncBackLink)
+	}
+	syncBackRequired := map[string]bool{
+		"BatchMode=yes":                    false,
+		"StrictHostKeyChecking=accept-new": false,
+		"sync-back-no-links-specials":      false,
+		"sync-back-strip-suid-sgid":        false,
+		"sync-back-reject-traversal":       false,
+	}
+	for _, control := range syncBackLink.SecurityControls {
+		if _, ok := syncBackRequired[control]; !ok {
+			t.Fatalf("unmapped loopback_rsync_sync_back control %q", control)
+		}
+		syncBackRequired[control] = true
+		switch control {
+		case "BatchMode=yes", "StrictHostKeyChecking=accept-new":
+			mustContainFile(t, root, "internal/aquarun/sync.go", control)
+		case "sync-back-no-links-specials":
+			mustContainFile(t, root, "internal/aquarun/sync.go", `"--no-links"`, `"--no-devices"`, `"--no-specials"`)
+		case "sync-back-strip-suid-sgid":
+			mustContainFile(t, root, "internal/aquarun/sync.go", "sanitizeSyncedBackTree", "os.ModeSetuid", "os.ModeSetgid")
+		case "sync-back-reject-traversal":
+			mustContainFile(t, root, "internal/aquarun/sync.go", "sanitizeSyncBackRelPath", `escapes workspace root`)
+		}
+	}
+	for req, seen := range syncBackRequired {
+		if !seen {
+			t.Fatalf("loopback_rsync_sync_back missing required security control %q", req)
+		}
+	}
 	for _, control := range links["loopback_ssh_control"].SecurityControls {
 		switch control {
 		case "BatchMode=yes", "StrictHostKeyChecking=accept-new":
@@ -634,6 +666,7 @@ func TestTopologyBidirectionalVerification(t *testing.T) {
 		"aes128-cbc-record-layer":      false,
 		"macos-keychain-only":          false,
 		"auth-failure-circuit-breaker": false,
+		"jittered-backoff":             false,
 		"per-user-rfb-unlock-flock":    false,
 	}
 	for _, control := range rfbLink.SecurityControls {
@@ -649,6 +682,8 @@ func TestTopologyBidirectionalVerification(t *testing.T) {
 			mustContainFile(t, root, "internal/aquarun/keychain.go", `"/usr/bin/security"`, `"aquarun.offscreen.vnc"`)
 		case "auth-failure-circuit-breaker":
 			mustContainFile(t, root, "internal/aquarun/rfb_keepalive.go", "maxRFBAuthFailures", "ErrRFBAuthFailed")
+		case "jittered-backoff":
+			mustContainFile(t, root, "internal/aquarun/rfb_keepalive.go", "rfbBackoffJitterPct", "rfbJitteredBackoff", "cryptoRandUnitFloat")
 		case "per-user-rfb-unlock-flock":
 			mustContainFile(t, root, "internal/aquarun/rfb_lock.go", "AcquireRFBUnlockLock", "syscall.LOCK_EX")
 			mustContainFile(t, root, "internal/aquarun/rfb_keepalive.go", "AcquireRFBUnlockLock")
@@ -661,6 +696,39 @@ func TestTopologyBidirectionalVerification(t *testing.T) {
 			t.Fatalf("loopback_rfb_headless missing required security control %q", req)
 		}
 	}
+	rfbCanary := links["loopback_rfb_canary"]
+	if rfbCanary.From != "aquarun_cli" || rfbCanary.To != "macos_screensharing" || rfbCanary.BindScope != "loopback" || rfbCanary.Host != "127.0.0.1" || rfbCanary.Port != screens.Port || rfbCanary.Protocol != "rfb-003.889-dh-canary" {
+		t.Fatalf("unexpected loopback_rfb_canary link: %+v", rfbCanary)
+	}
+	canaryRequired := map[string]bool{
+		"loopback-only-dial":  false,
+		"rfb-type30-dh":       false,
+		"no-credentials-sent": false,
+	}
+	for _, control := range rfbCanary.SecurityControls {
+		if _, ok := canaryRequired[control]; !ok {
+			t.Fatalf("unmapped loopback_rfb_canary control %q", control)
+		}
+		canaryRequired[control] = true
+		switch control {
+		case "loopback-only-dial":
+			mustContainFile(t, root, "internal/aquarun/rfb_canary.go", "ValidateLoopbackRFBAddr", "DefaultHeadlessRFBAddr")
+		case "rfb-type30-dh":
+			mustContainFile(t, root, "internal/aquarun/rfb_canary.go", "rfbSecurityTypeAppleDH", "ProbeRFBProtocolCanary")
+		case "no-credentials-sent":
+			canarySrc := mustRead(t, filepath.Join(root, "internal", "aquarun", "rfb_canary.go"))
+			if strings.Contains(canarySrc, "rfbSealARDCredentials") || strings.Contains(canarySrc, "ReadOffscreenKeychainPassword") {
+				t.Fatal("rfb_canary.go must not read or transmit credentials")
+			}
+		}
+	}
+	for req, seen := range canaryRequired {
+		if !seen {
+			t.Fatalf("loopback_rfb_canary missing required security control %q", req)
+		}
+	}
+	mustContainFile(t, root, "internal/aquarun/doctor.go", "rfbCanaryCheckFn", "CheckMemoryPressureDoctor")
+	mustContainFile(t, root, "internal/aquarun/admission.go", "ErrMemoryPressureAdmission", "kern.memorystatus_vm_pressure_level", "CheckMemoryAdmission")
 	rfbPreflight := links["loopback_rfb_preflight"]
 	if rfbPreflight.From != "aquarun_cli" || rfbPreflight.To != "macos_screensharing" || rfbPreflight.BindScope != "loopback" || rfbPreflight.Host != "127.0.0.1" || rfbPreflight.Port != screens.Port || rfbPreflight.Protocol != "rfb-003.889-dh-aes" {
 		t.Fatalf("unexpected loopback_rfb_preflight link: %+v", rfbPreflight)
