@@ -340,6 +340,7 @@ func TestRunInAquaSessionBoundsSlowProbeByDeadline(t *testing.T) {
 	})
 	opts.Timeout = 1
 	opts.probeInterval = 600 * time.Millisecond
+	opts.pollInterval = 0
 
 	start := time.Now()
 	rc, err := RunInAquaSession(opts)

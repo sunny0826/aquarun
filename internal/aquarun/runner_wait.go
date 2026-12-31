@@ -126,6 +126,16 @@ func waitForWorker(opts workerWaitOptions) (int, error) {
 			if waitCtx.Err() != nil {
 				return interrupted()
 			}
+			if !opts.Now().Before(deadline) {
+				drainLog()
+				if rc, done, readErr := readWorkerExitCode(opts.ExitFile); readErr != nil {
+					return 1, readErr
+				} else if done {
+					return rc, nil
+				}
+				fmt.Fprintf(os.Stderr, "\n[aquarun] Timed out after %ds\n", opts.Timeout)
+				return 124, nil
+			}
 			if probeErr != nil && !errors.Is(probeErr, errWorkerDomainGone) {
 				deadConfirmations = 0
 			} else if probeErr == nil && status.Running() {
