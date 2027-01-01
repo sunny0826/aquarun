@@ -553,11 +553,13 @@ func parseRunnerUpArgs(argv []string, cfgPath string) (UpOptions, *runnerCLIFlag
 		flagDryRun         = fs.Bool("dry-run", false, "Preview planned actions without changing host state")
 		labels             stringList
 		extraPaths         stringList
+		unsetExtraPaths    stringList
 		envFlags           stringList
 		unsetEnvFlags      stringList
 	)
 	fs.Var(&labels, "labels", "Additional runner labels (comma-separated, repeatable)")
 	fs.Var(&extraPaths, "extra-path", "Additional PATH entry for the LaunchAgent (repeatable)")
+	fs.Var(&unsetExtraPaths, "unset-extra-path", "Remove PATH entry from an existing runner (repeatable)")
 	fs.Var(&envFlags, "env", "Environment variable KEY=VALUE for the runner (repeatable)")
 	fs.Var(&unsetEnvFlags, "unset-env", "Remove environment variable KEY from an existing runner (repeatable)")
 	positional, err := parseRunnerFlags(fs, argv)
@@ -620,6 +622,9 @@ func parseRunnerUpArgs(argv []string, cfgPath string) (UpOptions, *runnerCLIFlag
 	if err := validateUpEnvMutation(env, unsetEnvFlags); err != nil {
 		return UpOptions{}, nil, err
 	}
+	if err := validateUpExtraPathMutation(extraPaths, unsetExtraPaths); err != nil {
+		return UpOptions{}, nil, err
+	}
 	return UpOptions{
 		URL:                   rawURL,
 		RemoteName:            *flagRemoteName,
@@ -635,6 +640,7 @@ func parseRunnerUpArgs(argv []string, cfgPath string) (UpOptions, *runnerCLIFlag
 		Replace:               *flagReplace,
 		DisableUpdate:         *flagDisableUpdate,
 		ExtraPaths:            extraPaths,
+		UnsetExtraPaths:       unsetExtraPaths,
 		UnsetEnv:              unsetEnvFlags,
 		Env:                   env,
 		TokenOptions:          runnerTokenOptions(*flagToken, *flagTokenStdin),
@@ -766,11 +772,13 @@ func runRunnerAdd(argv []string) int {
 		flagTokenStdin     = fs.Bool("token-stdin", false, "Read runner registration token from stdin")
 		labels             stringList
 		extraPaths         stringList
+		unsetExtraPaths    stringList
 		envFlags           stringList
 		unsetEnvFlags      stringList
 	)
 	fs.Var(&labels, "labels", "Additional runner labels (comma-separated, repeatable)")
 	fs.Var(&extraPaths, "extra-path", "Additional PATH entry for the LaunchAgent (repeatable)")
+	fs.Var(&unsetExtraPaths, "unset-extra-path", "Remove PATH entry from an existing runner (repeatable)")
 	fs.Var(&envFlags, "env", "Environment variable KEY=VALUE for the runner (repeatable)")
 	fs.Var(&unsetEnvFlags, "unset-env", "Remove environment variable KEY from an existing runner (repeatable)")
 	positional, err := parseRunnerFlags(fs, argv)

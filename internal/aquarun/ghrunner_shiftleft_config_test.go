@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -11,9 +12,24 @@ import (
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
+
+type transientReadFailHost struct {
+	*fakeRunnerHost
+	failPath string
+	failed   bool
+}
+
+func (h *transientReadFailHost) ReadFile(path string) ([]byte, error) {
+	if path == h.failPath && !h.failed {
+		h.failed = true
+		return nil, errors.New("transient read error")
+	}
+	return h.fakeRunnerHost.ReadFile(path)
+}
 
 func parsePlistEnvMapForTest(t *testing.T, plistBytes []byte) map[string]string {
 	t.Helper()
@@ -492,5 +508,238 @@ func TestShiftLeftRunnerConfigTruthDriftTmpdirRollbackAndRetry(t *testing.T) {
 		if !seenRunnerTmp || !seenSockTmp {
 			t.Fatalf("RunHookComplete must clean both _aquarun/tmp and socket-safe tmp: cleaned=%v", cleanedPaths)
 		}
+	})
+
+	t.Run("r1_review_regressions_proxy_literal_retry_hook_adopt_path_read_migration", func(t *testing.T) {
+		const testHome = "/Users/ci"
+		const testURL = "https://github.com/acme/demo"
+		newLive := func(t *testing.T) (*RunnerManager, *fakeRunnerHost, string) {
+			t.Helper()
+			for _, k := range passthroughEnvKeys {
+				t.Setenv(k, "")
+			}
+			h := newFakeHost(RunnerModeHost, "ci", 501, testHome)
+			m, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeHost: h}, nil)
+			m.Sleep = func(time.Duration) {}
+			m.FlagMode = RunnerModeHost
+			m.WatchdogHost = h
+			m.AquarunBin = "/usr/local/bin/aquarun"
+			d := RunnerInstallDir(testHome, "demo")
+			seedFakeRunner(t, h, testHome, RunnerRecord{ID: "demo", Dir: d, NoJobHooks: true}, seedRunnerOptions{
+				createDir:   true,
+				createPlist: true,
+				configSH:    true,
+				dotRunner:   dotRunnerFixture("demo", testURL),
+				launchd:     &LaunchdStatus{Loaded: true, PID: 4242, State: "running"},
+			})
+			return m, h, d
+		}
+
+		t.Run("proxy_userinfo_redacted_in_rollback_and_audit", func(t *testing.T) {
+			m, h, _ := newLive(t)
+			marker := "secret-proxy-pass-999"
+			if rec, err := m.Up(UpOptions{URL: testURL, ID: "demo", Env: map[string]string{"HTTPS_PROXY": "http://ci:" + marker + "@proxy.invalid:3128"}}); err != nil || !rec.OK {
+				t.Fatalf("Up proxy failed: err=%v rec=%+v", err, rec)
+			}
+			h.runFn = func(string, []byte) ([]byte, error) { return []byte("ok"), nil }
+			rmRec, err := m.Remove("demo", RemoveOptions{TokenOptions: TokenOptions{Token: "rm-tok", Getenv: envLookupNone}})
+			if err != nil || !rmRec.OK {
+				t.Fatalf("Remove failed: err=%v rec=%+v", err, rmRec)
+			}
+			auditRaw, err := os.ReadFile(m.EventsPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(rmRec.RollbackCommand, marker) || strings.Contains(string(auditRaw), marker) {
+				t.Fatalf("proxy userinfo leaked: rollback=%q audit=%q", rmRec.RollbackCommand, string(auditRaw))
+			}
+			if !strings.Contains(rmRec.RollbackCommand, "http://[REDACTED]@proxy.invalid:3128") {
+				t.Fatalf("expected redacted proxy URL in rollback: %q", rmRec.RollbackCommand)
+			}
+		})
+
+		t.Run("dotenv_preserves_literal_spaces_for_runner_listener", func(t *testing.T) {
+			m, h, d := newLive(t)
+			want := "/Users/Shared/Build Locks"
+			rec, err := m.Up(UpOptions{URL: testURL, ID: "demo", Env: map[string]string{"LOCK_DIR": want}})
+			if err != nil || !rec.OK {
+				t.Fatalf("Up spaced env failed: err=%v rec=%+v", err, rec)
+			}
+			found := false
+			for _, line := range strings.Split(string(h.files[d+"/.env"]), "\n") {
+				if k, got, ok := strings.Cut(line, "="); ok && k == "LOCK_DIR" {
+					found = true
+					if got != want {
+						t.Fatalf(".env value must be literal without shell quotes: got=%q want=%q", got, want)
+					}
+				}
+			}
+			if !found {
+				t.Fatalf("missing LOCK_DIR in .env: %q", string(h.files[d+"/.env"]))
+			}
+		})
+
+		t.Run("failed_bootout_rolls_back_config_so_retry_reloads", func(t *testing.T) {
+			m, h, _ := newLive(t)
+			h.bootoutErr = errors.New("launchctl unavailable")
+			if _, err := m.Up(UpOptions{URL: testURL, ID: "demo", Env: map[string]string{"LOCK_DIR": "/Users/Shared/ci"}}); err == nil {
+				t.Fatal("expected bootout failure")
+			}
+			h.bootoutErr = nil
+			rec, err := m.Up(UpOptions{URL: testURL, ID: "demo", Env: map[string]string{"LOCK_DIR": "/Users/Shared/ci"}})
+			if err != nil || !rec.OK {
+				t.Fatalf("retry Up failed: err=%v rec=%+v", err, rec)
+			}
+			if len(h.bootstrapped) == 0 {
+				t.Fatalf("retry Up skipped reload after failed bootout: rec=%+v", rec)
+			}
+		})
+
+		t.Run("hook_complete_custom_dir_outside_home_kills_detaches_and_cleans", func(t *testing.T) {
+			t.Setenv("HOME", testHome)
+			customDir := filepath.Join(t.TempDir(), "custom-installation-outside-home")
+			tmp := BuildRunnerIsolatedEnvForHome(testHome, customDir, nil, false)["TMPDIR"]
+			killed, detached, cleaned := false, false, false
+			_, rc := RunHookComplete(HookCompleteOptions{
+				ID:         "demo",
+				RunnerDir:  customDir,
+				SelfPID:    991,
+				TargetUID:  501,
+				JobTag:     "probe",
+				EventsPath: filepath.Join(t.TempDir(), "events"),
+				ListProcsFn: func(int) ([]HookProcessInfo, error) {
+					return []HookProcessInfo{{UID: 501, PID: 992, CWD: tmp + "/build", Command: "helper"}}, nil
+				},
+				SignalFn: func(int, syscall.Signal) error {
+					killed = true
+					return nil
+				},
+				AliveFn: func(int) bool { return false },
+				HdiutilInfoFn: func() ([]byte, error) {
+					return []byte(`<plist><dict><key>images</key><array><dict><key>system-entities</key><array><dict><key>mount-point</key><string>` + tmp + `/mount</string></dict></array></dict></array></dict></plist>`), nil
+				},
+				DetachDMGFn: func(string, bool) error {
+					detached = true
+					return nil
+				},
+				CleanTmpFn: func(p string) (int, error) {
+					if p == tmp {
+						cleaned = true
+					}
+					return 0, nil
+				},
+			})
+			if rc != 0 || !killed || !detached || !cleaned {
+				t.Fatalf("custom dir hook cleanup incomplete: rc=%d killed=%t detached=%t cleaned=%t tmp=%q", rc, killed, detached, cleaned, tmp)
+			}
+		})
+
+		t.Run("up_unset_env_applies_during_legacy_adopt", func(t *testing.T) {
+			for _, k := range passthroughEnvKeys {
+				t.Setenv(k, "")
+			}
+			h := newFakeHost(RunnerModeHost, "ci", 501, testHome)
+			m, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeHost: h}, nil)
+			m.Sleep = func(time.Duration) {}
+			m.FlagMode = RunnerModeHost
+			m.WatchdogHost = h
+			d := RunnerInstallDir(testHome, "demo")
+			seedLegacyRunner(t, h, testHome, legacySeedOptions{
+				Dir: d, AgentName: "demo", GitHubURL: testURL, RunsvcInBin: true, Env: "LOCK_DIR=/old\nKEEP_VAR=ok\n",
+			})
+			rec, err := m.Up(UpOptions{URL: testURL, ID: "demo", UnsetEnv: []string{"LOCK_DIR"}})
+			if err != nil || !rec.OK || rec.Runner == nil || !rec.Runner.Adopted {
+				t.Fatalf("Up adopt with --unset-env failed: err=%v rec=%+v", err, rec)
+			}
+			dotEnv := ParseDotEnv(string(h.files[d+"/.env"]))
+			if _, ok := dotEnv["LOCK_DIR"]; ok || dotEnv["KEEP_VAR"] != "ok" {
+				t.Fatalf("adopt must drop unset key and retain others: %+v", dotEnv)
+			}
+		})
+
+		t.Run("up_extra_path_rollback_removes_added_path", func(t *testing.T) {
+			m, h, d := newLive(t)
+			rec, err := m.Up(UpOptions{URL: testURL, ID: "demo", ExtraPaths: []string{"/ci/tools"}})
+			if err != nil || !rec.OK {
+				t.Fatalf("Up --extra-path failed: err=%v rec=%+v", err, rec)
+			}
+			args := strings.Fields(rec.RollbackCommand)
+			if len(args) < 4 || args[2] != "up" || !strings.Contains(rec.RollbackCommand, "--unset-extra-path /ci/tools") {
+				t.Fatalf("unexpected extra-path rollback command: %q", rec.RollbackCommand)
+			}
+			opts, _, err := parseRunnerUpArgs(args[3:], m.ConfigPath)
+			if err != nil {
+				t.Fatalf("parse rollback args failed: %v", err)
+			}
+			opts.WaitOnlineSec = 0
+			rb, err := m.Up(opts)
+			if err != nil || !rb.OK {
+				t.Fatalf("replay rollback failed: err=%v rec=%+v", err, rb)
+			}
+			if strings.Contains(string(h.files[d+"/.path"]), "/ci/tools") {
+				t.Fatalf(".path still contains rolled-back extra path: %q", string(h.files[d+"/.path"]))
+			}
+			plistEnv := parsePlistEnvMapForTest(t, h.files[RunnerPlistPath(testHome, "demo")])
+			if strings.Contains(plistEnv["PATH"], "/ci/tools") {
+				t.Fatalf("plist PATH still contains rolled-back extra path: %q", plistEnv["PATH"])
+			}
+		})
+
+		t.Run("transient_dotenv_read_error_fails_closed_without_clobbering", func(t *testing.T) {
+			m, h, d := newLive(t)
+			h.files[d+"/.env"] = []byte("JAVA_HOME=/tools/jdk\n")
+			fault := &transientReadFailHost{fakeRunnerHost: h, failPath: d + "/.env"}
+			m.HostFactory = func(mode string) (RunnerHost, error) {
+				if mode != RunnerModeHost {
+					return nil, errors.New("unavailable")
+				}
+				return fault, nil
+			}
+			if rec, err := m.Restart("demo", false, 0, false, false); err == nil || rec.OK {
+				t.Fatalf("Restart must fail closed when existing .env cannot be read: err=%v rec=%+v", err, rec)
+			}
+			if !strings.Contains(string(h.files[d+"/.env"]), "JAVA_HOME=/tools/jdk") {
+				t.Fatalf("Restart clobbered .env after read error: %q", string(h.files[d+"/.env"]))
+			}
+		})
+
+		t.Run("legacy_plist_passthrough_proxy_migrates_once_and_stays_unsettable", func(t *testing.T) {
+			for _, k := range passthroughEnvKeys {
+				t.Setenv(k, "")
+			}
+			t.Setenv("HTTPS_PROXY", "http://proxy.invalid:3128")
+			h := newFakeHost(RunnerModeHost, "ci", 501, testHome)
+			m, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeHost: h}, nil)
+			m.Sleep = func(time.Duration) {}
+			m.FlagMode = RunnerModeHost
+			m.WatchdogHost = h
+			d := RunnerInstallDir(testHome, "demo")
+			seedFakeRunner(t, h, testHome, RunnerRecord{ID: "demo", Dir: d, NoJobHooks: true}, seedRunnerOptions{
+				createDir:   true,
+				createPlist: true,
+				configSH:    true,
+				dotRunner:   dotRunnerFixture("demo", testURL),
+				launchd:     &LaunchdStatus{Loaded: true, PID: 4242, State: "running"},
+			})
+			plistPath := RunnerPlistPath(testHome, "demo")
+			if parsePlistEnvMapForTest(t, h.files[plistPath])["HTTPS_PROXY"] == "" {
+				t.Fatal("expected initial legacy plist proxy")
+			}
+			if rec, err := m.Restart("demo", false, 0, false, false); err != nil || !rec.OK {
+				t.Fatalf("Restart failed: err=%v rec=%+v", err, rec)
+			}
+			if got := parsePlistEnvMapForTest(t, h.files[plistPath])["HTTPS_PROXY"]; got != "http://proxy.invalid:3128" {
+				t.Fatalf("Restart lost legacy plist HTTPS_PROXY: %q", got)
+			}
+			if rec, err := m.Up(UpOptions{URL: testURL, ID: "demo", UnsetEnv: []string{"HTTPS_PROXY"}}); err != nil || !rec.OK {
+				t.Fatalf("Up --unset-env HTTPS_PROXY failed: err=%v rec=%+v", err, rec)
+			}
+			if rec, err := m.Restart("demo", false, 0, false, false); err != nil || !rec.OK {
+				t.Fatalf("Restart after unset failed: err=%v rec=%+v", err, rec)
+			}
+			if got := parsePlistEnvMapForTest(t, h.files[plistPath])["HTTPS_PROXY"]; got != "" {
+				t.Fatalf("explicitly unset HTTPS_PROXY resurrected on Restart: %q", got)
+			}
+		})
 	})
 }

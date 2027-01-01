@@ -332,6 +332,13 @@ func (m *RunnerManager) updateRunnerOn(id, mode, user string, opts UpdateOptions
 			_ = EnsureRunnerHookScripts(loc.entry.host, hookBin, id, loc.record.Dir, sessionType, loc.record.MinFreeDiskGB)
 		}
 	}
+	if migrateLegacyPlistPassthroughEnv(loc.entry.host, loc.home, &loc.record, nil) {
+		if err := WriteRunnerRecord(loc.entry.host, loc.home, loc.record); err != nil {
+			rec.Changes = changes
+			return m.failWithEvent(rec, fmt.Errorf("persist migrated runner env: %w", err), 1)
+		}
+		changes = append(changes, RunnerChange{Kind: "descriptor", Action: "write", Target: RunnerDescriptorPath(loc.home, id), Summary: "Migrated legacy plist passthrough env into runner descriptor"})
+	}
 	syncChanges, syncErr := syncRunnerConfigArtifacts(loc.entry.host, loc.home, loc.record, runnerSyncOptions{})
 	changes = append(changes, syncChanges...)
 	if syncErr != nil {

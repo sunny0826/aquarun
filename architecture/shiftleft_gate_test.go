@@ -140,6 +140,7 @@ func TestGovernanceUpReconcileCoversMutableConfigFields(t *testing.T) {
 		"Env",
 		"UnsetEnv",
 		"ExtraPaths",
+		"UnsetExtraPaths",
 		"NoIsolateDirs",
 		"NoJobHooks",
 		"MinFreeDiskGB",

@@ -363,13 +363,15 @@ type RunnerEvent struct {
 }
 
 var (
-	runnerSecretTokenRE  = regexp.MustCompile(`(?i)\b(gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,})\b`)
-	runnerSecretAssignRE = regexp.MustCompile(`(?i)\b([A-Za-z0-9_]*(?:token|secret|password|passwd|api[_-]?key)[A-Za-z0-9_]*)=([^\s]+)`)
+	runnerSecretTokenRE       = regexp.MustCompile(`(?i)\b(gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,})\b`)
+	runnerSecretAssignRE      = regexp.MustCompile(`(?i)\b([A-Za-z0-9_]*(?:token|secret|password|passwd|api[_-]?key)[A-Za-z0-9_]*)=([^\s]+)`)
+	runnerSecretURLUserinfoRE = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s@]+)@`)
 )
 
 func sanitizeRunnerEventText(s string) string {
 	s = runnerSecretTokenRE.ReplaceAllString(s, "[REDACTED]")
 	s = runnerSecretAssignRE.ReplaceAllString(s, "$1=[REDACTED]")
+	s = runnerSecretURLUserinfoRE.ReplaceAllString(s, "$1[REDACTED]@")
 	return s
 }
 

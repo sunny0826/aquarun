@@ -45,6 +45,7 @@ type AdoptOptions struct {
 	User          string
 	ExtraPaths    []string
 	Env           map[string]string
+	UnsetEnv      []string
 	NoIsolateDirs bool
 	NoJobHooks    bool
 	MinFreeDiskGB int
@@ -1035,13 +1036,19 @@ func (m *RunnerManager) adoptOne(entry runnerHostEntry, opts AdoptOptions, dir s
 	}
 
 	envPath := filepath.Join(dir, ".env")
-	existingEnv := ""
-	if raw, readErr := host.ReadFile(envPath); readErr == nil {
-		existingEnv = string(raw)
+	existingEnv, _, envReadErr := readOptionalRunnerFile(host, envPath)
+	if envReadErr != nil {
+		return abort(envReadErr)
+	}
+	unsetSet := make(map[string]bool, len(opts.UnsetEnv))
+	for _, rawKey := range opts.UnsetEnv {
+		if k := strings.TrimSpace(rawKey); k != "" {
+			unsetSet[k] = true
+		}
 	}
 	adoptedEnv := map[string]string{}
 	for k, v := range ParseDotEnv(existingEnv) {
-		if strings.TrimSpace(v) == "" {
+		if strings.TrimSpace(v) == "" || unsetSet[k] {
 			continue
 		}
 		if k == EnvHookJobStarted || k == EnvHookJobCompleted || k == EnvAquarunRunnerID || k == EnvAquarunRunnerDir {
@@ -1055,6 +1062,12 @@ func (m *RunnerManager) adoptOne(entry runnerHostEntry, opts AdoptOptions, dir s
 		}
 	}
 	persistedEnv := captureAmbientPassthroughEnv(adoptedEnv)
+	for k := range unsetSet {
+		delete(persistedEnv, k)
+	}
+	if len(persistedEnv) == 0 {
+		persistedEnv = nil
+	}
 
 	record := RunnerRecord{
 		ID:                  id,
@@ -1077,7 +1090,8 @@ func (m *RunnerManager) adoptOne(entry runnerHostEntry, opts AdoptOptions, dir s
 		CreatedAt:           m.now().UTC().Format(time.RFC3339),
 	}
 	syncChanges, syncErr := syncRunnerConfigArtifacts(host, home, record, runnerSyncOptions{
-		RecordDotEnvChange:  existingEnv != "" || len(persistedEnv) > 0 || !opts.NoIsolateDirs || !opts.NoJobHooks,
+		RemoveEnvKeys:       opts.UnsetEnv,
+		RecordDotEnvChange:  existingEnv != "" || len(persistedEnv) > 0 || len(opts.UnsetEnv) > 0 || !opts.NoIsolateDirs || !opts.NoJobHooks,
 		RecordDotPathChange: true,
 	})
 	if syncErr != nil {

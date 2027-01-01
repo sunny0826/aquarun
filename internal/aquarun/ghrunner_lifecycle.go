@@ -96,6 +96,7 @@ type AddOptions struct {
 	DisableUpdate bool
 	ExtraPaths    []string
 	Env           map[string]string
+	UnsetEnv      []string
 	TokenOptions  TokenOptions
 	DryRun        bool
 	Version       string
@@ -1110,6 +1111,14 @@ func (m *RunnerManager) Add(opts AddOptions) (RunnerReceipt, error) {
 		changes = append(changes, RunnerChange{Kind: "hook", Action: "write", Target: RunnerHooksDir(dir), Summary: "Wrote Pre/Post-Job hygiene hook scripts (0755)"})
 	}
 	persistedEnv := captureAmbientPassthroughEnv(opts.Env)
+	for _, rawKey := range opts.UnsetEnv {
+		if k := strings.TrimSpace(rawKey); k != "" {
+			delete(persistedEnv, k)
+		}
+	}
+	if len(persistedEnv) == 0 {
+		persistedEnv = nil
+	}
 	if err := host.ExtractTarGz(tarBytes, dir); err != nil {
 		return abort(fmt.Errorf("extract actions/runner archive: %w", err))
 	}
@@ -1153,6 +1162,7 @@ func (m *RunnerManager) Add(opts AddOptions) (RunnerReceipt, error) {
 		CreatedAt:     m.now().UTC().Format(time.RFC3339),
 	}
 	syncChanges, syncErr := syncRunnerConfigArtifacts(host, home, record, runnerSyncOptions{
+		RemoveEnvKeys:       opts.UnsetEnv,
 		RecordDotEnvChange:  true,
 		RecordDotPathChange: true,
 	})
@@ -1786,6 +1796,13 @@ func (m *RunnerManager) restartRunnerOn(id, mode, user string, waitSec int, forc
 		if hookBin, binErr := resolveHookBinary(loc.entry.host, loc.record.Dir, m.AquarunBin); binErr == nil {
 			_ = EnsureRunnerHookScripts(loc.entry.host, hookBin, id, loc.record.Dir, sessionType, loc.record.MinFreeDiskGB)
 		}
+	}
+	if migrateLegacyPlistPassthroughEnv(loc.entry.host, loc.home, &loc.record, nil) {
+		if err := WriteRunnerRecord(loc.entry.host, loc.home, loc.record); err != nil {
+			rec.Changes = changes
+			return m.failWithEvent(rec, fmt.Errorf("persist migrated runner env: %w", err), 1)
+		}
+		changes = append(changes, RunnerChange{Kind: "descriptor", Action: "write", Target: RunnerDescriptorPath(loc.home, id), Summary: "Migrated legacy plist passthrough env into runner descriptor"})
 	}
 	syncChanges, syncErr := syncRunnerConfigArtifacts(loc.entry.host, loc.home, loc.record, runnerSyncOptions{})
 	changes = append(changes, syncChanges...)

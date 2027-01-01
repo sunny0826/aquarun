@@ -142,6 +142,14 @@ func BuildProtectedPIDSet(procs []HookProcessInfo, selfPID int) map[int]bool {
 	return protected
 }
 
+func resolveRunnerHomeForHook(runnerDir string) string {
+	if inferred := inferUserHomeFromRunnerDir(runnerDir); inferred != "" {
+		return inferred
+	}
+	homeDir, _ := os.UserHomeDir()
+	return homeDir
+}
+
 func SelectOrphanProcesses(procs []HookProcessInfo, selfPID, targetUID int, runnerID, runnerDir, jobTag, githubRunID string) []HookProcessInfo {
 	protected := BuildProtectedPIDSet(procs, selfPID)
 	workDir := ""
@@ -151,7 +159,8 @@ func SelectOrphanProcesses(procs []HookProcessInfo, selfPID, targetUID int, runn
 		cleanDir := filepath.Clean(runnerDir)
 		workDir = filepath.Join(cleanDir, "_work")
 		isoDir = RunnerIsolatedRootDir(cleanDir)
-		if candidate := RunnerSocketSafeTmpDir("", cleanDir); candidate != "" && filepath.Clean(candidate) != filepath.Clean(RunnerIsolatedTmpDir(cleanDir)) {
+		hookHome := resolveRunnerHomeForHook(cleanDir)
+		if candidate := RunnerSocketSafeTmpDir(hookHome, cleanDir); candidate != "" && filepath.Clean(candidate) != filepath.Clean(RunnerIsolatedTmpDir(cleanDir)) {
 			sockTmpDir = candidate
 		}
 	}
@@ -203,7 +212,8 @@ func SelectRunnerDMGDetachTargets(plistXML []byte, runnerDir string) ([]string, 
 		filepath.Join(cleanDir, "_work"),
 		RunnerIsolatedRootDir(cleanDir),
 	}
-	if sockTmp := RunnerSocketSafeTmpDir("", cleanDir); sockTmp != "" && filepath.Clean(sockTmp) != filepath.Clean(RunnerIsolatedTmpDir(cleanDir)) {
+	hookHome := resolveRunnerHomeForHook(cleanDir)
+	if sockTmp := RunnerSocketSafeTmpDir(hookHome, cleanDir); sockTmp != "" && filepath.Clean(sockTmp) != filepath.Clean(RunnerIsolatedTmpDir(cleanDir)) {
 		allowedRoots = append(allowedRoots, filepath.Clean(sockTmp))
 	}
 	if resolved, err := filepath.EvalSymlinks(cleanDir); err == nil && resolved != "" && filepath.Clean(resolved) != cleanDir {
@@ -439,10 +449,7 @@ func RunHookComplete(opts HookCompleteOptions) (RunnerReceipt, int) {
 
 	cleanedTmp := 0
 	if runnerDir != "" {
-		homeDir := inferUserHomeFromRunnerDir(runnerDir)
-		if homeDir == "" {
-			homeDir, _ = os.UserHomeDir()
-		}
+		homeDir := resolveRunnerHomeForHook(runnerDir)
 		for _, tmpDir := range RunnerIsolatedTmpDirsForHome(homeDir, runnerDir) {
 			if !isAllowedRunnerTmpCleanupDir(tmpDir, homeDir, runnerDir) {
 				continue

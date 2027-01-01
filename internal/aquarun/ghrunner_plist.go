@@ -192,53 +192,22 @@ func validDotEnvKey(key string) bool {
 
 func formatDotEnvValue(value string) string {
 	value = strings.ReplaceAll(sanitizePlistValue(value), "\r", "")
-	value = strings.ReplaceAll(value, "\n", " ")
-	if value == "" {
-		return ""
-	}
-	safe := true
-	for i := 0; i < len(value); i++ {
-		c := value[i]
-		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.' || c == '/' || c == ':' || c == '@' || c == '%' || c == '+' || c == ',' || c == '='
-		if !ok {
-			safe = false
-			break
-		}
-	}
-	if safe {
-		return value
-	}
-	return "'" + strings.ReplaceAll(value, "'", `'\''`) + "'"
+	return strings.ReplaceAll(value, "\n", " ")
 }
 
 func formatDotEnvLine(key, value string) string {
 	return key + "=" + formatDotEnvValue(value)
 }
 
-func unquoteDotEnvValue(raw string) string {
-	val := strings.TrimSpace(raw)
-	if len(val) >= 2 && val[0] == '\'' && val[len(val)-1] == '\'' {
-		inner := val[1 : len(val)-1]
-		return strings.ReplaceAll(inner, `'\''`, `'`)
-	}
-	if len(val) >= 2 && val[0] == '"' && val[len(val)-1] == '"' {
-		if u, err := strconv.Unquote(val); err == nil {
-			return u
-		}
-		return val[1 : len(val)-1]
-	}
-	return val
-}
-
 func ParseDotEnv(raw string) map[string]string {
 	normalized := strings.ReplaceAll(strings.TrimPrefix(raw, "\ufeff"), "\r\n", "\n")
 	out := map[string]string{}
 	for _, rawLine := range strings.Split(normalized, "\n") {
-		line := strings.TrimSpace(rawLine)
-		if line == "" || strings.HasPrefix(line, "#") {
+		trimmed := strings.TrimSpace(rawLine)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
 			continue
 		}
-		key, val, ok := strings.Cut(line, "=")
+		key, val, ok := strings.Cut(rawLine, "=")
 		if !ok {
 			continue
 		}
@@ -246,7 +215,7 @@ func ParseDotEnv(raw string) map[string]string {
 		if !validDotEnvKey(key) {
 			continue
 		}
-		out[key] = unquoteDotEnvValue(val)
+		out[key] = strings.TrimRight(val, "\r")
 	}
 	return out
 }

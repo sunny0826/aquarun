@@ -10,9 +10,111 @@ import (
 
 type runnerSyncOptions struct {
 	RemoveEnvKeys       []string
+	RemoveExtraPaths    []string
 	RecordDotEnvChange  bool
 	RecordDotPathChange bool
 	EnvOverride         map[string]string
+}
+
+func readOptionalRunnerFile(host RunnerHost, path string) (string, bool, error) {
+	exists, isDir, statErr := host.PathExists(path)
+	if statErr != nil {
+		return "", false, fmt.Errorf("stat %s: %w", path, statErr)
+	}
+	if !exists {
+		return "", false, nil
+	}
+	if isDir {
+		return "", true, fmt.Errorf("%s is a directory", path)
+	}
+	raw, readErr := host.ReadFile(path)
+	if readErr != nil {
+		return "", true, fmt.Errorf("read %s: %w", path, readErr)
+	}
+	return string(raw), true, nil
+}
+
+func removeDotPathEntries(existing, home string, removePaths []string) string {
+	if len(removePaths) == 0 || strings.TrimSpace(existing) == "" {
+		return existing
+	}
+	drop := make(map[string]bool, len(removePaths)*2)
+	for _, raw := range removePaths {
+		p := strings.TrimSpace(raw)
+		if p == "" {
+			continue
+		}
+		drop[p] = true
+		if expanded := expandTargetHome(p, home); expanded != "" {
+			drop[expanded] = true
+		}
+	}
+	cleanExisting := strings.TrimPrefix(existing, "\ufeff")
+	cleanExisting = strings.ReplaceAll(cleanExisting, "\r", "")
+	var kept []string
+	for _, line := range strings.Split(cleanExisting, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		for _, entry := range filepath.SplitList(line) {
+			e := strings.TrimSpace(entry)
+			if e == "" || drop[e] {
+				continue
+			}
+			if expanded := expandTargetHome(e, home); expanded != "" && drop[expanded] {
+				continue
+			}
+			kept = append(kept, e)
+		}
+	}
+	return strings.Join(kept, string(os.PathListSeparator))
+}
+
+func migrateLegacyPlistPassthroughEnv(host RunnerHost, home string, rec *RunnerRecord, explicitlyUnset []string) bool {
+	if host == nil || rec == nil || strings.TrimSpace(rec.ID) == "" {
+		return false
+	}
+	plistPath := RunnerPlistPath(home, rec.ID)
+	rawPlist, err := host.ReadFile(plistPath)
+	if err != nil {
+		return false
+	}
+	parsed, err := parsePlistXML(rawPlist)
+	if err != nil {
+		return false
+	}
+	dict, ok := parsed.(map[string]any)
+	if !ok {
+		return false
+	}
+	rawEnv, ok := dict["EnvironmentVariables"].(map[string]any)
+	if !ok {
+		return false
+	}
+	unsetSet := make(map[string]bool, len(explicitlyUnset))
+	for _, rawKey := range explicitlyUnset {
+		if k := strings.TrimSpace(rawKey); k != "" {
+			unsetSet[k] = true
+		}
+	}
+	migrated := false
+	for _, key := range passthroughEnvKeys {
+		if unsetSet[key] {
+			continue
+		}
+		if _, exists := rec.Env[key]; exists {
+			continue
+		}
+		if val, ok := rawEnv[key].(string); ok && val != "" {
+			if rec.Env == nil {
+				rec.Env = map[string]string{}
+			}
+			rec.Env[key] = val
+			migrated = true
+		}
+	}
+	return migrated
 }
 
 func captureAmbientPassthroughEnv(userEnv map[string]string) map[string]string {
@@ -116,13 +218,12 @@ func syncRunnerConfigArtifacts(host RunnerHost, home string, rec RunnerRecord, o
 
 	changes := make([]RunnerChange, 0, 3)
 
-	existingDotPath := ""
-	dotPathExisted := false
-	if raw, err := host.ReadFile(dotPathFile); err == nil {
-		existingDotPath = string(raw)
-		dotPathExisted = true
+	existingDotPath, dotPathExisted, pathReadErr := readOptionalRunnerFile(host, dotPathFile)
+	if pathReadErr != nil {
+		return changes, pathReadErr
 	}
-	newDotPath := MergeRunnerDotPath(existingDotPath, home, rec.ExtraPaths) + "\n"
+	filteredDotPath := removeDotPathEntries(existingDotPath, home, opts.RemoveExtraPaths)
+	newDotPath := MergeRunnerDotPath(filteredDotPath, home, rec.ExtraPaths) + "\n"
 	if opts.RecordDotPathChange || !dotPathExisted || existingDotPath != newDotPath {
 		if err := host.WriteFile(dotPathFile, []byte(newDotPath), 0o644); err != nil {
 			return changes, fmt.Errorf("write .path: %w", err)
@@ -130,11 +231,9 @@ func syncRunnerConfigArtifacts(host RunnerHost, home string, rec RunnerRecord, o
 		changes = append(changes, RunnerChange{Kind: "file", Action: "write", Target: dotPathFile, Summary: "Wrote .path"})
 	}
 
-	existingEnv := ""
-	dotEnvExisted := false
-	if raw, err := host.ReadFile(envPath); err == nil {
-		existingEnv = string(raw)
-		dotEnvExisted = true
+	existingEnv, dotEnvExisted, envReadErr := readOptionalRunnerFile(host, envPath)
+	if envReadErr != nil {
+		return changes, envReadErr
 	}
 	nextEnv := existingEnv
 	if len(removeKeys) > 0 {
@@ -419,7 +518,68 @@ func buildRunnerUpConfigRollbackCommand(target GitHubTarget, prev, next RunnerRe
 			parts = append(parts, "--unset-env", FormatShellArg(key))
 		}
 	}
+	prevPaths := map[string]bool{}
+	for _, p := range prev.ExtraPaths {
+		prevPaths[p] = true
+	}
+	nextPaths := map[string]bool{}
+	for _, p := range next.ExtraPaths {
+		nextPaths[p] = true
+	}
+	for _, p := range prev.ExtraPaths {
+		if !nextPaths[p] {
+			parts = append(parts, "--extra-path", FormatShellArg(p))
+		}
+	}
+	for _, p := range next.ExtraPaths {
+		if !prevPaths[p] {
+			parts = append(parts, "--unset-extra-path", FormatShellArg(p))
+		}
+	}
 	return strings.Join(parts, " ")
+}
+
+func addedEnvKeys(prev, next map[string]string) []string {
+	var out []string
+	for k := range next {
+		if _, existed := prev[k]; !existed {
+			out = append(out, k)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func addedSliceEntries(prev, next []string) []string {
+	prevSet := make(map[string]bool, len(prev))
+	for _, item := range prev {
+		prevSet[item] = true
+	}
+	var out []string
+	for _, item := range next {
+		if !prevSet[item] {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+func removeExtraPaths(existing, remove []string) []string {
+	drop := make(map[string]bool, len(remove))
+	for _, raw := range remove {
+		if p := strings.TrimSpace(raw); p != "" {
+			drop[p] = true
+		}
+	}
+	var out []string
+	for _, raw := range existing {
+		p := strings.TrimSpace(raw)
+		if p == "" || drop[p] {
+			continue
+		}
+		out = append(out, p)
+	}
+	return out
 }
 
 func mergeExtraPaths(existing, additions []string) []string {

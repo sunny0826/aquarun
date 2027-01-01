@@ -139,7 +139,7 @@ func ResolveGitRemoteURL(dir, remoteName string) (string, error) {
 
 type UpOptions struct {
 	URL, RemoteName, ID, Name, RunnerGroup, WorkFolder, Dir, SessionType, QoS, Version, NotifyCmd string
-	Labels, ExtraPaths, UnsetEnv                                                                  []string
+	Labels, ExtraPaths, UnsetExtraPaths, UnsetEnv                                                 []string
 	Env                                                                                           map[string]string
 	TokenOptions                                                                                  TokenOptions
 	Ephemeral, Replace, DisableUpdate, NoAdopt, NoConnect, NoIsolateDirs, NoJobHooks, DryRun      bool
@@ -205,6 +205,9 @@ func (m *RunnerManager) Up(opts UpOptions) (RunnerReceipt, error) {
 		return failRunnerReceipt(rec, fmt.Errorf("invalid --min-free-disk-gb %d (expected >= 0)", opts.MinFreeDiskGB), 2)
 	}
 	if err := validateUpEnvMutation(opts.Env, opts.UnsetEnv); err != nil {
+		return failRunnerReceipt(rec, err, 2)
+	}
+	if err := validateUpExtraPathMutation(opts.ExtraPaths, opts.UnsetExtraPaths); err != nil {
 		return failRunnerReceipt(rec, err, 2)
 	}
 	explicitID := strings.TrimSpace(opts.ID)
@@ -405,7 +408,7 @@ func (m *RunnerManager) upLegacyRunner(rec RunnerReceipt, target GitHubTarget, o
 	}
 	sub, err := m.Adopt(AdoptOptions{
 		Dir: item.Dir, ID: opts.ID, SessionType: opts.SessionType, QoS: opts.QoS, Mode: item.Mode, User: item.User,
-		ExtraPaths: opts.ExtraPaths, Env: opts.Env, NoIsolateDirs: opts.NoIsolateDirs,
+		ExtraPaths: opts.ExtraPaths, Env: opts.Env, UnsetEnv: opts.UnsetEnv, NoIsolateDirs: opts.NoIsolateDirs,
 		NoJobHooks: opts.NoJobHooks, MinFreeDiskGB: opts.MinFreeDiskGB, DryRun: opts.DryRun,
 	})
 	mergeUpReceipt(&rec, sub, err)
@@ -472,7 +475,7 @@ func (m *RunnerManager) upNewRunner(rec RunnerReceipt, host RunnerHost, target G
 		SessionType: sessionType, QoS: opts.QoS, Ephemeral: opts.Ephemeral,
 		NoIsolateDirs: opts.NoIsolateDirs, NoJobHooks: opts.NoJobHooks, MinFreeDiskGB: opts.MinFreeDiskGB,
 		KeepAwake: opts.KeepAwake, AquaWatchdog: opts.AquaWatchdog, NotifyCmd: opts.NotifyCmd,
-		Replace: opts.Replace, DisableUpdate: opts.DisableUpdate, ExtraPaths: opts.ExtraPaths, Env: opts.Env,
+		Replace: opts.Replace, DisableUpdate: opts.DisableUpdate, ExtraPaths: opts.ExtraPaths, Env: opts.Env, UnsetEnv: opts.UnsetEnv,
 		TokenOptions: opts.TokenOptions, DryRun: opts.DryRun, Version: opts.Version,
 	})
 	mergeUpReceipt(&rec, sub, err)
