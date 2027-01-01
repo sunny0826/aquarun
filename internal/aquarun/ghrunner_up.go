@@ -139,11 +139,11 @@ func ResolveGitRemoteURL(dir, remoteName string) (string, error) {
 
 type UpOptions struct {
 	URL, RemoteName, ID, Name, RunnerGroup, WorkFolder, Dir, SessionType, QoS, Version, NotifyCmd string
-	Labels, ExtraPaths                                                                            []string
+	Labels, ExtraPaths, UnsetEnv                                                                  []string
 	Env                                                                                           map[string]string
 	TokenOptions                                                                                  TokenOptions
 	Ephemeral, Replace, DisableUpdate, NoAdopt, NoConnect, NoIsolateDirs, NoJobHooks, DryRun      bool
-	JobHooksExplicit                                                                              bool
+	SessionTypeExplicit, NoIsolateDirsExplicit, JobHooksExplicit                                  bool
 	MinFreeDiskGB                                                                                 int
 	KeepAwake, AquaWatchdog                                                                       *bool
 	WaitOnlineSec                                                                                 int
@@ -203,6 +203,9 @@ func (m *RunnerManager) Up(opts UpOptions) (RunnerReceipt, error) {
 	}
 	if opts.MinFreeDiskGB < 0 {
 		return failRunnerReceipt(rec, fmt.Errorf("invalid --min-free-disk-gb %d (expected >= 0)", opts.MinFreeDiskGB), 2)
+	}
+	if err := validateUpEnvMutation(opts.Env, opts.UnsetEnv); err != nil {
+		return failRunnerReceipt(rec, err, 2)
 	}
 	explicitID := strings.TrimSpace(opts.ID)
 	if explicitID != "" {
@@ -271,7 +274,7 @@ func (m *RunnerManager) resolveUpTarget(opts UpOptions) (GitHubTarget, error) {
 func (m *RunnerManager) upExistingRunner(rec RunnerReceipt, matched RunnerView, target GitHubTarget, opts UpOptions) (RunnerReceipt, error) {
 	rec.RunnerID = matched.ID
 	rec.Status = matched.State
-	cfgChanged, subCfg, cfgErr := m.reconcileUpExistingConfig(matched, opts)
+	cfgChanged, subCfg, cfgErr := m.reconcileUpExistingConfig(matched, target, opts)
 	if cfgChanged {
 		mergeUpReceipt(&rec, subCfg, cfgErr)
 		if cfgErr != nil {

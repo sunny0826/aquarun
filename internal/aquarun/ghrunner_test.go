@@ -1429,7 +1429,7 @@ func TestRunnerManagerAddDryRunAndSuccess(t *testing.T) {
 		}
 	}
 	envContent := string(host.files[filepath.Join(dir, ".env")])
-	for _, want := range []string{"FOO=bar", "TMPDIR=" + RunnerIsolatedTmpDir(dir), "RUNNER_TEMP=" + RunnerIsolatedTmpDir(dir), "XDG_CACHE_HOME=" + RunnerIsolatedCacheDir(dir)} {
+	for _, want := range []string{"FOO=bar", "TMPDIR=" + RunnerSocketSafeTmpDir(home, dir), "RUNNER_TEMP=" + RunnerIsolatedTmpDir(dir), "XDG_CACHE_HOME=" + RunnerIsolatedCacheDir(dir)} {
 		if !strings.Contains(envContent, want) {
 			t.Fatalf("unexpected .env content %q: missing %q", envContent, want)
 		}

@@ -1,0 +1,462 @@
+package aquarun
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+)
+
+type runnerSyncOptions struct {
+	RemoveEnvKeys       []string
+	RecordDotEnvChange  bool
+	RecordDotPathChange bool
+	EnvOverride         map[string]string
+}
+
+func captureAmbientPassthroughEnv(userEnv map[string]string) map[string]string {
+	out := make(map[string]string, len(userEnv)+len(passthroughEnvKeys))
+	for k, v := range userEnv {
+		key := strings.TrimSpace(k)
+		if key == "" {
+			continue
+		}
+		out[key] = v
+	}
+	for _, key := range passthroughEnvKeys {
+		if _, exists := out[key]; exists {
+			continue
+		}
+		if value := os.Getenv(key); value != "" {
+			out[key] = value
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func isManagedRuntimeEnvKey(key string) bool {
+	switch key {
+	case "TMPDIR", "RUNNER_TEMP", "XDG_CACHE_HOME",
+		EnvHookJobStarted, EnvHookJobCompleted, EnvAquarunRunnerID, EnvAquarunRunnerDir:
+		return true
+	default:
+		return false
+	}
+}
+
+func isBasePlistEnvKey(key string) bool {
+	switch key {
+	case "PATH", "HOME", "LANG", "LC_ALL":
+		return true
+	default:
+		return false
+	}
+}
+
+func isSensitiveEnvKey(key string) bool {
+	upper := strings.ToUpper(strings.TrimSpace(key))
+	for _, marker := range []string{"TOKEN", "SECRET", "PASSWORD", "PASSWD", "API_KEY", "APIKEY", "PRIVATE_KEY", "CREDENTIAL"} {
+		if strings.Contains(upper, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func runnerEffectiveEnv(home string, rec RunnerRecord) map[string]string {
+	return mergeEnvMaps(
+		BuildRunnerIsolatedEnvForHome(home, rec.Dir, rec.Env, rec.NoIsolateDirs),
+		BuildRunnerHookEnv(rec.ID, rec.Dir, rec.NoJobHooks),
+	)
+}
+
+func syncRunnerConfigArtifacts(host RunnerHost, home string, rec RunnerRecord, opts runnerSyncOptions) ([]RunnerChange, error) {
+	label := strings.TrimSpace(rec.Label)
+	if label == "" {
+		label = RunnerLabelForID(rec.ID)
+	}
+	sessionType := normalizeRunnerSessionTypeValue(rec.SessionType)
+	qos := normalizeRunnerQoSValue(rec.QoS)
+	plistPath := RunnerPlistPath(home, rec.ID)
+	envPath := filepath.Join(rec.Dir, ".env")
+	dotPathFile := filepath.Join(rec.Dir, ".path")
+
+	effectiveEnv := opts.EnvOverride
+	if effectiveEnv == nil {
+		effectiveEnv = runnerEffectiveEnv(home, rec)
+	}
+
+	removeSet := map[string]bool{}
+	for _, k := range opts.RemoveEnvKeys {
+		if trimmed := strings.TrimSpace(k); trimmed != "" {
+			removeSet[trimmed] = true
+		}
+	}
+	if rec.NoJobHooks {
+		for _, k := range RunnerHookEnvKeys() {
+			removeSet[k] = true
+		}
+	}
+	if rec.NoIsolateDirs {
+		for _, k := range RunnerIsolatedEnvKeys() {
+			if _, keep := rec.Env[k]; !keep {
+				removeSet[k] = true
+			}
+		}
+	}
+	var removeKeys []string
+	for k := range removeSet {
+		removeKeys = append(removeKeys, k)
+	}
+	sort.Strings(removeKeys)
+
+	changes := make([]RunnerChange, 0, 3)
+
+	existingDotPath := ""
+	dotPathExisted := false
+	if raw, err := host.ReadFile(dotPathFile); err == nil {
+		existingDotPath = string(raw)
+		dotPathExisted = true
+	}
+	newDotPath := MergeRunnerDotPath(existingDotPath, home, rec.ExtraPaths) + "\n"
+	if opts.RecordDotPathChange || !dotPathExisted || existingDotPath != newDotPath {
+		if err := host.WriteFile(dotPathFile, []byte(newDotPath), 0o644); err != nil {
+			return changes, fmt.Errorf("write .path: %w", err)
+		}
+		changes = append(changes, RunnerChange{Kind: "file", Action: "write", Target: dotPathFile, Summary: "Wrote .path"})
+	}
+
+	existingEnv := ""
+	dotEnvExisted := false
+	if raw, err := host.ReadFile(envPath); err == nil {
+		existingEnv = string(raw)
+		dotEnvExisted = true
+	}
+	nextEnv := existingEnv
+	if len(removeKeys) > 0 {
+		nextEnv = RemoveDotEnvKeys(nextEnv, removeKeys)
+	}
+	nextEnv = MergeDotEnv(nextEnv, effectiveEnv)
+	if opts.RecordDotEnvChange || !dotEnvExisted || existingEnv != nextEnv {
+		if err := host.WriteFile(envPath, []byte(nextEnv), 0o600); err != nil {
+			return changes, fmt.Errorf("write .env: %w", err)
+		}
+		changes = append(changes, RunnerChange{Kind: "file", Action: "write", Target: envPath, Summary: "Wrote .env (0600)"})
+	}
+
+	if err := host.MkdirAll(filepath.Dir(plistPath), 0o755); err != nil {
+		return changes, fmt.Errorf("create LaunchAgents directory: %w", err)
+	}
+	plistBytes := BuildRunnerLaunchAgentPlist(RunnerPlistSpec{
+		ID:                     rec.ID,
+		Label:                  label,
+		RunnerDir:              rec.Dir,
+		HomeDir:                home,
+		SessionType:            sessionType,
+		QoS:                    qos,
+		ExtraPaths:             rec.ExtraPaths,
+		Env:                    effectiveEnv,
+		LogPath:                filepath.Join(rec.Dir, "_diag", "aquarun-launchd.log"),
+		SkipAmbientPassthrough: true,
+	})
+	if err := host.WriteFile(plistPath, plistBytes, 0o644); err != nil {
+		return changes, fmt.Errorf("write LaunchAgent plist: %w", err)
+	}
+	changes = append(changes, RunnerChange{
+		Kind:    "plist",
+		Action:  "write",
+		Target:  plistPath,
+		Summary: fmt.Sprintf("Synced LaunchAgent plist (%s, %s)", sessionType, runnerPlistQoSSummary(qos)),
+	})
+	return changes, nil
+}
+
+func plistQoSMatches(dict map[string]any, qos string) bool {
+	procType, _ := dict["ProcessType"].(string)
+	nice, hasNice := dict["Nice"].(int64)
+	lowBgIO, _ := dict["LowPriorityBackgroundIO"].(bool)
+	lowIO, _ := dict["LowPriorityIO"].(bool)
+	switch normalizeRunnerQoSValue(qos) {
+	case RunnerQoSUtility:
+		return procType == "Background" && hasNice && nice == 5 && lowBgIO && !lowIO
+	case RunnerQoSBackground:
+		return procType == "Background" && hasNice && nice == 10 && lowIO
+	default:
+		return procType == "Interactive" && !hasNice && !lowBgIO && !lowIO
+	}
+}
+
+func sortedEnvKeys(m map[string]string) []string {
+	if len(m) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		if trimmed := strings.TrimSpace(k); trimmed != "" {
+			keys = append(keys, trimmed)
+		}
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func InspectRunnerConfigDrift(host RunnerHost, home string, rec RunnerRecord) []string {
+	if host == nil || strings.TrimSpace(rec.ID) == "" || strings.TrimSpace(rec.Dir) == "" {
+		return nil
+	}
+	var drift []string
+	addDrift := func(msg string) {
+		drift = append(drift, sanitizeRunnerEventText(msg))
+	}
+
+	plistPath := RunnerPlistPath(home, rec.ID)
+	plistEnv := map[string]string{}
+	plistParsed := false
+	if rawPlist, err := host.ReadFile(plistPath); err == nil {
+		if parsed, parseErr := parsePlistXML(rawPlist); parseErr == nil {
+			if dict, ok := parsed.(map[string]any); ok {
+				plistParsed = true
+				wantSession := normalizeRunnerSessionTypeValue(rec.SessionType)
+				if gotSession, _ := dict["LimitLoadToSessionType"].(string); gotSession != "" && gotSession != wantSession {
+					addDrift(fmt.Sprintf("plist session_type=%s differs from descriptor=%s", gotSession, wantSession))
+				}
+				if !plistQoSMatches(dict, rec.QoS) {
+					addDrift(fmt.Sprintf("plist QoS differs from descriptor=%s", normalizeRunnerQoSValue(rec.QoS)))
+				}
+				if rawEnv, ok := dict["EnvironmentVariables"].(map[string]any); ok {
+					for k, v := range rawEnv {
+						if s, ok := v.(string); ok {
+							plistEnv[k] = s
+						}
+					}
+				}
+			}
+		}
+	}
+
+	envPath := filepath.Join(rec.Dir, ".env")
+	dotEnv := map[string]string{}
+	dotEnvExists := false
+	if rawEnv, err := host.ReadFile(envPath); err == nil {
+		dotEnvExists = true
+		dotEnv = ParseDotEnv(string(rawEnv))
+	}
+
+	recKeys := sortedEnvKeys(rec.Env)
+	if !dotEnvExists && len(recKeys) > 0 {
+		addDrift(fmt.Sprintf(".env missing while descriptor defines env keys: %s", strings.Join(recKeys, ", ")))
+	}
+	for _, key := range recKeys {
+		want := rec.Env[key]
+		if plistParsed {
+			if got, ok := plistEnv[key]; !ok {
+				addDrift(fmt.Sprintf("plist missing env %s from descriptor", key))
+			} else if got != want {
+				addDrift(fmt.Sprintf("plist env %s differs from descriptor", key))
+			}
+		}
+		if dotEnvExists {
+			if got, ok := dotEnv[key]; !ok {
+				addDrift(fmt.Sprintf(".env missing env %s from descriptor", key))
+			} else if got != want {
+				addDrift(fmt.Sprintf(".env env %s differs from descriptor", key))
+			}
+		}
+	}
+
+	if dotEnvExists && plistParsed {
+		for _, key := range sortedEnvKeys(dotEnv) {
+			got := dotEnv[key]
+			if _, managed := rec.Env[key]; managed {
+				continue
+			}
+			plistVal, inPlist := plistEnv[key]
+			if isManagedRuntimeEnvKey(key) {
+				if inPlist && plistVal != got {
+					addDrift(fmt.Sprintf(".env %s differs from plist", key))
+				}
+				continue
+			}
+			if !inPlist {
+				addDrift(fmt.Sprintf(".env has unmanaged env %s absent from descriptor/plist", key))
+			} else if plistVal != got {
+				addDrift(fmt.Sprintf(".env env %s differs from plist", key))
+			}
+		}
+		for _, key := range sortedEnvKeys(plistEnv) {
+			if isBasePlistEnvKey(key) || isManagedRuntimeEnvKey(key) {
+				continue
+			}
+			if _, inRec := rec.Env[key]; inRec {
+				continue
+			}
+			if _, inDot := dotEnv[key]; !inDot {
+				addDrift(fmt.Sprintf("plist has env %s absent from descriptor/.env", key))
+			}
+		}
+	}
+
+	if plistParsed {
+		if pathVal := plistEnv["PATH"]; pathVal != "" && len(rec.ExtraPaths) > 0 {
+			for _, ep := range rec.ExtraPaths {
+				expanded := expandTargetHome(ep, home)
+				if expanded != "" && !strings.Contains(pathVal, expanded) {
+					addDrift(fmt.Sprintf("plist PATH missing extra_path %s", expanded))
+				}
+			}
+		}
+		if !rec.NoIsolateDirs {
+			if tmpDir := plistEnv["TMPDIR"]; tmpDir != "" {
+				if _, explicit := rec.Env["TMPDIR"]; !explicit && len(tmpDir) > MaxRunnerIsolatedTmpDirLen {
+					addDrift(fmt.Sprintf("plist TMPDIR length=%d exceeds %d-byte socket-safe budget", len(tmpDir), MaxRunnerIsolatedTmpDirLen))
+				}
+			}
+		}
+	}
+
+	sort.Strings(drift)
+	return dedupeWarnings(drift)
+}
+
+func formatRedactedEnvArg(key, value string) string {
+	if isSensitiveEnvKey(key) {
+		return key + "=[REDACTED]"
+	}
+	return sanitizeRunnerEventText(key + "=" + value)
+}
+
+func buildRunnerRemoveRollbackCommand(target GitHubTarget, rec RunnerRecord, home string) string {
+	parts := []string{
+		"aquarun", "runner", "add",
+		"--url", FormatShellArg(target.URL),
+		"--id", FormatShellArg(rec.ID),
+	}
+	if mode := strings.TrimSpace(rec.Mode); mode != "" {
+		parts = append(parts, "--mode", FormatShellArg(mode))
+	}
+	if rec.Mode == RunnerModeOffscreen && strings.TrimSpace(rec.User) != "" {
+		parts = append(parts, "--user", FormatShellArg(rec.User))
+	}
+	defaultDir := RunnerInstallDir(home, rec.ID)
+	if dir := strings.TrimSpace(rec.Dir); dir != "" && filepath.Clean(dir) != filepath.Clean(defaultDir) {
+		parts = append(parts, "--dir", FormatShellArg(dir))
+	}
+	if normalizeRunnerSessionTypeValue(rec.SessionType) == RunnerSessionBackground {
+		parts = append(parts, "--session-type", RunnerSessionBackground)
+	}
+	if qos := normalizeRunnerQoSValue(rec.QoS); qos != RunnerQoSDefault {
+		parts = append(parts, "--qos", qos)
+	}
+	if rec.Ephemeral {
+		parts = append(parts, "--ephemeral")
+	}
+	if rec.NoIsolateDirs {
+		parts = append(parts, "--no-isolate-dirs")
+	}
+	if rec.NoJobHooks {
+		parts = append(parts, "--no-job-hooks")
+	}
+	if rec.MinFreeDiskGB > 0 && rec.MinFreeDiskGB != DefaultHookMinFreeDiskGB {
+		parts = append(parts, "--min-free-disk-gb", fmt.Sprintf("%d", rec.MinFreeDiskGB))
+	}
+	for _, ep := range rec.ExtraPaths {
+		if trimmed := strings.TrimSpace(ep); trimmed != "" {
+			parts = append(parts, "--extra-path", FormatShellArg(trimmed))
+		}
+	}
+	for _, key := range sortedEnvKeys(rec.Env) {
+		parts = append(parts, "--env", FormatShellArg(formatRedactedEnvArg(key, rec.Env[key])))
+	}
+	return strings.Join(parts, " ")
+}
+
+func buildRunnerUpConfigRollbackCommand(target GitHubTarget, prev, next RunnerRecord) string {
+	parts := []string{
+		"aquarun", "runner", "up",
+		"--url", FormatShellArg(target.URL),
+		"--id", FormatShellArg(prev.ID),
+	}
+	if mode := strings.TrimSpace(prev.Mode); mode != "" {
+		parts = append(parts, "--mode", FormatShellArg(mode))
+	}
+	if prev.Mode == RunnerModeOffscreen && strings.TrimSpace(prev.User) != "" {
+		parts = append(parts, "--user", FormatShellArg(prev.User))
+	}
+	if normalizeRunnerQoSValue(prev.QoS) != normalizeRunnerQoSValue(next.QoS) {
+		parts = append(parts, "--qos", normalizeRunnerQoSValue(prev.QoS))
+	}
+	if normalizeRunnerSessionTypeValue(prev.SessionType) != normalizeRunnerSessionTypeValue(next.SessionType) {
+		parts = append(parts, "--session-type", normalizeRunnerSessionTypeValue(prev.SessionType))
+	}
+	if prev.NoJobHooks != next.NoJobHooks {
+		if prev.NoJobHooks {
+			parts = append(parts, "--no-job-hooks")
+		} else {
+			parts = append(parts, "--no-job-hooks=false")
+		}
+	}
+	if NormalizeHookMinFreeDiskGB(prev.MinFreeDiskGB) != NormalizeHookMinFreeDiskGB(next.MinFreeDiskGB) {
+		parts = append(parts, "--min-free-disk-gb", fmt.Sprintf("%d", NormalizeHookMinFreeDiskGB(prev.MinFreeDiskGB)))
+	}
+	if prev.NoIsolateDirs != next.NoIsolateDirs {
+		if prev.NoIsolateDirs {
+			parts = append(parts, "--no-isolate-dirs")
+		} else {
+			parts = append(parts, "--no-isolate-dirs=false")
+		}
+	}
+	for _, key := range sortedEnvKeys(prev.Env) {
+		if nextVal, ok := next.Env[key]; !ok || nextVal != prev.Env[key] {
+			parts = append(parts, "--env", FormatShellArg(formatRedactedEnvArg(key, prev.Env[key])))
+		}
+	}
+	for _, key := range sortedEnvKeys(next.Env) {
+		if _, existed := prev.Env[key]; !existed {
+			parts = append(parts, "--unset-env", FormatShellArg(key))
+		}
+	}
+	return strings.Join(parts, " ")
+}
+
+func mergeExtraPaths(existing, additions []string) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, list := range [][]string{existing, additions} {
+		for _, raw := range list {
+			p := strings.TrimSpace(raw)
+			if p == "" || seen[p] {
+				continue
+			}
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func equalStringSlices(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func cloneStringMap(in map[string]string) map[string]string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}

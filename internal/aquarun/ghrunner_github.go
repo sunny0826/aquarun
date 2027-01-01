@@ -20,12 +20,14 @@ import (
 )
 
 const (
-	githubComHost        = "github.com"
-	githubComAPIBase     = "https://api.github.com"
-	runnerRepoSlug       = "actions/runner"
-	maxRunnerAssetBytes  = 512 << 20
-	defaultHTTPTimeout   = 5 * time.Minute
-	releaseChecksumBytes = 64
+	githubComHost          = "github.com"
+	githubComAPIBase       = "https://api.github.com"
+	runnerRepoSlug         = "actions/runner"
+	maxRunnerAssetBytes    = 512 << 20
+	defaultHTTPTimeout     = 5 * time.Minute
+	releaseChecksumBytes   = 64
+	defaultGitHubRetries   = 3
+	defaultGitHubRetryBase = 200 * time.Millisecond
 )
 
 type GitHubTarget struct {
@@ -223,6 +225,8 @@ type GitHubClient struct {
 	HTTPClient            *http.Client
 	RunnerReleasesAPIBase string
 	GHTokenFn             func(host string) (string, error)
+	MaxRetries            int
+	Sleep                 func(time.Duration)
 }
 
 type AuthReadiness struct {
@@ -251,6 +255,65 @@ func (c *GitHubClient) httpClient() *http.Client {
 		return c.HTTPClient
 	}
 	return &http.Client{Timeout: defaultHTTPTimeout}
+}
+
+func (c *GitHubClient) maxRetries() int {
+	if c != nil && c.MaxRetries > 0 {
+		return c.MaxRetries
+	}
+	return defaultGitHubRetries
+}
+
+func (c *GitHubClient) sleep(d time.Duration) {
+	if c != nil && c.Sleep != nil {
+		c.Sleep(d)
+		return
+	}
+	time.Sleep(d)
+}
+
+func isRetryableGitHubGatewayStatus(code int) bool {
+	return code == http.StatusTooManyRequests ||
+		code == http.StatusBadGateway ||
+		code == http.StatusServiceUnavailable ||
+		code == http.StatusGatewayTimeout
+}
+
+func isRetryableTransportErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	return true
+}
+
+func (c *GitHubClient) doWithRetry(newReq func() (*http.Request, error), retryGatewayStatus bool) (*http.Response, error) {
+	attempts := c.maxRetries() + 1
+	var lastErr error
+	for attempt := 0; attempt < attempts; attempt++ {
+		req, err := newReq()
+		if err != nil {
+			return nil, err
+		}
+		resp, err := c.httpClient().Do(req)
+		if err == nil {
+			if retryGatewayStatus && isRetryableGitHubGatewayStatus(resp.StatusCode) && attempt < attempts-1 {
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+				_ = resp.Body.Close()
+				c.sleep(defaultGitHubRetryBase << attempt)
+				continue
+			}
+			return resp, nil
+		}
+		lastErr = err
+		if !isRetryableTransportErr(err) || attempt == attempts-1 {
+			break
+		}
+		c.sleep(defaultGitHubRetryBase << attempt)
+	}
+	return nil, lastErr
 }
 
 func (c *GitHubClient) releasesBase() string {
@@ -327,15 +390,17 @@ func setGitHubHeaders(req *http.Request, token string) {
 }
 
 func (c *GitHubClient) getBytes(rawURL string, accept string) ([]byte, error) {
-	req, err := http.NewRequest(http.MethodGet, rawURL, nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("User-Agent", "aquarun/"+Version)
-	if accept != "" {
-		req.Header.Set("Accept", accept)
-	}
-	resp, err := c.httpClient().Do(req)
+	resp, err := c.doWithRetry(func() (*http.Request, error) {
+		req, err := http.NewRequest(http.MethodGet, rawURL, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("User-Agent", "aquarun/"+Version)
+		if accept != "" {
+			req.Header.Set("Accept", accept)
+		}
+		return req, nil
+	}, true)
 	if err != nil {
 		return nil, err
 	}
@@ -396,16 +461,19 @@ func (c *GitHubClient) ResolveRunnerRelease(version, goarch string) (RunnerRelea
 		}
 		apiURL = c.releasesBase() + "/repos/" + runnerRepoSlug + "/releases/tags/" + url.PathEscape(ver)
 	}
-	req, err := http.NewRequest(http.MethodGet, apiURL, nil)
-	if err != nil {
-		return RunnerReleaseAsset{}, err
-	}
-	if tok, _, tokErr := c.autoToken(githubComHost); tokErr == nil {
-		setGitHubHeaders(req, tok)
-	} else {
-		setGitHubHeaders(req, "")
-	}
-	resp, err := c.httpClient().Do(req)
+	tok, _, tokErr := c.autoToken(githubComHost)
+	resp, err := c.doWithRetry(func() (*http.Request, error) {
+		req, err := http.NewRequest(http.MethodGet, apiURL, nil)
+		if err != nil {
+			return nil, err
+		}
+		if tokErr == nil {
+			setGitHubHeaders(req, tok)
+		} else {
+			setGitHubHeaders(req, "")
+		}
+		return req, nil
+	}, true)
 	if err != nil {
 		return RunnerReleaseAsset{}, fmt.Errorf("query actions/runner release: %w", err)
 	}
@@ -505,24 +573,43 @@ func (c *GitHubClient) DownloadAndVerifyRunner(cacheDir string, asset RunnerRele
 		_ = os.Remove(cachePath)
 	}
 
-	req, err := http.NewRequest(http.MethodGet, asset.URL, nil)
-	if err != nil {
-		return "", nil, err
+	var data []byte
+	attempts := c.maxRetries() + 1
+	var dlErr error
+	for attempt := 0; attempt < attempts; attempt++ {
+		resp, err := c.doWithRetry(func() (*http.Request, error) {
+			req, err := http.NewRequest(http.MethodGet, asset.URL, nil)
+			if err != nil {
+				return nil, err
+			}
+			req.Header.Set("User-Agent", "aquarun/"+Version)
+			req.Header.Set("Accept", "application/octet-stream")
+			return req, nil
+		}, true)
+		if err != nil {
+			return "", nil, fmt.Errorf("download %s: %w", name, err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+			_ = resp.Body.Close()
+			return "", nil, fmt.Errorf("download %s: HTTP %d (%s)", name, resp.StatusCode, firstLine(string(snippet)))
+		}
+		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, maxRunnerAssetBytes+1))
+		_ = resp.Body.Close()
+		if readErr == nil {
+			data = raw
+			dlErr = nil
+			break
+		}
+		dlErr = fmt.Errorf("read %s download: %w", name, readErr)
+		if attempt < attempts-1 && isRetryableTransportErr(readErr) {
+			c.sleep(defaultGitHubRetryBase << attempt)
+			continue
+		}
+		return "", nil, dlErr
 	}
-	req.Header.Set("User-Agent", "aquarun/"+Version)
-	req.Header.Set("Accept", "application/octet-stream")
-	resp, err := c.httpClient().Do(req)
-	if err != nil {
-		return "", nil, fmt.Errorf("download %s: %w", name, err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return "", nil, fmt.Errorf("download %s: HTTP %d (%s)", name, resp.StatusCode, firstLine(string(snippet)))
-	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxRunnerAssetBytes+1))
-	if err != nil {
-		return "", nil, fmt.Errorf("read %s download: %w", name, err)
+	if dlErr != nil {
+		return "", nil, dlErr
 	}
 	if len(data) > maxRunnerAssetBytes {
 		return "", nil, fmt.Errorf("runner asset %s exceeds %d bytes limit", name, maxRunnerAssetBytes)
@@ -625,13 +712,15 @@ func (c *GitHubClient) ResolveRunnerToken(target GitHubTarget, kind string, opts
 	if err != nil {
 		return "", "", fmt.Errorf("mint runner %s token via GitHub API: %w", kind, err)
 	}
-	req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader([]byte("{}")))
-	if err != nil {
-		return "", "", err
-	}
-	setGitHubHeaders(req, ghToken)
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := c.httpClient().Do(req)
+	resp, err := c.doWithRetry(func() (*http.Request, error) {
+		req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader([]byte("{}")))
+		if err != nil {
+			return nil, err
+		}
+		setGitHubHeaders(req, ghToken)
+		req.Header.Set("Content-Type", "application/json")
+		return req, nil
+	}, false)
 	if err != nil {
 		return "", "", fmt.Errorf("mint runner %s token: %w", kind, err)
 	}
@@ -695,12 +784,14 @@ func (c *GitHubClient) ListRemoteRunners(target GitHubTarget, opts TokenOptions)
 			return nil, err
 		}
 	}
-	req, err := http.NewRequest(http.MethodGet, endpoint, nil)
-	if err != nil {
-		return nil, err
-	}
-	setGitHubHeaders(req, token)
-	resp, err := c.httpClient().Do(req)
+	resp, err := c.doWithRetry(func() (*http.Request, error) {
+		req, err := http.NewRequest(http.MethodGet, endpoint, nil)
+		if err != nil {
+			return nil, err
+		}
+		setGitHubHeaders(req, token)
+		return req, nil
+	}, true)
 	if err != nil {
 		return nil, fmt.Errorf("list remote runners: %w", err)
 	}

@@ -772,10 +772,6 @@ func (m *RunnerManager) adoptOne(entry runnerHostEntry, opts AdoptOptions, dir s
 	rec.AquaReady = aquaReady
 	rec.AquaDetail = aquaDetail
 	bootstrapPlanned := !opts.NoStart && (sessionType == RunnerSessionBackground || aquaReady)
-	effectiveEnv := mergeEnvMaps(
-		BuildRunnerIsolatedEnv(dir, opts.Env, opts.NoIsolateDirs),
-		BuildRunnerHookEnv(id, dir, opts.NoJobHooks),
-	)
 
 	var workerPID int
 	var busy bool
@@ -964,7 +960,7 @@ func (m *RunnerManager) adoptOne(entry runnerHostEntry, opts AdoptOptions, dir s
 		return m.failWithEvent(rec, fmt.Errorf("%w (rolled back legacy runner state)", cause), 1)
 	}
 	if !opts.NoIsolateDirs {
-		if err := EnsureRunnerIsolatedDirs(host, dir); err != nil {
+		if err := EnsureRunnerIsolatedDirsForHome(host, home, dir); err != nil {
 			return abort(fmt.Errorf("create isolated runner directories: %w", err))
 		}
 		changes = append(changes, RunnerChange{Kind: "dir", Action: "create", Target: RunnerIsolatedRootDir(dir), Summary: "Created isolated tmp/cache directories (0700)"})
@@ -1043,47 +1039,22 @@ func (m *RunnerManager) adoptOne(entry runnerHostEntry, opts AdoptOptions, dir s
 	if raw, readErr := host.ReadFile(envPath); readErr == nil {
 		existingEnv = string(raw)
 	}
-	envAdditions := mergeEnvMaps(
-		AdoptIsolatedEnvAdditions(existingEnv, opts.Env, dir, opts.NoIsolateDirs),
-		BuildRunnerHookEnv(id, dir, opts.NoJobHooks),
-	)
-	if existingEnv != "" || len(envAdditions) > 0 {
-		merged := MergeDotEnv(existingEnv, envAdditions)
-		if writeErr := host.WriteFile(envPath, []byte(merged), 0o600); writeErr != nil {
-			return abort(fmt.Errorf("write .env: %w", writeErr))
+	adoptedEnv := map[string]string{}
+	for k, v := range ParseDotEnv(existingEnv) {
+		if strings.TrimSpace(v) == "" {
+			continue
 		}
-		changes = append(changes, RunnerChange{Kind: "file", Action: "write", Target: envPath, Summary: "Preserved existing .env and merged --env overrides (0600)"})
+		if k == EnvHookJobStarted || k == EnvHookJobCompleted || k == EnvAquarunRunnerID || k == EnvAquarunRunnerDir {
+			continue
+		}
+		adoptedEnv[k] = v
 	}
-	pathFile := filepath.Join(dir, ".path")
-	existingDotPath := ""
-	if raw, readErr := host.ReadFile(pathFile); readErr == nil {
-		existingDotPath = string(raw)
+	for k, v := range opts.Env {
+		if trimmed := strings.TrimSpace(k); trimmed != "" {
+			adoptedEnv[trimmed] = v
+		}
 	}
-	mergedDotPath := MergeRunnerDotPath(existingDotPath, home, opts.ExtraPaths)
-	if writeErr := host.WriteFile(pathFile, []byte(mergedDotPath+"\n"), 0o644); writeErr != nil {
-		return abort(fmt.Errorf("write .path: %w", writeErr))
-	}
-	changes = append(changes, RunnerChange{Kind: "file", Action: "write", Target: pathFile, Summary: "Preserved and updated .path"})
-
-	if mkErr := host.MkdirAll(filepath.Dir(plistPath), 0o755); mkErr != nil {
-		return abort(fmt.Errorf("create LaunchAgents directory: %w", mkErr))
-	}
-	plistBytes := BuildRunnerLaunchAgentPlist(RunnerPlistSpec{
-		ID:          id,
-		Label:       label,
-		RunnerDir:   dir,
-		HomeDir:     home,
-		SessionType: sessionType,
-		QoS:         qos,
-		ExtraPaths:  opts.ExtraPaths,
-		Env:         effectiveEnv,
-		LogPath:     filepath.Join(dir, "_diag", "aquarun-launchd.log"),
-	})
-	if writeErr := host.WriteFile(plistPath, plistBytes, 0o644); writeErr != nil {
-		return abort(fmt.Errorf("write LaunchAgent plist: %w", writeErr))
-	}
-	newPlistWritten = true
-	changes = append(changes, RunnerChange{Kind: "plist", Action: "write", Target: plistPath, Summary: fmt.Sprintf("Wrote LaunchAgent plist (%s, %s)", sessionType, runnerPlistQoSSummary(qos))})
+	persistedEnv := captureAmbientPassthroughEnv(adoptedEnv)
 
 	record := RunnerRecord{
 		ID:                  id,
@@ -1098,13 +1069,22 @@ func (m *RunnerManager) adoptOne(entry runnerHostEntry, opts AdoptOptions, dir s
 		LegacyPlistOrigPath: legacyOrigPrimary,
 		LegacyServiceBackup: serviceBackupPath,
 		ExtraPaths:          cleanExtraPaths(opts.ExtraPaths),
-		Env:                 opts.Env,
+		Env:                 persistedEnv,
 		NoIsolateDirs:       opts.NoIsolateDirs,
 		NoJobHooks:          opts.NoJobHooks,
 		MinFreeDiskGB:       minFreeGB,
 		ManualStopped:       opts.NoStart,
 		CreatedAt:           m.now().UTC().Format(time.RFC3339),
 	}
+	syncChanges, syncErr := syncRunnerConfigArtifacts(host, home, record, runnerSyncOptions{
+		RecordDotEnvChange:  existingEnv != "" || len(persistedEnv) > 0 || !opts.NoIsolateDirs || !opts.NoJobHooks,
+		RecordDotPathChange: true,
+	})
+	if syncErr != nil {
+		return abort(syncErr)
+	}
+	newPlistWritten = true
+	changes = append(changes, syncChanges...)
 	if writeErr := WriteRunnerRecord(host, home, record); writeErr != nil {
 		return abort(fmt.Errorf("write runner descriptor: %w", writeErr))
 	}

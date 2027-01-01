@@ -586,6 +586,8 @@ type RunnerView struct {
 	RemoteLabels         []string `json:"remote_labels,omitempty"`
 	LastExitCode         int      `json:"last_exit_code,omitempty"`
 	DiskBytes            int64    `json:"disk_bytes,omitempty"`
+	EnvKeys              []string `json:"env_keys,omitempty"`
+	ConfigDrift          []string `json:"config_drift,omitempty"`
 	Warnings             []string `json:"warnings,omitempty"`
 
 	agentID string

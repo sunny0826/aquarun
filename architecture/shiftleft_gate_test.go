@@ -56,3 +56,137 @@ func TestGovernanceNoBareBootoutBootstrap(t *testing.T) {
 		t.Fatalf("bare LaunchctlBootstrap calls detected:\n  %s", strings.Join(violations, "\n  "))
 	}
 }
+
+func TestGovernanceRunnerPlistMustRouteThroughUnifiedSync(t *testing.T) {
+	root := repoRoot(t)
+	dir := filepath.Join(root, "internal", "aquarun")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("read internal/aquarun: %v", err)
+	}
+	var violations []string
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		if name == "ghrunner_plist.go" || name == "ghrunner_sync.go" {
+			continue
+		}
+		path := filepath.Join(dir, name)
+		fset := token.NewFileSet()
+		file, err := parser.ParseFile(fset, path, nil, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", name, err)
+		}
+		for _, decl := range file.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Body == nil {
+				continue
+			}
+			ast.Inspect(fn.Body, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				ident, ok := call.Fun.(*ast.Ident)
+				if !ok || ident.Name != "BuildRunnerLaunchAgentPlist" {
+					return true
+				}
+				pos := fset.Position(call.Pos())
+				violations = append(violations, filepath.ToSlash(filepath.Join("internal/aquarun", name))+":"+pos.String()+" func "+fn.Name.Name+" calls BuildRunnerLaunchAgentPlist directly; route through syncRunnerConfigArtifacts in ghrunner_sync.go so .env, .path, and LaunchAgent plist stay in sync")
+				return true
+			})
+		}
+	}
+	if len(violations) > 0 {
+		t.Fatalf("direct BuildRunnerLaunchAgentPlist calls bypass unified config sync:\n  %s", strings.Join(violations, "\n  "))
+	}
+}
+
+func TestGovernanceUpReconcileCoversMutableConfigFields(t *testing.T) {
+	root := repoRoot(t)
+	path := filepath.Join(root, "internal", "aquarun", "ghrunner_up_support.go")
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, path, nil, 0)
+	if err != nil {
+		t.Fatalf("parse ghrunner_up_support.go: %v", err)
+	}
+	var targetFn *ast.FuncDecl
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if ok && fn.Name.Name == "reconcileUpExistingConfig" {
+			targetFn = fn
+			break
+		}
+	}
+	if targetFn == nil || targetFn.Body == nil {
+		t.Fatal("reconcileUpExistingConfig not found in internal/aquarun/ghrunner_up_support.go")
+	}
+	referenced := map[string]bool{}
+	ast.Inspect(targetFn.Body, func(n ast.Node) bool {
+		sel, ok := n.(*ast.SelectorExpr)
+		if !ok {
+			return true
+		}
+		if id, ok := sel.X.(*ast.Ident); ok && id.Name == "opts" {
+			referenced[sel.Sel.Name] = true
+		}
+		return true
+	})
+	requiredFields := []string{
+		"QoS",
+		"SessionType",
+		"Env",
+		"UnsetEnv",
+		"ExtraPaths",
+		"NoIsolateDirs",
+		"NoJobHooks",
+		"MinFreeDiskGB",
+	}
+	var missing []string
+	for _, field := range requiredFields {
+		if !referenced[field] {
+			missing = append(missing, field)
+		}
+	}
+	if len(missing) > 0 {
+		t.Fatalf("reconcileUpExistingConfig silently ignores UpOptions mutable config fields: %s", strings.Join(missing, ", "))
+	}
+}
+
+func TestGovernanceGitHubClientUsesRetryHelper(t *testing.T) {
+	root := repoRoot(t)
+	path := filepath.Join(root, "internal", "aquarun", "ghrunner_github.go")
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, path, nil, 0)
+	if err != nil {
+		t.Fatalf("parse ghrunner_github.go: %v", err)
+	}
+	var violations []string
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Body == nil {
+			continue
+		}
+		if fn.Name.Name == "doWithRetry" {
+			continue
+		}
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			sel, ok := call.Fun.(*ast.SelectorExpr)
+			if !ok || sel.Sel.Name != "Do" {
+				return true
+			}
+			pos := fset.Position(call.Pos())
+			violations = append(violations, "internal/aquarun/ghrunner_github.go:"+pos.String()+" func "+fn.Name.Name+" invokes HTTP Do directly without doWithRetry")
+			return true
+		})
+	}
+	if len(violations) > 0 {
+		t.Fatalf("bare GitHub HTTP Do calls bypass transient retry guard:\n  %s", strings.Join(violations, "\n  "))
+	}
+}

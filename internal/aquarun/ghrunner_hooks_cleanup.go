@@ -146,10 +146,14 @@ func SelectOrphanProcesses(procs []HookProcessInfo, selfPID, targetUID int, runn
 	protected := BuildProtectedPIDSet(procs, selfPID)
 	workDir := ""
 	isoDir := ""
+	sockTmpDir := ""
 	if strings.TrimSpace(runnerDir) != "" {
 		cleanDir := filepath.Clean(runnerDir)
 		workDir = filepath.Join(cleanDir, "_work")
 		isoDir = RunnerIsolatedRootDir(cleanDir)
+		if candidate := RunnerSocketSafeTmpDir("", cleanDir); candidate != "" && filepath.Clean(candidate) != filepath.Clean(RunnerIsolatedTmpDir(cleanDir)) {
+			sockTmpDir = candidate
+		}
 	}
 	var victims []HookProcessInfo
 	for _, p := range procs {
@@ -179,6 +183,8 @@ func SelectOrphanProcesses(procs []HookProcessInfo, selfPID, targetUID int, runn
 			matched = true
 		case isoDir != "" && (commandReferencesRunnerDir(p.Command, isoDir) || pathWithinDir(p.CWD, isoDir)):
 			matched = true
+		case sockTmpDir != "" && (commandReferencesRunnerDir(p.Command, sockTmpDir) || pathWithinDir(p.CWD, sockTmpDir)):
+			matched = true
 		}
 		if matched {
 			victims = append(victims, p)
@@ -196,6 +202,9 @@ func SelectRunnerDMGDetachTargets(plistXML []byte, runnerDir string) ([]string, 
 	allowedRoots := []string{
 		filepath.Join(cleanDir, "_work"),
 		RunnerIsolatedRootDir(cleanDir),
+	}
+	if sockTmp := RunnerSocketSafeTmpDir("", cleanDir); sockTmp != "" && filepath.Clean(sockTmp) != filepath.Clean(RunnerIsolatedTmpDir(cleanDir)) {
+		allowedRoots = append(allowedRoots, filepath.Clean(sockTmp))
 	}
 	if resolved, err := filepath.EvalSymlinks(cleanDir); err == nil && resolved != "" && filepath.Clean(resolved) != cleanDir {
 		resolvedClean := filepath.Clean(resolved)
@@ -430,18 +439,24 @@ func RunHookComplete(opts HookCompleteOptions) (RunnerReceipt, int) {
 
 	cleanedTmp := 0
 	if runnerDir != "" {
-		tmpDir := RunnerIsolatedTmpDir(runnerDir)
-		if pathWithinDir(tmpDir, runnerDir) && filepath.Base(tmpDir) == "tmp" && filepath.Base(filepath.Dir(tmpDir)) == "_aquarun" {
+		homeDir := inferUserHomeFromRunnerDir(runnerDir)
+		if homeDir == "" {
+			homeDir, _ = os.UserHomeDir()
+		}
+		for _, tmpDir := range RunnerIsolatedTmpDirsForHome(homeDir, runnerDir) {
+			if !isAllowedRunnerTmpCleanupDir(tmpDir, homeDir, runnerDir) {
+				continue
+			}
 			n, cleanErr := cleanTmpFn(tmpDir)
 			if cleanErr != nil {
 				rec.Warnings = append(rec.Warnings, fmt.Sprintf("clean isolated tmp %s: %s", tmpDir, firstLine(cleanErr.Error())))
 			} else if n > 0 {
-				cleanedTmp = n
+				cleanedTmp += n
 				rec.Changes = append(rec.Changes, RunnerChange{
 					Kind:    "isolated_tmp",
 					Action:  "clean",
 					Target:  tmpDir,
-					Summary: fmt.Sprintf("Cleaned %d temporary item(s) under _aquarun/tmp", n),
+					Summary: fmt.Sprintf("Cleaned %d temporary item(s) under %s", n, tmpDir),
 				})
 			}
 		}
