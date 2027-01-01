@@ -112,8 +112,12 @@ func TestAddRunnerIsolationDefaultAndOptOut(t *testing.T) {
 		t.Fatalf("add failed: err=%v rec=%+v", err, rec)
 	}
 	dir := RunnerInstallDir(home, "iso")
-	if !host.hasDir(RunnerIsolatedTmpDir(dir)) || !host.hasDir(RunnerIsolatedCacheDir(dir)) {
+	sockTmp := RunnerSocketSafeTmpDir(home, dir)
+	if !host.hasDir(RunnerIsolatedTmpDir(dir)) || !host.hasDir(RunnerIsolatedCacheDir(dir)) || !host.hasDir(sockTmp) {
 		t.Fatal("add did not create isolated dirs")
+	}
+	if len(sockTmp) > MaxRunnerIsolatedTmpDirLen {
+		t.Fatalf("socket-safe TMPDIR %q exceeds %d bytes", sockTmp, MaxRunnerIsolatedTmpDirLen)
 	}
 	record, err := ReadRunnerRecord(host, home, "iso")
 	if err != nil || record.NoIsolateDirs {
@@ -123,13 +127,13 @@ func TestAddRunnerIsolationDefaultAndOptOut(t *testing.T) {
 		t.Fatalf("expected IsolatedDirs view: %+v", rec.Runner)
 	}
 	envContent := string(host.files[filepath.Join(dir, ".env")])
-	for _, want := range []string{"TMPDIR=" + RunnerIsolatedTmpDir(dir), "RUNNER_TEMP=" + RunnerIsolatedTmpDir(dir), "XDG_CACHE_HOME=" + RunnerIsolatedCacheDir(dir)} {
+	for _, want := range []string{"TMPDIR=" + sockTmp, "RUNNER_TEMP=" + RunnerIsolatedTmpDir(dir), "XDG_CACHE_HOME=" + RunnerIsolatedCacheDir(dir)} {
 		if !strings.Contains(envContent, want) {
 			t.Fatalf(".env missing %q: %q", want, envContent)
 		}
 	}
-	if !strings.Contains(string(host.files[RunnerPlistPath(home, "iso")]), RunnerIsolatedTmpDir(dir)) {
-		t.Fatal("plist missing isolated TMPDIR")
+	if !strings.Contains(string(host.files[RunnerPlistPath(home, "iso")]), sockTmp) {
+		t.Fatal("plist missing isolated socket-safe TMPDIR")
 	}
 
 	rec2, err := mgr.Add(AddOptions{URL: "https://github.com/acme/demo", ID: "plain", NoIsolateDirs: true, TokenOptions: tokenOpts})
@@ -212,7 +216,7 @@ func TestUpdateRebuildsIsolatedEnv(t *testing.T) {
 		t.Fatal("update did not ensure isolated dirs")
 	}
 	plist := string(host.files[RunnerPlistPath(home, "iso-up")])
-	if !strings.Contains(plist, RunnerIsolatedTmpDir(dir)) || !strings.Contains(plist, RunnerIsolatedCacheDir(dir)) {
+	if !strings.Contains(plist, RunnerSocketSafeTmpDir(home, dir)) || !strings.Contains(plist, RunnerIsolatedTmpDir(dir)) || !strings.Contains(plist, RunnerIsolatedCacheDir(dir)) {
 		t.Fatalf("updated plist missing isolated env: %s", plist)
 	}
 }
@@ -301,7 +305,7 @@ func TestStartAndRestartRebuildIsolatedEnv(t *testing.T) {
 		t.Fatal("restart did not recreate missing isolated dirs")
 	}
 	plist := string(host.files[RunnerPlistPath(home, "iso-restart")])
-	for _, want := range []string{"FOO", "bar", tmpDir, cacheDir} {
+	for _, want := range []string{"FOO", "bar", RunnerSocketSafeTmpDir(home, dir), tmpDir, cacheDir} {
 		if !strings.Contains(plist, want) {
 			t.Fatalf("restart plist missing %q: %s", want, plist)
 		}

@@ -1112,7 +1112,7 @@ func TestMergeDotEnv(t *testing.T) {
 		"BAD KEY": "ignored",
 	}
 	got := MergeDotEnv(existing, additions)
-	want := "# comment\nFOO=new\nBAR=keep\nAAA='hello world'\nZZZ='x#y'\n"
+	want := "# comment\nFOO=new\nBAR=keep\nAAA=hello world\nZZZ=x#y\n"
 	if got != want {
 		t.Fatalf("MergeDotEnv mismatch:\ngot:  %q\nwant: %q", got, want)
 	}
@@ -1125,8 +1125,11 @@ func TestMergeDotEnv(t *testing.T) {
 	if sorted := MergeDotEnv("", map[string]string{"B": "2", "A": "1"}); sorted != "A=1\nB=2\n" {
 		t.Fatalf("unexpected sorted additions: %q", sorted)
 	}
-	if quoted := MergeDotEnv("", map[string]string{"Q": "it's"}); quoted != "Q='it'\\''s'\n" {
-		t.Fatalf("unexpected quoted value: %q", quoted)
+	if quoted := MergeDotEnv("", map[string]string{"Q": "it's"}); quoted != "Q=it's\n" {
+		t.Fatalf("unexpected literal value: %q", quoted)
+	}
+	if parsed := ParseDotEnv("LOCK_DIR=/Users/Shared/Build Locks\nQUOTED='literal'\n"); parsed["LOCK_DIR"] != "/Users/Shared/Build Locks" || parsed["QUOTED"] != "'literal'" {
+		t.Fatalf("ParseDotEnv must preserve Runner.Listener literal values: %+v", parsed)
 	}
 	if crlf := MergeDotEnv("A=1\r\nB=2\r\n", map[string]string{"A": "9"}); crlf != "A=9\nB=2\n" {
 		t.Fatalf("unexpected CRLF merge: %q", crlf)
@@ -1429,7 +1432,7 @@ func TestRunnerManagerAddDryRunAndSuccess(t *testing.T) {
 		}
 	}
 	envContent := string(host.files[filepath.Join(dir, ".env")])
-	for _, want := range []string{"FOO=bar", "TMPDIR=" + RunnerIsolatedTmpDir(dir), "RUNNER_TEMP=" + RunnerIsolatedTmpDir(dir), "XDG_CACHE_HOME=" + RunnerIsolatedCacheDir(dir)} {
+	for _, want := range []string{"FOO=bar", "TMPDIR=" + RunnerSocketSafeTmpDir(home, dir), "RUNNER_TEMP=" + RunnerIsolatedTmpDir(dir), "XDG_CACHE_HOME=" + RunnerIsolatedCacheDir(dir)} {
 		if !strings.Contains(envContent, want) {
 			t.Fatalf("unexpected .env content %q: missing %q", envContent, want)
 		}

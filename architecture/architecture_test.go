@@ -822,16 +822,17 @@ func TestTopologyBidirectionalVerification(t *testing.T) {
 	}
 	mustContainFile(t, root, "internal/aquarun/ghrunner_store.go", hostNode.LabelPrefix)
 	mustContainFile(t, root, "internal/aquarun/ghrunner_host.go", "RunnerModeHost", "RunnerModeOffscreen", "launchctl bootstrap gui/%d", "launchctl print gui/%d")
-	launchdSnippets := map[string][]string{
-		"ProcessType=Interactive": {"ProcessType", "<string>Interactive</string>"},
-		"SuccessfulExit=false":    {"SuccessfulExit", "<false/>"},
-	}
 	for _, control := range links["runner_host_launchd"].SecurityControls {
-		snips, ok := launchdSnippets[control]
-		if !ok {
+		switch control {
+		case "ProcessType=Interactive":
+			mustContainFile(t, root, "internal/aquarun/ghrunner_plist.go", "ProcessType", "<string>Interactive</string>")
+		case "SuccessfulExit=false":
+			mustContainFile(t, root, "internal/aquarun/ghrunner_plist.go", "SuccessfulExit", "<false/>")
+		case "unified-config-sync":
+			mustContainFile(t, root, "internal/aquarun/ghrunner_sync.go", "syncRunnerConfigArtifacts", "InspectRunnerConfigDrift")
+		default:
 			t.Fatalf("unmapped host launchd control %q", control)
 		}
-		mustContainFile(t, root, "internal/aquarun/ghrunner_plist.go", snips...)
 	}
 	for _, control := range links["runner_offscreen_launchd"].SecurityControls {
 		switch control {
@@ -841,6 +842,10 @@ func TestTopologyBidirectionalVerification(t *testing.T) {
 			mustContainFile(t, root, "internal/aquarun/ghrunner_plist.go", "SuccessfulExit", "<false/>")
 		case "isolated-_aquarun-dirs":
 			mustContainFile(t, root, "internal/aquarun/ghrunner_isolate.go", `"_aquarun"`)
+		case "tmpdir_len<=48":
+			mustContainFile(t, root, "internal/aquarun/ghrunner_isolate.go", "MaxRunnerIsolatedTmpDirLen = 48", "RunnerSocketSafeTmpDir")
+		case "unified-config-sync":
+			mustContainFile(t, root, "internal/aquarun/ghrunner_sync.go", "syncRunnerConfigArtifacts", "InspectRunnerConfigDrift")
 		default:
 			t.Fatalf("unmapped offscreen launchd control %q", control)
 		}
@@ -942,6 +947,8 @@ func TestTopologyBidirectionalVerification(t *testing.T) {
 			mustContainFile(t, root, "install.sh", "--tlsv1.2")
 		case "sha256-required":
 			mustContainFile(t, root, "internal/aquarun/ghrunner_github.go", "sha256")
+		case "transient-retry":
+			mustContainFile(t, root, "internal/aquarun/ghrunner_github.go", "doWithRetry", "isRetryableGitHubGatewayStatus")
 		default:
 			t.Fatalf("unmapped github api control %q", control)
 		}
@@ -1015,10 +1022,10 @@ func TestTopologyBidirectionalVerification(t *testing.T) {
 		t.Fatalf("RunnerEventLimit must equal topology ring_limit %d, got %v", audit.RingLimit, limitMatch)
 	}
 	isolated := storage["runner_isolated_dirs"]
-	if isolated.Perm != "0700" {
-		t.Fatalf("unexpected runner_isolated_dirs perm %q", isolated.Perm)
+	if isolated.Perm != "0700" || isolated.FallbackPath == "" {
+		t.Fatalf("unexpected runner_isolated_dirs contract: %+v", isolated)
 	}
-	mustContainFile(t, root, "internal/aquarun/ghrunner_isolate.go", `"_aquarun"`, `"tmp"`, `"cache"`, "0o700")
+	mustContainFile(t, root, "internal/aquarun/ghrunner_isolate.go", `"_aquarun"`, `"tmp"`, `"cache"`, `".aq"`, "0o700", "MaxRunnerIsolatedTmpDirLen = 48")
 	for _, key := range isolated.EnvKeys {
 		mustContainFile(t, root, "internal/aquarun/ghrunner_isolate.go", `"`+key+`"`)
 	}

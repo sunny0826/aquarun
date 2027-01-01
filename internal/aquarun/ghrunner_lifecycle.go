@@ -96,6 +96,7 @@ type AddOptions struct {
 	DisableUpdate bool
 	ExtraPaths    []string
 	Env           map[string]string
+	UnsetEnv      []string
 	TokenOptions  TokenOptions
 	DryRun        bool
 	Version       string
@@ -607,6 +608,15 @@ func (m *RunnerManager) inspectRunner(entry runnerHostEntry, record RunnerRecord
 	if withSize && view.DirExists {
 		view.DiskBytes = entry.host.DirSizeBytes(filepath.Join(record.Dir, "_work"))
 	}
+	view.EnvKeys = sortedEnvKeys(record.Env)
+	if view.DirExists && view.PlistExists {
+		if drift := InspectRunnerConfigDrift(entry.host, home, record); len(drift) > 0 {
+			view.ConfigDrift = drift
+			for _, item := range drift {
+				view.Warnings = append(view.Warnings, "config drift: "+item)
+			}
+		}
+	}
 
 	switch {
 	case !view.DirExists:
@@ -1021,13 +1031,6 @@ func (m *RunnerManager) Add(opts AddOptions) (RunnerReceipt, error) {
 	if ws != nil {
 		rec.LastTransitionReason = ws.LastTransitionReason
 	}
-	qos, qosErr := NormalizeRunnerQoS(opts.QoS)
-	if qosErr != nil {
-		return failRunnerReceipt(rec, qosErr, 2)
-	}
-	if opts.MinFreeDiskGB < 0 {
-		return failRunnerReceipt(rec, fmt.Errorf("invalid --min-free-disk-gb %d (expected >= 0)", opts.MinFreeDiskGB), 2)
-	}
 	bootstrapPlanned := sessionType == RunnerSessionBackground || aquaReady
 
 	ghClient := m.githubClient()
@@ -1092,7 +1095,7 @@ func (m *RunnerManager) Add(opts AddOptions) (RunnerReceipt, error) {
 		return abort(fmt.Errorf("create diagnostics directory: %w", err))
 	}
 	if !opts.NoIsolateDirs {
-		if err := EnsureRunnerIsolatedDirs(host, dir); err != nil {
+		if err := EnsureRunnerIsolatedDirsForHome(host, home, dir); err != nil {
 			return abort(fmt.Errorf("create isolated runner directories: %w", err))
 		}
 		changes = append(changes, RunnerChange{Kind: "dir", Action: "create", Target: RunnerIsolatedRootDir(dir), Summary: "Created isolated tmp/cache directories (0700)"})
@@ -1107,10 +1110,15 @@ func (m *RunnerManager) Add(opts AddOptions) (RunnerReceipt, error) {
 		}
 		changes = append(changes, RunnerChange{Kind: "hook", Action: "write", Target: RunnerHooksDir(dir), Summary: "Wrote Pre/Post-Job hygiene hook scripts (0755)"})
 	}
-	effectiveEnv := mergeEnvMaps(
-		BuildRunnerIsolatedEnv(dir, opts.Env, opts.NoIsolateDirs),
-		BuildRunnerHookEnv(id, dir, opts.NoJobHooks),
-	)
+	persistedEnv := captureAmbientPassthroughEnv(opts.Env)
+	for _, rawKey := range opts.UnsetEnv {
+		if k := strings.TrimSpace(rawKey); k != "" {
+			delete(persistedEnv, k)
+		}
+	}
+	if len(persistedEnv) == 0 {
+		persistedEnv = nil
+	}
 	if err := host.ExtractTarGz(tarBytes, dir); err != nil {
 		return abort(fmt.Errorf("extract actions/runner archive: %w", err))
 	}
@@ -1137,46 +1145,6 @@ func (m *RunnerManager) Add(opts AddOptions) (RunnerReceipt, error) {
 	}
 	changes = append(changes, RunnerChange{Kind: "github_registration", Action: "register", Target: target.URL, Summary: "Registered runner with GitHub"})
 
-	existingDotPath := ""
-	if raw, err := host.ReadFile(filepath.Join(dir, ".path")); err == nil {
-		existingDotPath = string(raw)
-	}
-	dotPathVal := MergeRunnerDotPath(existingDotPath, home, opts.ExtraPaths)
-	if err := host.WriteFile(filepath.Join(dir, ".path"), []byte(dotPathVal+"\n"), 0o644); err != nil {
-		return abort(fmt.Errorf("write .path: %w", err))
-	}
-	existingEnv := ""
-	if raw, err := host.ReadFile(filepath.Join(dir, ".env")); err == nil {
-		existingEnv = string(raw)
-	}
-	mergedEnv := MergeDotEnv(existingEnv, effectiveEnv)
-	if err := host.WriteFile(filepath.Join(dir, ".env"), []byte(mergedEnv), 0o600); err != nil {
-		return abort(fmt.Errorf("write .env: %w", err))
-	}
-	changes = append(changes,
-		RunnerChange{Kind: "file", Action: "write", Target: filepath.Join(dir, ".path"), Summary: "Wrote .path"},
-		RunnerChange{Kind: "file", Action: "write", Target: filepath.Join(dir, ".env"), Summary: "Wrote .env (0600)"},
-	)
-
-	if err := host.MkdirAll(filepath.Dir(plistPath), 0o755); err != nil {
-		return abort(fmt.Errorf("create LaunchAgents directory: %w", err))
-	}
-	plistBytes := BuildRunnerLaunchAgentPlist(RunnerPlistSpec{
-		ID:          id,
-		Label:       label,
-		RunnerDir:   dir,
-		HomeDir:     home,
-		SessionType: sessionType,
-		QoS:         qos,
-		ExtraPaths:  opts.ExtraPaths,
-		Env:         effectiveEnv,
-		LogPath:     filepath.Join(dir, "_diag", "aquarun-launchd.log"),
-	})
-	if err := host.WriteFile(plistPath, plistBytes, 0o644); err != nil {
-		return abort(fmt.Errorf("write LaunchAgent plist: %w", err))
-	}
-	changes = append(changes, RunnerChange{Kind: "plist", Action: "write", Target: plistPath, Summary: fmt.Sprintf("Wrote LaunchAgent plist (%s, %s)", sessionType, runnerPlistQoSSummary(qos))})
-
 	record := RunnerRecord{
 		ID:            id,
 		Dir:           dir,
@@ -1186,13 +1154,23 @@ func (m *RunnerManager) Add(opts AddOptions) (RunnerReceipt, error) {
 		QoS:           qos,
 		Label:         label,
 		ExtraPaths:    cleanExtraPaths(opts.ExtraPaths),
-		Env:           opts.Env,
+		Env:           persistedEnv,
 		Ephemeral:     opts.Ephemeral,
 		NoIsolateDirs: opts.NoIsolateDirs,
 		NoJobHooks:    opts.NoJobHooks,
 		MinFreeDiskGB: minFreeGB,
 		CreatedAt:     m.now().UTC().Format(time.RFC3339),
 	}
+	syncChanges, syncErr := syncRunnerConfigArtifacts(host, home, record, runnerSyncOptions{
+		RemoveEnvKeys:       opts.UnsetEnv,
+		RecordDotEnvChange:  true,
+		RecordDotPathChange: true,
+	})
+	if syncErr != nil {
+		return abort(syncErr)
+	}
+	changes = append(changes, syncChanges...)
+
 	if err := WriteRunnerRecord(host, home, record); err != nil {
 		return abort(fmt.Errorf("write runner descriptor: %w", err))
 	}
@@ -1577,7 +1555,7 @@ func (m *RunnerManager) startRunnerOn(id, mode, user string, dryRun bool) (Runne
 		return rec, nil
 	}
 	if !loc.record.NoIsolateDirs {
-		if err := EnsureRunnerIsolatedDirs(loc.entry.host, loc.record.Dir); err != nil {
+		if err := EnsureRunnerIsolatedDirsForHome(loc.entry.host, loc.home, loc.record.Dir); err != nil {
 			return m.failWithEvent(rec, err, 1)
 		}
 	}
@@ -1786,24 +1764,10 @@ func (m *RunnerManager) restartRunnerOn(id, mode, user string, waitSec int, forc
 	}
 	sessionType := normalizeRunnerSessionTypeValue(loc.record.SessionType)
 	qos := normalizeRunnerQoSValue(loc.record.QoS)
-	effectiveEnv := mergeEnvMaps(
-		BuildRunnerIsolatedEnv(loc.record.Dir, loc.record.Env, loc.record.NoIsolateDirs),
-		BuildRunnerHookEnv(id, loc.record.Dir, loc.record.NoJobHooks),
-	)
-	plistBytes := BuildRunnerLaunchAgentPlist(RunnerPlistSpec{
-		ID:          id,
-		Label:       label,
-		RunnerDir:   loc.record.Dir,
-		HomeDir:     loc.home,
-		SessionType: sessionType,
-		QoS:         qos,
-		ExtraPaths:  loc.record.ExtraPaths,
-		Env:         effectiveEnv,
-		LogPath:     filepath.Join(loc.record.Dir, "_diag", "aquarun-launchd.log"),
-	})
 	bootstrap := sessionType == RunnerSessionBackground || loc.aquaReady
 	if dryRun {
 		planned := []RunnerChange{
+			{Kind: "file", Action: "write", Target: filepath.Join(loc.record.Dir, ".env"), Summary: "Would sync .env from runner descriptor (0600)"},
 			{Kind: "plist", Action: "write", Target: plistPath, Summary: fmt.Sprintf("Would re-render LaunchAgent plist (%s, %s)", sessionType, runnerPlistQoSSummary(qos))},
 		}
 		if status.Loaded || status.Running() {
@@ -1822,9 +1786,9 @@ func (m *RunnerManager) restartRunnerOn(id, mode, user string, waitSec int, forc
 		return rec, nil
 	}
 
-	changes := make([]RunnerChange, 0, 4)
+	changes := make([]RunnerChange, 0, 6)
 	if !loc.record.NoIsolateDirs {
-		if err := EnsureRunnerIsolatedDirs(loc.entry.host, loc.record.Dir); err != nil {
+		if err := EnsureRunnerIsolatedDirsForHome(loc.entry.host, loc.home, loc.record.Dir); err != nil {
 			return m.failWithEvent(rec, err, 1)
 		}
 	}
@@ -1833,13 +1797,24 @@ func (m *RunnerManager) restartRunnerOn(id, mode, user string, waitSec int, forc
 			_ = EnsureRunnerHookScripts(loc.entry.host, hookBin, id, loc.record.Dir, sessionType, loc.record.MinFreeDiskGB)
 		}
 	}
-	if err := loc.entry.host.MkdirAll(filepath.Dir(plistPath), 0o755); err != nil {
-		return m.failWithEvent(rec, fmt.Errorf("create LaunchAgents directory: %w", err), 1)
+	migratedProxy, migrateErr := migrateLegacyPlistPassthroughEnv(loc.entry.host, loc.home, &loc.record, nil)
+	if migrateErr != nil {
+		rec.Changes = changes
+		return m.failWithEvent(rec, migrateErr, 1)
 	}
-	if err := loc.entry.host.WriteFile(plistPath, plistBytes, 0o644); err != nil {
-		return m.failWithEvent(rec, fmt.Errorf("write LaunchAgent plist: %w", err), 1)
+	if migratedProxy {
+		if err := WriteRunnerRecord(loc.entry.host, loc.home, loc.record); err != nil {
+			rec.Changes = changes
+			return m.failWithEvent(rec, fmt.Errorf("persist migrated runner env: %w", err), 1)
+		}
+		changes = append(changes, RunnerChange{Kind: "descriptor", Action: "write", Target: RunnerDescriptorPath(loc.home, id), Summary: "Migrated legacy plist passthrough env into runner descriptor"})
 	}
-	changes = append(changes, RunnerChange{Kind: "plist", Action: "write", Target: plistPath, Summary: fmt.Sprintf("Re-rendered LaunchAgent plist (%s, %s)", sessionType, runnerPlistQoSSummary(qos))})
+	syncChanges, syncErr := syncRunnerConfigArtifacts(loc.entry.host, loc.home, loc.record, runnerSyncOptions{})
+	changes = append(changes, syncChanges...)
+	if syncErr != nil {
+		rec.Changes = changes
+		return m.failWithEvent(rec, syncErr, 1)
+	}
 
 	wasLoaded := status.Loaded || status.Running()
 	bootedOut, started, reErr := rebootstrapLaunchAgent(loc.entry.host, label, plistPath, wasLoaded, bootstrap, m.sleep)
@@ -2148,7 +2123,10 @@ func (m *RunnerManager) Remove(id string, opts RemoveOptions) (RunnerReceipt, er
 		rec.ExitCode = 0
 		rec.PlannedChanges = planned
 		if target != nil {
-			rec.RollbackCommand = "aquarun runner add --url " + FormatShellArg(target.URL) + " --id " + FormatShellArg(id)
+			rec.RollbackCommand = buildRunnerRemoveRollbackCommand(*target, loc.record, loc.home)
+		}
+		if dirExists && opts.KeepDir {
+			rec.Warnings = append(rec.Warnings, fmt.Sprintf("directory %s will be retained (--keep-dir); move or remove it before running rollback add", loc.record.Dir))
 		}
 		rec.Summary = fmt.Sprintf("dry-run: would remove runner %q", id)
 		return rec, nil
@@ -2210,7 +2188,10 @@ func (m *RunnerManager) Remove(id string, opts RemoveOptions) (RunnerReceipt, er
 	rec.OK = true
 	rec.ExitCode = 0
 	if target != nil {
-		rec.RollbackCommand = "aquarun runner add --url " + FormatShellArg(target.URL) + " --id " + FormatShellArg(id)
+		rec.RollbackCommand = buildRunnerRemoveRollbackCommand(*target, loc.record, loc.home)
+	}
+	if dirExists && opts.KeepDir {
+		rec.Warnings = append(rec.Warnings, fmt.Sprintf("directory %s was retained (--keep-dir); move or remove it before running rollback add", loc.record.Dir))
 	}
 	if opts.KeepDir {
 		rec.Summary = fmt.Sprintf("Runner %q removed (directory kept)", id)

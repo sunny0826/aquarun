@@ -125,6 +125,16 @@ func defaultDetachDMG(target string, force bool) error {
 }
 
 func defaultCleanIsolatedTmp(tmpDir string) (int, error) {
+	info, statErr := os.Lstat(tmpDir)
+	if statErr != nil {
+		if os.IsNotExist(statErr) {
+			return 0, nil
+		}
+		return 0, statErr
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return 0, fmt.Errorf("refusing to clean unsafe isolated tmp path %s", tmpDir)
+	}
 	entries, err := os.ReadDir(tmpDir)
 	if err != nil {
 		if os.IsNotExist(err) {

@@ -1,0 +1,815 @@
+package aquarun
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+)
+
+type transientReadFailHost struct {
+	*fakeRunnerHost
+	failPath string
+	failed   bool
+}
+
+func (h *transientReadFailHost) ReadFile(path string) ([]byte, error) {
+	if path == h.failPath && !h.failed {
+		h.failed = true
+		return nil, errors.New("transient read error")
+	}
+	return h.fakeRunnerHost.ReadFile(path)
+}
+
+func parsePlistEnvMapForTest(t *testing.T, plistBytes []byte) map[string]string {
+	t.Helper()
+	parsed, err := parsePlistXML(plistBytes)
+	if err != nil {
+		t.Fatalf("parse plist: %v\n%s", err, string(plistBytes))
+	}
+	dict, ok := parsed.(map[string]any)
+	if !ok {
+		t.Fatalf("plist root is %T", parsed)
+	}
+	rawEnv, ok := dict["EnvironmentVariables"].(map[string]any)
+	if !ok {
+		t.Fatalf("plist missing EnvironmentVariables: %+v", dict)
+	}
+	out := make(map[string]string, len(rawEnv))
+	for k, v := range rawEnv {
+		if s, ok := v.(string); ok {
+			out[k] = s
+		}
+	}
+	return out
+}
+
+func TestShiftLeftRunnerConfigTruthDriftTmpdirRollbackAndRetry(t *testing.T) {
+	t.Run("up_reconciles_env_and_extra_paths_across_descriptor_dotenv_and_plist", func(t *testing.T) {
+		for _, key := range passthroughEnvKeys {
+			t.Setenv(key, "")
+		}
+		home := "/Users/e2e"
+		host := newFakeHost(RunnerModeOffscreen, "e2e", 502, home)
+		local := newFakeHost(RunnerModeHost, "xd", 501, "/Users/xd")
+		tarBytes := makeRunnerTarGz(t)
+		gh, _ := newReleaseGitHubForOps(t, tarBytes)
+		mgr, _ := newFakeManager(t, map[string]*fakeRunnerHost{
+			RunnerModeOffscreen: host,
+			RunnerModeHost:      local,
+		}, gh)
+		mgr.FlagMode = RunnerModeOffscreen
+		mgr.FlagUser = "e2e"
+		mgr.WatchdogHost = local
+		mgr.AquarunBin = "/usr/local/bin/aquarun"
+		mgr.Sleep = func(time.Duration) {}
+
+		dir := RunnerInstallDir(home, "inferyard-64g-arm64")
+		staleLockDir := filepath.Join(dir, "_aquarun", "host-lock")
+		sharedLockDir := "/Users/Shared/inferyard-host-lock"
+		addRec, err := mgr.Add(AddOptions{
+			ID:           "inferyard-64g-arm64",
+			URL:          "https://github.com/evolocal/inferyard",
+			QoS:          RunnerQoSDefault,
+			ExtraPaths:   []string{"/opt/homebrew/bin"},
+			Env:          map[string]string{"INFERYARD_HOST_LOCK_DIR": staleLockDir},
+			TokenOptions: TokenOptions{Token: "reg-tok", Getenv: envLookupNone},
+		})
+		if err != nil || !addRec.OK {
+			t.Fatalf("Add failed: err=%v rec=%+v", err, addRec)
+		}
+		host.files[filepath.Join(dir, ".runner")] = opsDotRunner("7", "inferyard-64g-arm64", "https://github.com/evolocal/inferyard")
+
+		upRec, err := mgr.Up(UpOptions{
+			URL:           "https://github.com/evolocal/inferyard",
+			ID:            "inferyard-64g-arm64",
+			Env:           map[string]string{"INFERYARD_HOST_LOCK_DIR": sharedLockDir},
+			ExtraPaths:    []string{"/Users/e2e/.local/share/mise/shims"},
+			WaitOnlineSec: 0,
+		})
+		if err != nil || !upRec.OK {
+			t.Fatalf("Up env/extra-path reconcile failed: err=%v rec=%+v", err, upRec)
+		}
+
+		stored, err := ReadRunnerRecord(host, home, "inferyard-64g-arm64")
+		if err != nil {
+			t.Fatalf("ReadRunnerRecord: %v", err)
+		}
+		if stored.Env["INFERYARD_HOST_LOCK_DIR"] != sharedLockDir {
+			t.Fatalf("descriptor env not updated: got %q want %q", stored.Env["INFERYARD_HOST_LOCK_DIR"], sharedLockDir)
+		}
+		plistEnv := parsePlistEnvMapForTest(t, host.files[RunnerPlistPath(home, "inferyard-64g-arm64")])
+		if plistEnv["INFERYARD_HOST_LOCK_DIR"] != sharedLockDir {
+			t.Fatalf("plist env not updated: got %q want %q", plistEnv["INFERYARD_HOST_LOCK_DIR"], sharedLockDir)
+		}
+		if !strings.Contains(plistEnv["PATH"], "/Users/e2e/.local/share/mise/shims") {
+			t.Fatalf("plist PATH missing reconciled extra-path: %q", plistEnv["PATH"])
+		}
+		dotEnv := string(host.files[filepath.Join(dir, ".env")])
+		if !strings.Contains(dotEnv, "INFERYARD_HOST_LOCK_DIR="+sharedLockDir) {
+			t.Fatalf(".env not updated with new lock dir: %q", dotEnv)
+		}
+		dotPath := string(host.files[filepath.Join(dir, ".path")])
+		if !strings.Contains(dotPath, "/Users/e2e/.local/share/mise/shims") {
+			t.Fatalf(".path missing reconciled extra-path: %q", dotPath)
+		}
+		if !strings.Contains(upRec.RollbackCommand, "--env INFERYARD_HOST_LOCK_DIR="+staleLockDir) {
+			t.Fatalf("Up config rollback command missing previous env value: %q", upRec.RollbackCommand)
+		}
+
+		unsetRec, err := mgr.Up(UpOptions{
+			URL:           "https://github.com/evolocal/inferyard",
+			ID:            "inferyard-64g-arm64",
+			UnsetEnv:      []string{"INFERYARD_HOST_LOCK_DIR"},
+			WaitOnlineSec: 0,
+		})
+		if err != nil || !unsetRec.OK {
+			t.Fatalf("Up --unset-env failed: err=%v rec=%+v", err, unsetRec)
+		}
+		storedAfterUnset, err := ReadRunnerRecord(host, home, "inferyard-64g-arm64")
+		if err != nil {
+			t.Fatalf("ReadRunnerRecord after unset: %v", err)
+		}
+		if _, exists := storedAfterUnset.Env["INFERYARD_HOST_LOCK_DIR"]; exists {
+			t.Fatalf("descriptor still contains unset env key: %+v", storedAfterUnset.Env)
+		}
+		plistAfterUnset := parsePlistEnvMapForTest(t, host.files[RunnerPlistPath(home, "inferyard-64g-arm64")])
+		if _, exists := plistAfterUnset["INFERYARD_HOST_LOCK_DIR"]; exists {
+			t.Fatalf("plist still contains unset env key: %+v", plistAfterUnset)
+		}
+		dotEnvAfterUnset := ParseDotEnv(string(host.files[filepath.Join(dir, ".env")]))
+		if _, exists := dotEnvAfterUnset["INFERYARD_HOST_LOCK_DIR"]; exists {
+			t.Fatalf(".env still contains unset env key: %+v", dotEnvAfterUnset)
+		}
+		if _, err := mgr.Up(UpOptions{
+			URL:      "https://github.com/evolocal/inferyard",
+			ID:       "inferyard-64g-arm64",
+			Env:      map[string]string{"DUP_KEY": "1"},
+			UnsetEnv: []string{"DUP_KEY"},
+		}); err == nil {
+			t.Fatal("Up must reject key passed to both --env and --unset-env")
+		}
+	})
+
+	t.Run("doctor_detects_dotenv_plist_drift_and_restart_resyncs_with_stable_proxy", func(t *testing.T) {
+		for _, key := range passthroughEnvKeys {
+			t.Setenv(key, "")
+		}
+		t.Setenv("HTTP_PROXY", "http://127.0.0.1:7897")
+
+		home := "/Users/e2e"
+		host := newFakeHost(RunnerModeOffscreen, "e2e", 502, home)
+		local := newFakeHost(RunnerModeHost, "xd", 501, "/Users/xd")
+		tarBytes := makeRunnerTarGz(t)
+		gh, _ := newReleaseGitHubForOps(t, tarBytes)
+		mgr, _ := newFakeManager(t, map[string]*fakeRunnerHost{
+			RunnerModeOffscreen: host,
+			RunnerModeHost:      local,
+		}, gh)
+		mgr.FlagMode = RunnerModeOffscreen
+		mgr.FlagUser = "e2e"
+		mgr.WatchdogHost = local
+		mgr.AquarunBin = "/usr/local/bin/aquarun"
+		mgr.Sleep = func(time.Duration) {}
+
+		dir := RunnerInstallDir(home, "inferyard-64g-arm64")
+		staleLockDir := filepath.Join(dir, "_aquarun", "host-lock")
+		addRec, err := mgr.Add(AddOptions{
+			ID:           "inferyard-64g-arm64",
+			URL:          "https://github.com/evolocal/inferyard",
+			Env:          map[string]string{"INFERYARD_HOST_LOCK_DIR": staleLockDir},
+			TokenOptions: TokenOptions{Token: "reg-tok", Getenv: envLookupNone},
+		})
+		if err != nil || !addRec.OK {
+			t.Fatalf("Add failed: err=%v rec=%+v", err, addRec)
+		}
+		host.files[filepath.Join(dir, ".runner")] = opsDotRunner("7", "inferyard-64g-arm64", "https://github.com/evolocal/inferyard")
+
+		t.Setenv("HTTP_PROXY", "")
+
+		envPath := filepath.Join(dir, ".env")
+		host.files[envPath] = []byte(RemoveDotEnvKeys(string(host.files[envPath]), []string{"INFERYARD_HOST_LOCK_DIR"}))
+
+		report, err := mgr.Doctor()
+		if err != nil {
+			t.Fatalf("Doctor failed: %v", err)
+		}
+		chk := findDoctorCheck(report.Checks, "Runner config sync")
+		if chk == nil || chk.Status != "WARN" || !strings.Contains(chk.Detail, "INFERYARD_HOST_LOCK_DIR") {
+			t.Fatalf("Doctor must flag .env/plist/descriptor drift for INFERYARD_HOST_LOCK_DIR: %+v", report.Checks)
+		}
+
+		restartRec, err := mgr.Restart("inferyard-64g-arm64", false, 0, false, false)
+		if err != nil || !restartRec.OK {
+			t.Fatalf("Restart failed: err=%v rec=%+v", err, restartRec)
+		}
+		afterDotEnv := string(host.files[envPath])
+		if !strings.Contains(afterDotEnv, "INFERYARD_HOST_LOCK_DIR="+staleLockDir) {
+			t.Fatalf("Restart must resync .env from canonical descriptor so .env and plist never diverge: %q", afterDotEnv)
+		}
+		afterPlistEnv := parsePlistEnvMapForTest(t, host.files[RunnerPlistPath(home, "inferyard-64g-arm64")])
+		if afterPlistEnv["HTTP_PROXY"] != "http://127.0.0.1:7897" {
+			t.Fatalf("Restart in clean shell dropped persisted HTTP_PROXY from plist: %+v", afterPlistEnv)
+		}
+	})
+
+	t.Run("isolated_tmpdir_fits_macos_unix_socket_sun_path_budget", func(t *testing.T) {
+		for _, key := range passthroughEnvKeys {
+			t.Setenv(key, "")
+		}
+		home := "/Users/e2e"
+		host := newFakeHost(RunnerModeOffscreen, "e2e", 502, home)
+		local := newFakeHost(RunnerModeHost, "xd", 501, "/Users/xd")
+		tarBytes := makeRunnerTarGz(t)
+		gh, _ := newReleaseGitHubForOps(t, tarBytes)
+		mgr, _ := newFakeManager(t, map[string]*fakeRunnerHost{
+			RunnerModeOffscreen: host,
+			RunnerModeHost:      local,
+		}, gh)
+		mgr.FlagMode = RunnerModeOffscreen
+		mgr.FlagUser = "e2e"
+		mgr.WatchdogHost = local
+		mgr.AquarunBin = "/usr/local/bin/aquarun"
+
+		addRec, err := mgr.Add(AddOptions{
+			ID:           "inferyard-64g-arm64",
+			URL:          "https://github.com/evolocal/inferyard",
+			TokenOptions: TokenOptions{Token: "reg-tok", Getenv: envLookupNone},
+		})
+		if err != nil || !addRec.OK {
+			t.Fatalf("Add failed: err=%v rec=%+v", err, addRec)
+		}
+		plistEnv := parsePlistEnvMapForTest(t, host.files[RunnerPlistPath(home, "inferyard-64g-arm64")])
+		tmpDir := plistEnv["TMPDIR"]
+		if tmpDir == "" {
+			t.Fatalf("plist missing TMPDIR: %+v", plistEnv)
+		}
+		const maxSocketSafeTmpDirLen = 48
+		if len(tmpDir) > maxSocketSafeTmpDirLen {
+			t.Fatalf("isolated TMPDIR %q length=%d exceeds %d-byte budget for macOS 104-byte Unix socket sun_path", tmpDir, len(tmpDir), maxSocketSafeTmpDirLen)
+		}
+		simulatedSock := filepath.Join(tmpDir, "TestLocalNodeDaemonLifecycle", "localnode.sock")
+		if len(simulatedSock) >= 104 {
+			t.Fatalf("unix socket under isolated TMPDIR exceeds 104 bytes: len=%d path=%q", len(simulatedSock), simulatedSock)
+		}
+		probeDir := filepath.Join("/tmp", "aq-sock-budget-probe")
+		_ = os.RemoveAll(probeDir)
+		if err := os.MkdirAll(probeDir, 0o700); err == nil {
+			defer os.RemoveAll(probeDir)
+			ln, lErr := net.Listen("unix", filepath.Join(probeDir, "daemon.sock"))
+			if lErr != nil {
+				t.Fatalf("short socket bind sanity check failed: %v", lErr)
+			}
+			_ = ln.Close()
+		}
+	})
+
+	t.Run("remove_rollback_command_preserves_runner_config_and_redacts_secrets", func(t *testing.T) {
+		home := "/Users/xd"
+		host := newFakeHost(RunnerModeHost, "xd", 501, home)
+		host.runFn = func(cmd string, stdin []byte) ([]byte, error) {
+			return []byte("ok"), nil
+		}
+		mgr, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeHost: host}, nil)
+		customDir := "/Users/xd/actions-runner-inferyard"
+		seedFakeRunner(t, host, home, RunnerRecord{
+			ID:            "inferyard-64g-arm64",
+			Dir:           customDir,
+			Mode:          RunnerModeHost,
+			User:          "xd",
+			SessionType:   RunnerSessionAqua,
+			QoS:           RunnerQoSUtility,
+			MinFreeDiskGB: 40,
+			ExtraPaths:    []string{"/opt/homebrew/bin"},
+			Env: map[string]string{
+				"HTTP_PROXY": "http://127.0.0.1:7897",
+				"API_TOKEN":  "ghp_1234567890abcdef1234567890abcdef",
+			},
+		}, seedRunnerOptions{
+			createDir:   true,
+			createPlist: true,
+			configSH:    true,
+			dotRunner:   opsDotRunner("7", "inferyard-64g-arm64", "https://github.com/evolocal/inferyard"),
+		})
+
+		rec, err := mgr.Remove("inferyard-64g-arm64", RemoveOptions{
+			KeepDir:      true,
+			TokenOptions: TokenOptions{Token: "remove-tok", Getenv: envLookupNone},
+		})
+		if err != nil || !rec.OK {
+			t.Fatalf("Remove failed: err=%v rec=%+v", err, rec)
+		}
+		for _, want := range []string{
+			"--mode host",
+			"--dir /Users/xd/actions-runner-inferyard",
+			"--qos utility",
+			"--min-free-disk-gb 40",
+			"--extra-path /opt/homebrew/bin",
+			"--env HTTP_PROXY=http://127.0.0.1:7897",
+		} {
+			if !strings.Contains(rec.RollbackCommand, want) {
+				t.Fatalf("Remove RollbackCommand dropped %q: %q", want, rec.RollbackCommand)
+			}
+		}
+		if strings.Contains(rec.RollbackCommand, "ghp_1234567890abcdef1234567890abcdef") {
+			t.Fatalf("Remove RollbackCommand leaked secret token: %q", rec.RollbackCommand)
+		}
+	})
+
+	t.Run("github_client_survives_transient_eof_and_gateway_errors", func(t *testing.T) {
+		tarBytes := makeRunnerTarGz(t)
+		sum := sha256.Sum256(tarBytes)
+		digest := hex.EncodeToString(sum[:])
+
+		var releaseCalls atomic.Int32
+		var downloadCalls atomic.Int32
+		var listCalls atomic.Int32
+		var tokenCalls atomic.Int32
+
+		var srv *httptest.Server
+		srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hijackEOF := func() bool {
+				hj, ok := w.(http.Hijacker)
+				if !ok {
+					return false
+				}
+				conn, _, err := hj.Hijack()
+				if err != nil {
+					return false
+				}
+				_ = conn.Close()
+				return true
+			}
+			switch r.URL.Path {
+			case "/repos/actions/runner/releases/latest":
+				n := releaseCalls.Add(1)
+				if n == 1 && hijackEOF() {
+					return
+				}
+				if n == 2 {
+					http.Error(w, "bad gateway", http.StatusBadGateway)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"tag_name": "v2.339.1",
+					"assets": []map[string]any{{
+						"name":                 "actions-runner-osx-arm64-2.339.1.tar.gz",
+						"browser_download_url": srv.URL + "/download/runner.tar.gz",
+						"digest":               "sha256:" + digest,
+						"size":                 len(tarBytes),
+					}},
+				})
+			case "/download/runner.tar.gz":
+				if downloadCalls.Add(1) == 1 && hijackEOF() {
+					return
+				}
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(tarBytes)
+			case "/api/v3/repos/evolocal/inferyard/actions/runners":
+				if listCalls.Add(1) == 1 {
+					http.Error(w, "unavailable", http.StatusServiceUnavailable)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"total_count": 1,
+					"runners": []map[string]any{{
+						"id":     7,
+						"name":   "inferyard-64g-arm64",
+						"os":     "macOS",
+						"status": "online",
+						"busy":   false,
+					}},
+				})
+			case "/api/v3/repos/evolocal/inferyard/actions/runners/registration-token":
+				if tokenCalls.Add(1) == 1 && hijackEOF() {
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusCreated)
+				_ = json.NewEncoder(w).Encode(map[string]any{"token": "MINTED_TOK"})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		gh := &GitHubClient{
+			HTTPClient:            srv.Client(),
+			RunnerReleasesAPIBase: srv.URL,
+			GHTokenFn:             func(string) (string, error) { return "gh-tok", nil },
+			Sleep:                 func(time.Duration) {},
+		}
+		asset, err := gh.ResolveRunnerRelease("", "arm64")
+		if err != nil {
+			t.Fatalf("ResolveRunnerRelease failed under transient EOF/502: %v", err)
+		}
+		if _, data, err := gh.DownloadAndVerifyRunner(t.TempDir(), asset); err != nil || len(data) != len(tarBytes) {
+			t.Fatalf("DownloadAndVerifyRunner failed under transient EOF: err=%v len=%d", err, len(data))
+		}
+		target, err := ParseGitHubRunnerURL(srv.URL + "/evolocal/inferyard")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if runners, err := gh.ListRemoteRunners(target, TokenOptions{}); err != nil || len(runners) != 1 {
+			t.Fatalf("ListRemoteRunners failed under transient 503: err=%v runners=%+v", err, runners)
+		}
+		if tok, _, err := gh.ResolveRunnerToken(target, "registration", TokenOptions{Getenv: envLookupNone}); err != nil || tok != "MINTED_TOK" {
+			t.Fatalf("ResolveRunnerToken failed under transient EOF: err=%v tok=%q", err, tok)
+		}
+	})
+
+	t.Run("cli_unset_env_and_short_tmpdir_cleanup", func(t *testing.T) {
+		opts, _, err := parseRunnerUpArgs([]string{
+			"evolocal/inferyard", "--id", "inferyard-64g-arm64",
+			"--env", "A=1", "--unset-env", "B", "--session-type", "Background", "--no-isolate-dirs",
+		}, "/tmp/nonexistent-config.json")
+		if err != nil {
+			t.Fatalf("parseRunnerUpArgs failed: %v", err)
+		}
+		if len(opts.UnsetEnv) != 1 || opts.UnsetEnv[0] != "B" || !opts.SessionTypeExplicit || !opts.NoIsolateDirsExplicit {
+			t.Fatalf("unexpected parsed up options: %+v", opts)
+		}
+		if _, _, err := parseRunnerUpArgs([]string{
+			"evolocal/inferyard", "--env", "DUP=1", "--unset-env", "DUP",
+		}, "/tmp/nonexistent-config.json"); err == nil {
+			t.Fatal("parseRunnerUpArgs must reject overlapping --env and --unset-env")
+		}
+
+		home := "/Users/e2e"
+		dir := RunnerInstallDir(home, "inferyard-64g-arm64")
+		sockTmp := RunnerSocketSafeTmpDir(home, dir)
+		if sockTmp == RunnerIsolatedTmpDir(dir) || len(sockTmp) > MaxRunnerIsolatedTmpDirLen {
+			t.Fatalf("expected distinct short socket-safe tmp dir, got %q", sockTmp)
+		}
+		host := newFakeHost(RunnerModeOffscreen, "e2e", 502, home)
+		local := newFakeHost(RunnerModeHost, "xd", 501, "/Users/xd")
+		mgr, _ := newOpsManager(t, map[string]*fakeRunnerHost{
+			RunnerModeOffscreen: host,
+			RunnerModeHost:      local,
+		}, nil)
+		mgr.FlagMode = RunnerModeOffscreen
+		mgr.FlagUser = "e2e"
+		seedFakeRunner(t, host, home, RunnerRecord{ID: "inferyard-64g-arm64", Dir: dir, Mode: RunnerModeOffscreen, User: "e2e"}, seedRunnerOptions{createDir: true, createPlist: true})
+		if err := EnsureRunnerIsolatedDirsForHome(host, home, dir); err != nil {
+			t.Fatal(err)
+		}
+		host.dirSizes[filepath.Clean(RunnerIsolatedTmpDir(dir))] = 100
+		host.dirSizes[filepath.Clean(sockTmp)] = 250
+		cleanRec, err := mgr.Clean(CleanOptions{ID: "inferyard-64g-arm64", Work: true})
+		if err != nil || !cleanRec.OK || cleanRec.ReleasedBytes != 350 {
+			t.Fatalf("Clean --work must reclaim both runner tmp and socket-safe tmp: err=%v rec=%+v", err, cleanRec)
+		}
+		if !host.hasDir(sockTmp) || host.dirPerms[sockTmp] != 0o700 {
+			t.Fatalf("Clean --work must recreate socket-safe tmp dir 0700: hasDir=%t perm=%o", host.hasDir(sockTmp), host.dirPerms[sockTmp])
+		}
+
+		t.Setenv("HOME", home)
+		var cleanedPaths []string
+		hookRec, rc := RunHookComplete(HookCompleteOptions{
+			ID:         "inferyard-64g-arm64",
+			RunnerDir:  dir,
+			SelfPID:    999,
+			TargetUID:  502,
+			EventsPath: filepath.Join(t.TempDir(), "events.jsonl"),
+			ListProcsFn: func(int) ([]HookProcessInfo, error) {
+				return nil, nil
+			},
+			HdiutilInfoFn: func() ([]byte, error) {
+				return nil, nil
+			},
+			CleanTmpFn: func(tmpDir string) (int, error) {
+				cleanedPaths = append(cleanedPaths, tmpDir)
+				return 1, nil
+			},
+		})
+		if rc != 0 || !hookRec.OK {
+			t.Fatalf("RunHookComplete failed: rc=%d rec=%+v", rc, hookRec)
+		}
+		seenRunnerTmp, seenSockTmp := false, false
+		for _, p := range cleanedPaths {
+			if p == RunnerIsolatedTmpDir(dir) {
+				seenRunnerTmp = true
+			}
+			if p == sockTmp {
+				seenSockTmp = true
+			}
+		}
+		if !seenRunnerTmp || !seenSockTmp {
+			t.Fatalf("RunHookComplete must clean both _aquarun/tmp and socket-safe tmp: cleaned=%v", cleanedPaths)
+		}
+	})
+
+	t.Run("r1_review_regressions_proxy_literal_retry_hook_adopt_path_read_migration", func(t *testing.T) {
+		const testHome = "/Users/ci"
+		const testURL = "https://github.com/acme/demo"
+		newLive := func(t *testing.T) (*RunnerManager, *fakeRunnerHost, string) {
+			t.Helper()
+			for _, k := range passthroughEnvKeys {
+				t.Setenv(k, "")
+			}
+			h := newFakeHost(RunnerModeHost, "ci", 501, testHome)
+			m, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeHost: h}, nil)
+			m.Sleep = func(time.Duration) {}
+			m.FlagMode = RunnerModeHost
+			m.WatchdogHost = h
+			m.AquarunBin = "/usr/local/bin/aquarun"
+			d := RunnerInstallDir(testHome, "demo")
+			seedFakeRunner(t, h, testHome, RunnerRecord{ID: "demo", Dir: d, NoJobHooks: true}, seedRunnerOptions{
+				createDir:   true,
+				createPlist: true,
+				configSH:    true,
+				dotRunner:   dotRunnerFixture("demo", testURL),
+				launchd:     &LaunchdStatus{Loaded: true, PID: 4242, State: "running"},
+			})
+			return m, h, d
+		}
+
+		t.Run("proxy_userinfo_redacted_in_rollback_and_audit", func(t *testing.T) {
+			m, h, _ := newLive(t)
+			marker := "secret-proxy-pass-999"
+			if rec, err := m.Up(UpOptions{URL: testURL, ID: "demo", Env: map[string]string{"HTTPS_PROXY": "http://ci:" + marker + "@proxy.invalid:3128"}}); err != nil || !rec.OK {
+				t.Fatalf("Up proxy failed: err=%v rec=%+v", err, rec)
+			}
+			h.runFn = func(string, []byte) ([]byte, error) { return []byte("ok"), nil }
+			rmRec, err := m.Remove("demo", RemoveOptions{TokenOptions: TokenOptions{Token: "rm-tok", Getenv: envLookupNone}})
+			if err != nil || !rmRec.OK {
+				t.Fatalf("Remove failed: err=%v rec=%+v", err, rmRec)
+			}
+			auditRaw, err := os.ReadFile(m.EventsPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(rmRec.RollbackCommand, marker) || strings.Contains(string(auditRaw), marker) {
+				t.Fatalf("proxy userinfo leaked: rollback=%q audit=%q", rmRec.RollbackCommand, string(auditRaw))
+			}
+			if !strings.Contains(rmRec.RollbackCommand, "http://[REDACTED]@proxy.invalid:3128") {
+				t.Fatalf("expected redacted proxy URL in rollback: %q", rmRec.RollbackCommand)
+			}
+		})
+
+		t.Run("dotenv_preserves_literal_spaces_for_runner_listener", func(t *testing.T) {
+			m, h, d := newLive(t)
+			want := "/Users/Shared/Build Locks"
+			rec, err := m.Up(UpOptions{URL: testURL, ID: "demo", Env: map[string]string{"LOCK_DIR": want}})
+			if err != nil || !rec.OK {
+				t.Fatalf("Up spaced env failed: err=%v rec=%+v", err, rec)
+			}
+			found := false
+			for _, line := range strings.Split(string(h.files[d+"/.env"]), "\n") {
+				if k, got, ok := strings.Cut(line, "="); ok && k == "LOCK_DIR" {
+					found = true
+					if got != want {
+						t.Fatalf(".env value must be literal without shell quotes: got=%q want=%q", got, want)
+					}
+				}
+			}
+			if !found {
+				t.Fatalf("missing LOCK_DIR in .env: %q", string(h.files[d+"/.env"]))
+			}
+		})
+
+		t.Run("failed_bootout_rolls_back_config_so_retry_reloads", func(t *testing.T) {
+			m, h, _ := newLive(t)
+			h.bootoutErr = errors.New("launchctl unavailable")
+			if _, err := m.Up(UpOptions{URL: testURL, ID: "demo", Env: map[string]string{"LOCK_DIR": "/Users/Shared/ci"}}); err == nil {
+				t.Fatal("expected bootout failure")
+			}
+			h.bootoutErr = nil
+			rec, err := m.Up(UpOptions{URL: testURL, ID: "demo", Env: map[string]string{"LOCK_DIR": "/Users/Shared/ci"}})
+			if err != nil || !rec.OK {
+				t.Fatalf("retry Up failed: err=%v rec=%+v", err, rec)
+			}
+			if len(h.bootstrapped) == 0 {
+				t.Fatalf("retry Up skipped reload after failed bootout: rec=%+v", rec)
+			}
+		})
+
+		t.Run("hook_complete_custom_dir_outside_home_kills_detaches_and_cleans", func(t *testing.T) {
+			t.Setenv("HOME", testHome)
+			for _, customDir := range []string{
+				filepath.Join(t.TempDir(), "custom-installation-outside-home"),
+				"/Users/other/.local/share/aquarun/runners/cross-user-custom",
+			} {
+				tmp := BuildRunnerIsolatedEnvForHome(testHome, customDir, nil, false)["TMPDIR"]
+				killed, detached, cleaned := false, false, false
+				_, rc := RunHookComplete(HookCompleteOptions{
+					ID:         "demo",
+					RunnerDir:  customDir,
+					SelfPID:    991,
+					TargetUID:  501,
+					JobTag:     "probe",
+					EventsPath: filepath.Join(t.TempDir(), "events"),
+					ListProcsFn: func(int) ([]HookProcessInfo, error) {
+						return []HookProcessInfo{{UID: 501, PID: 992, CWD: tmp + "/build", Command: "helper"}}, nil
+					},
+					SignalFn: func(int, syscall.Signal) error {
+						killed = true
+						return nil
+					},
+					AliveFn: func(int) bool { return false },
+					HdiutilInfoFn: func() ([]byte, error) {
+						return []byte(`<plist><dict><key>images</key><array><dict><key>system-entities</key><array><dict><key>mount-point</key><string>` + tmp + `/mount</string></dict></array></dict></array></dict></plist>`), nil
+					},
+					DetachDMGFn: func(string, bool) error {
+						detached = true
+						return nil
+					},
+					CleanTmpFn: func(p string) (int, error) {
+						if p == tmp {
+							cleaned = true
+						}
+						return 0, nil
+					},
+				})
+				if rc != 0 || !killed || !detached || !cleaned {
+					t.Fatalf("custom dir hook cleanup incomplete for %s: rc=%d killed=%t detached=%t cleaned=%t tmp=%q", customDir, rc, killed, detached, cleaned, tmp)
+				}
+			}
+		})
+
+		t.Run("up_unset_env_applies_during_legacy_adopt", func(t *testing.T) {
+			for _, k := range passthroughEnvKeys {
+				t.Setenv(k, "")
+			}
+			h := newFakeHost(RunnerModeHost, "ci", 501, testHome)
+			m, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeHost: h}, nil)
+			m.Sleep = func(time.Duration) {}
+			m.FlagMode = RunnerModeHost
+			m.WatchdogHost = h
+			d := RunnerInstallDir(testHome, "demo")
+			seedLegacyRunner(t, h, testHome, legacySeedOptions{
+				Dir: d, AgentName: "demo", GitHubURL: testURL, RunsvcInBin: true, Env: "LOCK_DIR=/old\nKEEP_VAR=ok\n",
+			})
+			rec, err := m.Up(UpOptions{URL: testURL, ID: "demo", UnsetEnv: []string{"LOCK_DIR"}})
+			if err != nil || !rec.OK || rec.Runner == nil || !rec.Runner.Adopted {
+				t.Fatalf("Up adopt with --unset-env failed: err=%v rec=%+v", err, rec)
+			}
+			dotEnv := ParseDotEnv(string(h.files[d+"/.env"]))
+			if _, ok := dotEnv["LOCK_DIR"]; ok || dotEnv["KEEP_VAR"] != "ok" {
+				t.Fatalf("adopt must drop unset key and retain others: %+v", dotEnv)
+			}
+		})
+
+		t.Run("up_extra_path_rollback_removes_added_path", func(t *testing.T) {
+			m, h, d := newLive(t)
+			rec, err := m.Up(UpOptions{URL: testURL, ID: "demo", ExtraPaths: []string{"/ci/tools"}})
+			if err != nil || !rec.OK {
+				t.Fatalf("Up --extra-path failed: err=%v rec=%+v", err, rec)
+			}
+			args := strings.Fields(rec.RollbackCommand)
+			if len(args) < 4 || args[2] != "up" || !strings.Contains(rec.RollbackCommand, "--unset-extra-path /ci/tools") {
+				t.Fatalf("unexpected extra-path rollback command: %q", rec.RollbackCommand)
+			}
+			opts, _, err := parseRunnerUpArgs(args[3:], m.ConfigPath)
+			if err != nil {
+				t.Fatalf("parse rollback args failed: %v", err)
+			}
+			opts.WaitOnlineSec = 0
+			rb, err := m.Up(opts)
+			if err != nil || !rb.OK {
+				t.Fatalf("replay rollback failed: err=%v rec=%+v", err, rb)
+			}
+			if strings.Contains(string(h.files[d+"/.path"]), "/ci/tools") {
+				t.Fatalf(".path still contains rolled-back extra path: %q", string(h.files[d+"/.path"]))
+			}
+			plistEnv := parsePlistEnvMapForTest(t, h.files[RunnerPlistPath(testHome, "demo")])
+			if strings.Contains(plistEnv["PATH"], "/ci/tools") {
+				t.Fatalf("plist PATH still contains rolled-back extra path: %q", plistEnv["PATH"])
+			}
+		})
+
+		t.Run("transient_dotenv_read_error_fails_closed_without_clobbering", func(t *testing.T) {
+			m, h, d := newLive(t)
+			h.files[d+"/.env"] = []byte("JAVA_HOME=/tools/jdk\n")
+			fault := &transientReadFailHost{fakeRunnerHost: h, failPath: d + "/.env"}
+			m.HostFactory = func(mode string) (RunnerHost, error) {
+				if mode != RunnerModeHost {
+					return nil, errors.New("unavailable")
+				}
+				return fault, nil
+			}
+			if rec, err := m.Restart("demo", false, 0, false, false); err == nil || rec.OK {
+				t.Fatalf("Restart must fail closed when existing .env cannot be read: err=%v rec=%+v", err, rec)
+			}
+			if !strings.Contains(string(h.files[d+"/.env"]), "JAVA_HOME=/tools/jdk") {
+				t.Fatalf("Restart clobbered .env after read error: %q", string(h.files[d+"/.env"]))
+			}
+		})
+
+		t.Run("legacy_plist_passthrough_proxy_migrates_once_and_stays_unsettable", func(t *testing.T) {
+			for _, k := range passthroughEnvKeys {
+				t.Setenv(k, "")
+			}
+			t.Setenv("HTTPS_PROXY", "http://proxy.invalid:3128")
+			h := newFakeHost(RunnerModeHost, "ci", 501, testHome)
+			m, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeHost: h}, nil)
+			m.Sleep = func(time.Duration) {}
+			m.FlagMode = RunnerModeHost
+			m.WatchdogHost = h
+			d := RunnerInstallDir(testHome, "demo")
+			seedFakeRunner(t, h, testHome, RunnerRecord{ID: "demo", Dir: d, NoJobHooks: true}, seedRunnerOptions{
+				createDir:   true,
+				createPlist: true,
+				configSH:    true,
+				dotRunner:   dotRunnerFixture("demo", testURL),
+				launchd:     &LaunchdStatus{Loaded: true, PID: 4242, State: "running"},
+			})
+			plistPath := RunnerPlistPath(testHome, "demo")
+			if parsePlistEnvMapForTest(t, h.files[plistPath])["HTTPS_PROXY"] == "" {
+				t.Fatal("expected initial legacy plist proxy")
+			}
+			if rec, err := m.Restart("demo", false, 0, false, false); err != nil || !rec.OK {
+				t.Fatalf("Restart failed: err=%v rec=%+v", err, rec)
+			}
+			if got := parsePlistEnvMapForTest(t, h.files[plistPath])["HTTPS_PROXY"]; got != "http://proxy.invalid:3128" {
+				t.Fatalf("Restart lost legacy plist HTTPS_PROXY: %q", got)
+			}
+			if rec, err := m.Up(UpOptions{URL: testURL, ID: "demo", UnsetEnv: []string{"HTTPS_PROXY"}}); err != nil || !rec.OK {
+				t.Fatalf("Up --unset-env HTTPS_PROXY failed: err=%v rec=%+v", err, rec)
+			}
+			if rec, err := m.Restart("demo", false, 0, false, false); err != nil || !rec.OK {
+				t.Fatalf("Restart after unset failed: err=%v rec=%+v", err, rec)
+			}
+			if got := parsePlistEnvMapForTest(t, h.files[plistPath])["HTTPS_PROXY"]; got != "" {
+				t.Fatalf("explicitly unset HTTPS_PROXY resurrected on Restart: %q", got)
+			}
+		})
+
+		t.Run("transient_plist_read_error_fails_closed_preserving_legacy_proxy", func(t *testing.T) {
+			for _, k := range passthroughEnvKeys {
+				t.Setenv(k, "")
+			}
+			t.Setenv("HTTPS_PROXY", "http://proxy.invalid:3128")
+			h := newFakeHost(RunnerModeHost, "ci", 501, testHome)
+			m, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeHost: h}, nil)
+			m.Sleep = func(time.Duration) {}
+			m.FlagMode = RunnerModeHost
+			m.WatchdogHost = h
+			d := RunnerInstallDir(testHome, "demo")
+			seedFakeRunner(t, h, testHome, RunnerRecord{ID: "demo", Dir: d, NoJobHooks: true}, seedRunnerOptions{
+				createDir:   true,
+				createPlist: true,
+				configSH:    true,
+				dotRunner:   dotRunnerFixture("demo", testURL),
+				launchd:     &LaunchdStatus{Loaded: true, PID: 4242, State: "running"},
+			})
+			plistPath := RunnerPlistPath(testHome, "demo")
+			fault := &transientReadFailHost{fakeRunnerHost: h, failPath: plistPath}
+			m.HostFactory = func(mode string) (RunnerHost, error) {
+				if mode != RunnerModeHost {
+					return nil, errors.New("unavailable")
+				}
+				return fault, nil
+			}
+			if rec, err := m.Restart("demo", false, 0, false, false); err == nil || rec.OK {
+				t.Fatalf("Restart must fail closed on plist read error: err=%v rec=%+v", err, rec)
+			}
+			if got := parsePlistEnvMapForTest(t, h.files[plistPath])["HTTPS_PROXY"]; got != "http://proxy.invalid:3128" {
+				t.Fatalf("Restart overwrote legacy plist proxy after transient read error: %q", got)
+			}
+		})
+
+		t.Run("unset_extra_path_rollback_preserves_original_path_order", func(t *testing.T) {
+			m, h, d := newLive(t)
+			if rec, err := m.Up(UpOptions{URL: testURL, ID: "demo", ExtraPaths: []string{"/ci/shims", "/ci/bin"}}); err != nil || !rec.OK {
+				t.Fatalf("initial Up extra-paths failed: err=%v rec=%+v", err, rec)
+			}
+			beforeDotPath := string(h.files[d+"/.path"])
+			rmRec, err := m.Up(UpOptions{URL: testURL, ID: "demo", UnsetExtraPaths: []string{"/ci/shims"}})
+			if err != nil || !rmRec.OK {
+				t.Fatalf("Up --unset-extra-path failed: err=%v rec=%+v", err, rmRec)
+			}
+			args := strings.Fields(rmRec.RollbackCommand)
+			opts, _, err := parseRunnerUpArgs(args[3:], m.ConfigPath)
+			if err != nil {
+				t.Fatalf("parse rollback args failed: %v (%q)", err, rmRec.RollbackCommand)
+			}
+			opts.WaitOnlineSec = 0
+			rbRec, err := m.Up(opts)
+			if err != nil || !rbRec.OK {
+				t.Fatalf("replay rollback failed: err=%v rec=%+v", err, rbRec)
+			}
+			afterDotPath := string(h.files[d+"/.path"])
+			rec, err := ReadRunnerRecord(h, testHome, "demo")
+			if err != nil {
+				t.Fatal(err)
+			}
+			plistPathVal := parsePlistEnvMapForTest(t, h.files[RunnerPlistPath(testHome, "demo")])["PATH"]
+			if afterDotPath != beforeDotPath || !strings.HasPrefix(plistPathVal, "/ci/shims:/ci/bin:") || !equalStringSlices(rec.ExtraPaths, []string{"/ci/shims", "/ci/bin"}) {
+				t.Fatalf("rollback failed to restore PATH precedence: before=%q after=%q record=%v plist=%q", beforeDotPath, afterDotPath, rec.ExtraPaths, plistPathVal)
+			}
+		})
+	})
+}

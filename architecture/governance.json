@@ -83,6 +83,21 @@
       "enforced_by": "TestGovernanceNoBareBootoutBootstrap"
     },
     {
+      "id": "GOV-007",
+      "name": "runner_plist_must_route_through_unified_sync",
+      "enforced_by": "TestGovernanceRunnerPlistMustRouteThroughUnifiedSync"
+    },
+    {
+      "id": "GOV-008",
+      "name": "up_reconcile_covers_mutable_config_fields",
+      "enforced_by": "TestGovernanceUpReconcileCoversMutableConfigFields"
+    },
+    {
+      "id": "GOV-009",
+      "name": "github_client_uses_retry_helper",
+      "enforced_by": "TestGovernanceGitHubClientUsesRetryHelper"
+    },
+    {
       "id": "ARCH-001",
       "name": "topology_bidirectional_verification",
       "enforced_by": "TestTopologyBidirectionalVerification"
@@ -196,6 +211,11 @@
       "id": "CTR-019",
       "name": "xcode_doctor_staged_bin_prune_and_rfb_screenshot_contracts",
       "enforced_by": "TestContractXcodeDoctorPruneAndRFBScreenshot"
+    },
+    {
+      "id": "CTR-020",
+      "name": "runner_config_truth_drift_tmpdir_rollback_and_github_retry",
+      "enforced_by": "TestShiftLeftRunnerConfigTruthDriftTmpdirRollbackAndRetry"
     }
   ]
 }

@@ -65,16 +65,17 @@ func ParseLaunchctlPrint(output string) LaunchdStatus {
 }
 
 type RunnerPlistSpec struct {
-	ID               string
-	Label            string
-	RunnerDir        string
-	HomeDir          string
-	SessionType      string
-	QoS              string
-	ExtraPaths       []string
-	Env              map[string]string
-	LogPath          string
-	ProgramArguments []string
+	ID                     string
+	Label                  string
+	RunnerDir              string
+	HomeDir                string
+	SessionType            string
+	QoS                    string
+	ExtraPaths             []string
+	Env                    map[string]string
+	LogPath                string
+	ProgramArguments       []string
+	SkipAmbientPassthrough bool
 }
 
 func normalizeRunnerSessionTypeValue(raw string) string {
@@ -111,12 +112,14 @@ func BuildRunnerLaunchAgentPlist(spec RunnerPlistSpec) []byte {
 	}
 	env["LANG"] = "en_US.UTF-8"
 	env["LC_ALL"] = "en_US.UTF-8"
-	for _, key := range passthroughEnvKeys {
-		if _, exists := env[key]; exists {
-			continue
-		}
-		if value := os.Getenv(key); value != "" {
-			env[key] = value
+	if !spec.SkipAmbientPassthrough {
+		for _, key := range passthroughEnvKeys {
+			if _, exists := env[key]; exists {
+				continue
+			}
+			if value := os.Getenv(key); value != "" {
+				env[key] = value
+			}
 		}
 	}
 	for key, value := range spec.Env {
@@ -189,27 +192,32 @@ func validDotEnvKey(key string) bool {
 
 func formatDotEnvValue(value string) string {
 	value = strings.ReplaceAll(sanitizePlistValue(value), "\r", "")
-	value = strings.ReplaceAll(value, "\n", " ")
-	if value == "" {
-		return ""
-	}
-	safe := true
-	for i := 0; i < len(value); i++ {
-		c := value[i]
-		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.' || c == '/' || c == ':' || c == '@' || c == '%' || c == '+' || c == ',' || c == '='
-		if !ok {
-			safe = false
-			break
-		}
-	}
-	if safe {
-		return value
-	}
-	return "'" + strings.ReplaceAll(value, "'", `'\''`) + "'"
+	return strings.ReplaceAll(value, "\n", " ")
 }
 
 func formatDotEnvLine(key, value string) string {
 	return key + "=" + formatDotEnvValue(value)
+}
+
+func ParseDotEnv(raw string) map[string]string {
+	normalized := strings.ReplaceAll(strings.TrimPrefix(raw, "\ufeff"), "\r\n", "\n")
+	out := map[string]string{}
+	for _, rawLine := range strings.Split(normalized, "\n") {
+		trimmed := strings.TrimSpace(rawLine)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		key, val, ok := strings.Cut(rawLine, "=")
+		if !ok {
+			continue
+		}
+		key = strings.TrimSpace(key)
+		if !validDotEnvKey(key) {
+			continue
+		}
+		out[key] = strings.TrimRight(val, "\r")
+	}
+	return out
 }
 
 func MergeDotEnv(existing string, additions map[string]string) string {

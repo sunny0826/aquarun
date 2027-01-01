@@ -295,7 +295,8 @@
       "bind_scope": "local_ipc",
       "security_controls": [
         "ProcessType=Interactive",
-        "SuccessfulExit=false"
+        "SuccessfulExit=false",
+        "unified-config-sync"
       ]
     },
     {
@@ -309,7 +310,9 @@
       "security_controls": [
         "ProcessType=Interactive",
         "SuccessfulExit=false",
-        "isolated-_aquarun-dirs"
+        "isolated-_aquarun-dirs",
+        "tmpdir_len<=48",
+        "unified-config-sync"
       ]
     },
     {
@@ -370,7 +373,8 @@
       "port": 443,
       "security_controls": [
         "tls>=1.2",
-        "sha256-required"
+        "sha256-required",
+        "transient-retry"
       ]
     },
     {
@@ -467,6 +471,7 @@
       "id": "runner_isolated_dirs",
       "zone": "offscreen_aqua",
       "path": "<runner_dir>/_aquarun",
+      "fallback_path": "<target_home>/.aq/t/<hash>",
       "subdirs": [
         "tmp",
         "cache"

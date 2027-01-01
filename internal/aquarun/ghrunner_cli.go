@@ -346,6 +346,12 @@ func printRunnerViewLine(indent string, v RunnerView, tty bool, detailed bool) {
 		if v.InstalledVersion != "" {
 			fmt.Printf("%s  installed_version=%s\n", indent, v.InstalledVersion)
 		}
+		if len(v.EnvKeys) > 0 {
+			fmt.Printf("%s  env_keys=%s\n", indent, strings.Join(v.EnvKeys, ","))
+		}
+		if len(v.ConfigDrift) > 0 {
+			fmt.Printf("%s  config_drift=%s\n", indent, strings.Join(v.ConfigDrift, "; "))
+		}
 		if v.RemoteStatus != "" || v.RemoteBusy != nil || len(v.RemoteLabels) > 0 {
 			busy := "-"
 			if v.RemoteBusy != nil {
@@ -547,11 +553,15 @@ func parseRunnerUpArgs(argv []string, cfgPath string) (UpOptions, *runnerCLIFlag
 		flagDryRun         = fs.Bool("dry-run", false, "Preview planned actions without changing host state")
 		labels             stringList
 		extraPaths         stringList
+		unsetExtraPaths    stringList
 		envFlags           stringList
+		unsetEnvFlags      stringList
 	)
 	fs.Var(&labels, "labels", "Additional runner labels (comma-separated, repeatable)")
 	fs.Var(&extraPaths, "extra-path", "Additional PATH entry for the LaunchAgent (repeatable)")
+	fs.Var(&unsetExtraPaths, "unset-extra-path", "Remove PATH entry from an existing runner (repeatable)")
 	fs.Var(&envFlags, "env", "Environment variable KEY=VALUE for the runner (repeatable)")
+	fs.Var(&unsetEnvFlags, "unset-env", "Remove environment variable KEY from an existing runner (repeatable)")
 	positional, err := parseRunnerFlags(fs, argv)
 	if err != nil {
 		return UpOptions{}, nil, err
@@ -592,9 +602,16 @@ func parseRunnerUpArgs(argv []string, cfgPath string) (UpOptions, *runnerCLIFlag
 			return UpOptions{}, nil, qosErr
 		}
 	}
+	sessionTypeExplicit := false
+	noIsolateDirsExplicit := false
 	jobHooksExplicit := false
 	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "no-job-hooks" {
+		switch f.Name {
+		case "session-type":
+			sessionTypeExplicit = true
+		case "no-isolate-dirs":
+			noIsolateDirsExplicit = true
+		case "no-job-hooks":
 			jobHooksExplicit = true
 		}
 	})
@@ -602,35 +619,45 @@ func parseRunnerUpArgs(argv []string, cfgPath string) (UpOptions, *runnerCLIFlag
 	if err != nil {
 		return UpOptions{}, nil, err
 	}
+	if err := validateUpEnvMutation(env, unsetEnvFlags); err != nil {
+		return UpOptions{}, nil, err
+	}
+	if err := validateUpExtraPathMutation(extraPaths, unsetExtraPaths); err != nil {
+		return UpOptions{}, nil, err
+	}
 	return UpOptions{
-		URL:              rawURL,
-		RemoteName:       *flagRemoteName,
-		ID:               *flagID,
-		Name:             *flagName,
-		Labels:           labels,
-		RunnerGroup:      *flagRunnerGroup,
-		WorkFolder:       *flagWork,
-		Dir:              *flagDir,
-		SessionType:      *flagSessionType,
-		QoS:              *flagQoS,
-		Ephemeral:        *flagEphemeral,
-		Replace:          *flagReplace,
-		DisableUpdate:    *flagDisableUpdate,
-		ExtraPaths:       extraPaths,
-		Env:              env,
-		TokenOptions:     runnerTokenOptions(*flagToken, *flagTokenStdin),
-		Version:          *flagVersion,
-		NoAdopt:          *flagNoAdopt,
-		NoConnect:        *flagNoConnect,
-		NoIsolateDirs:    *flagNoIsolateDirs,
-		NoJobHooks:       *flagNoJobHooks,
-		JobHooksExplicit: jobHooksExplicit,
-		MinFreeDiskGB:    *flagMinFreeDiskGB,
-		KeepAwake:        resolveTriBoolFlag(*flagKeepAwake, *flagNoKeepAwake),
-		AquaWatchdog:     resolveTriBoolFlag(*flagAquaWatchdog, *flagNoAquaWatchdog),
-		NotifyCmd:        strings.TrimSpace(*flagNotifyCmd),
-		WaitOnlineSec:    *flagWaitOnline,
-		DryRun:           *flagDryRun,
+		URL:                   rawURL,
+		RemoteName:            *flagRemoteName,
+		ID:                    *flagID,
+		Name:                  *flagName,
+		Labels:                labels,
+		RunnerGroup:           *flagRunnerGroup,
+		WorkFolder:            *flagWork,
+		Dir:                   *flagDir,
+		SessionType:           *flagSessionType,
+		QoS:                   *flagQoS,
+		Ephemeral:             *flagEphemeral,
+		Replace:               *flagReplace,
+		DisableUpdate:         *flagDisableUpdate,
+		ExtraPaths:            extraPaths,
+		UnsetExtraPaths:       unsetExtraPaths,
+		UnsetEnv:              unsetEnvFlags,
+		Env:                   env,
+		TokenOptions:          runnerTokenOptions(*flagToken, *flagTokenStdin),
+		Version:               *flagVersion,
+		NoAdopt:               *flagNoAdopt,
+		NoConnect:             *flagNoConnect,
+		NoIsolateDirs:         *flagNoIsolateDirs,
+		NoJobHooks:            *flagNoJobHooks,
+		SessionTypeExplicit:   sessionTypeExplicit,
+		NoIsolateDirsExplicit: noIsolateDirsExplicit,
+		JobHooksExplicit:      jobHooksExplicit,
+		MinFreeDiskGB:         *flagMinFreeDiskGB,
+		KeepAwake:             resolveTriBoolFlag(*flagKeepAwake, *flagNoKeepAwake),
+		AquaWatchdog:          resolveTriBoolFlag(*flagAquaWatchdog, *flagNoAquaWatchdog),
+		NotifyCmd:             strings.TrimSpace(*flagNotifyCmd),
+		WaitOnlineSec:         *flagWaitOnline,
+		DryRun:                *flagDryRun,
 	}, common, nil
 }
 
@@ -745,11 +772,15 @@ func runRunnerAdd(argv []string) int {
 		flagTokenStdin     = fs.Bool("token-stdin", false, "Read runner registration token from stdin")
 		labels             stringList
 		extraPaths         stringList
+		unsetExtraPaths    stringList
 		envFlags           stringList
+		unsetEnvFlags      stringList
 	)
 	fs.Var(&labels, "labels", "Additional runner labels (comma-separated, repeatable)")
 	fs.Var(&extraPaths, "extra-path", "Additional PATH entry for the LaunchAgent (repeatable)")
+	fs.Var(&unsetExtraPaths, "unset-extra-path", "Remove PATH entry from an existing runner (repeatable)")
 	fs.Var(&envFlags, "env", "Environment variable KEY=VALUE for the runner (repeatable)")
+	fs.Var(&unsetEnvFlags, "unset-env", "Remove environment variable KEY from an existing runner (repeatable)")
 	positional, err := parseRunnerFlags(fs, argv)
 	if err != nil {
 		rc, ok := runnerParseError(fs, argv, err)
