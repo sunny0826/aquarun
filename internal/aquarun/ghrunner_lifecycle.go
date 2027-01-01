@@ -1797,7 +1797,12 @@ func (m *RunnerManager) restartRunnerOn(id, mode, user string, waitSec int, forc
 			_ = EnsureRunnerHookScripts(loc.entry.host, hookBin, id, loc.record.Dir, sessionType, loc.record.MinFreeDiskGB)
 		}
 	}
-	if migrateLegacyPlistPassthroughEnv(loc.entry.host, loc.home, &loc.record, nil) {
+	migratedProxy, migrateErr := migrateLegacyPlistPassthroughEnv(loc.entry.host, loc.home, &loc.record, nil)
+	if migrateErr != nil {
+		rec.Changes = changes
+		return m.failWithEvent(rec, migrateErr, 1)
+	}
+	if migratedProxy {
 		if err := WriteRunnerRecord(loc.entry.host, loc.home, loc.record); err != nil {
 			rec.Changes = changes
 			return m.failWithEvent(rec, fmt.Errorf("persist migrated runner env: %w", err), 1)

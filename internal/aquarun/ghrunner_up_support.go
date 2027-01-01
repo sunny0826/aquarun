@@ -378,7 +378,10 @@ func (m *RunnerManager) reconcileUpExistingConfig(matched RunnerView, target Git
 	prevRecord := loc.record
 	prevRecord.Env = cloneStringMap(loc.record.Env)
 	prevRecord.ExtraPaths = append([]string(nil), loc.record.ExtraPaths...)
-	migratedProxy := migrateLegacyPlistPassthroughEnv(loc.entry.host, loc.home, &loc.record, opts.UnsetEnv)
+	migratedProxy, migrateErr := migrateLegacyPlistPassthroughEnv(loc.entry.host, loc.home, &loc.record, opts.UnsetEnv)
+	if migrateErr != nil {
+		return true, rec, migrateErr
+	}
 	if migratedProxy {
 		prevRecord.Env = cloneStringMap(loc.record.Env)
 	}

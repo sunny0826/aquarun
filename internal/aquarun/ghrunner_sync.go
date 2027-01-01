@@ -71,26 +71,29 @@ func removeDotPathEntries(existing, home string, removePaths []string) string {
 	return strings.Join(kept, string(os.PathListSeparator))
 }
 
-func migrateLegacyPlistPassthroughEnv(host RunnerHost, home string, rec *RunnerRecord, explicitlyUnset []string) bool {
+func migrateLegacyPlistPassthroughEnv(host RunnerHost, home string, rec *RunnerRecord, explicitlyUnset []string) (bool, error) {
 	if host == nil || rec == nil || strings.TrimSpace(rec.ID) == "" {
-		return false
+		return false, nil
 	}
 	plistPath := RunnerPlistPath(home, rec.ID)
-	rawPlist, err := host.ReadFile(plistPath)
-	if err != nil {
-		return false
+	rawPlist, exists, readErr := readOptionalRunnerFile(host, plistPath)
+	if readErr != nil {
+		return false, readErr
 	}
-	parsed, err := parsePlistXML(rawPlist)
+	if !exists {
+		return false, nil
+	}
+	parsed, err := parsePlistXML([]byte(rawPlist))
 	if err != nil {
-		return false
+		return false, nil
 	}
 	dict, ok := parsed.(map[string]any)
 	if !ok {
-		return false
+		return false, nil
 	}
 	rawEnv, ok := dict["EnvironmentVariables"].(map[string]any)
 	if !ok {
-		return false
+		return false, nil
 	}
 	unsetSet := make(map[string]bool, len(explicitlyUnset))
 	for _, rawKey := range explicitlyUnset {
@@ -114,7 +117,7 @@ func migrateLegacyPlistPassthroughEnv(host RunnerHost, home string, rec *RunnerR
 			migrated = true
 		}
 	}
-	return migrated
+	return migrated, nil
 }
 
 func captureAmbientPassthroughEnv(userEnv map[string]string) map[string]string {
@@ -526,8 +529,18 @@ func buildRunnerUpConfigRollbackCommand(target GitHubTarget, prev, next RunnerRe
 	for _, p := range next.ExtraPaths {
 		nextPaths[p] = true
 	}
+	removedOrReordered := false
 	for _, p := range prev.ExtraPaths {
 		if !nextPaths[p] {
+			removedOrReordered = true
+			break
+		}
+	}
+	if !removedOrReordered && !equalStringSlices(prev.ExtraPaths, next.ExtraPaths) && len(prev.ExtraPaths) > 0 {
+		removedOrReordered = true
+	}
+	if removedOrReordered {
+		for _, p := range prev.ExtraPaths {
 			parts = append(parts, "--extra-path", FormatShellArg(p))
 		}
 	}
@@ -585,7 +598,7 @@ func removeExtraPaths(existing, remove []string) []string {
 func mergeExtraPaths(existing, additions []string) []string {
 	var out []string
 	seen := map[string]bool{}
-	for _, list := range [][]string{existing, additions} {
+	for _, list := range [][]string{additions, existing} {
 		for _, raw := range list {
 			p := strings.TrimSpace(raw)
 			if p == "" || seen[p] {

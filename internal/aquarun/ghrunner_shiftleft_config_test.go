@@ -741,5 +741,70 @@ func TestShiftLeftRunnerConfigTruthDriftTmpdirRollbackAndRetry(t *testing.T) {
 				t.Fatalf("explicitly unset HTTPS_PROXY resurrected on Restart: %q", got)
 			}
 		})
+
+		t.Run("transient_plist_read_error_fails_closed_preserving_legacy_proxy", func(t *testing.T) {
+			for _, k := range passthroughEnvKeys {
+				t.Setenv(k, "")
+			}
+			t.Setenv("HTTPS_PROXY", "http://proxy.invalid:3128")
+			h := newFakeHost(RunnerModeHost, "ci", 501, testHome)
+			m, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeHost: h}, nil)
+			m.Sleep = func(time.Duration) {}
+			m.FlagMode = RunnerModeHost
+			m.WatchdogHost = h
+			d := RunnerInstallDir(testHome, "demo")
+			seedFakeRunner(t, h, testHome, RunnerRecord{ID: "demo", Dir: d, NoJobHooks: true}, seedRunnerOptions{
+				createDir:   true,
+				createPlist: true,
+				configSH:    true,
+				dotRunner:   dotRunnerFixture("demo", testURL),
+				launchd:     &LaunchdStatus{Loaded: true, PID: 4242, State: "running"},
+			})
+			plistPath := RunnerPlistPath(testHome, "demo")
+			fault := &transientReadFailHost{fakeRunnerHost: h, failPath: plistPath}
+			m.HostFactory = func(mode string) (RunnerHost, error) {
+				if mode != RunnerModeHost {
+					return nil, errors.New("unavailable")
+				}
+				return fault, nil
+			}
+			if rec, err := m.Restart("demo", false, 0, false, false); err == nil || rec.OK {
+				t.Fatalf("Restart must fail closed on plist read error: err=%v rec=%+v", err, rec)
+			}
+			if got := parsePlistEnvMapForTest(t, h.files[plistPath])["HTTPS_PROXY"]; got != "http://proxy.invalid:3128" {
+				t.Fatalf("Restart overwrote legacy plist proxy after transient read error: %q", got)
+			}
+		})
+
+		t.Run("unset_extra_path_rollback_preserves_original_path_order", func(t *testing.T) {
+			m, h, d := newLive(t)
+			if rec, err := m.Up(UpOptions{URL: testURL, ID: "demo", ExtraPaths: []string{"/ci/shims", "/ci/bin"}}); err != nil || !rec.OK {
+				t.Fatalf("initial Up extra-paths failed: err=%v rec=%+v", err, rec)
+			}
+			beforeDotPath := string(h.files[d+"/.path"])
+			rmRec, err := m.Up(UpOptions{URL: testURL, ID: "demo", UnsetExtraPaths: []string{"/ci/shims"}})
+			if err != nil || !rmRec.OK {
+				t.Fatalf("Up --unset-extra-path failed: err=%v rec=%+v", err, rmRec)
+			}
+			args := strings.Fields(rmRec.RollbackCommand)
+			opts, _, err := parseRunnerUpArgs(args[3:], m.ConfigPath)
+			if err != nil {
+				t.Fatalf("parse rollback args failed: %v (%q)", err, rmRec.RollbackCommand)
+			}
+			opts.WaitOnlineSec = 0
+			rbRec, err := m.Up(opts)
+			if err != nil || !rbRec.OK {
+				t.Fatalf("replay rollback failed: err=%v rec=%+v", err, rbRec)
+			}
+			afterDotPath := string(h.files[d+"/.path"])
+			rec, err := ReadRunnerRecord(h, testHome, "demo")
+			if err != nil {
+				t.Fatal(err)
+			}
+			plistPathVal := parsePlistEnvMapForTest(t, h.files[RunnerPlistPath(testHome, "demo")])["PATH"]
+			if afterDotPath != beforeDotPath || !strings.HasPrefix(plistPathVal, "/ci/shims:/ci/bin:") || !equalStringSlices(rec.ExtraPaths, []string{"/ci/shims", "/ci/bin"}) {
+				t.Fatalf("rollback failed to restore PATH precedence: before=%q after=%q record=%v plist=%q", beforeDotPath, afterDotPath, rec.ExtraPaths, plistPathVal)
+			}
+		})
 	})
 }
