@@ -812,4 +812,170 @@ func TestShiftLeftRunnerConfigTruthDriftTmpdirRollbackAndRetry(t *testing.T) {
 			}
 		})
 	})
+
+	t.Run("default_locale_syncs_dotenv_and_plist_while_preserving_explicit_override", func(t *testing.T) {
+		const testURL = "https://github.com/acme/demo"
+		for _, k := range passthroughEnvKeys {
+			t.Setenv(k, "")
+		}
+		h := newFakeHost(RunnerModeOffscreen, "e2e", 502, "/Users/e2e")
+		local := newFakeHost(RunnerModeHost, "xd", 501, "/Users/xd")
+		tarBytes := makeRunnerTarGz(t)
+		gh, _ := newReleaseGitHubForOps(t, tarBytes)
+		m, _ := newFakeManager(t, map[string]*fakeRunnerHost{
+			RunnerModeOffscreen: h,
+			RunnerModeHost:      local,
+		}, gh)
+		m.FlagMode = RunnerModeOffscreen
+		m.FlagUser = "e2e"
+		m.WatchdogHost = local
+		m.AquarunBin = "/usr/local/bin/aquarun"
+		m.Sleep = func(time.Duration) {}
+
+		d := RunnerInstallDir("/Users/e2e", "locale-demo")
+		h.runFn = func(cmd string, stdin []byte) ([]byte, error) {
+			if strings.Contains(cmd, "config.sh") {
+				h.files[filepath.Join(d, ".env")] = []byte("LANG=C.UTF-8\n")
+				h.perms[filepath.Join(d, ".env")] = 0o600
+			}
+			return []byte("ok"), nil
+		}
+		addRec, err := m.Add(AddOptions{
+			ID:           "locale-demo",
+			URL:          testURL,
+			TokenOptions: TokenOptions{Token: "reg-tok", Getenv: envLookupNone},
+		})
+		if err != nil || !addRec.OK {
+			t.Fatalf("Add failed: err=%v rec=%+v", err, addRec)
+		}
+		h.files[filepath.Join(d, ".runner")] = opsDotRunner("9", "locale-demo", testURL)
+
+		dotEnv := ParseDotEnv(string(h.files[filepath.Join(d, ".env")]))
+		plistEnv := parsePlistEnvMapForTest(t, h.files[RunnerPlistPath("/Users/e2e", "locale-demo")])
+		if dotEnv["LANG"] != "en_US.UTF-8" || dotEnv["LC_ALL"] != "en_US.UTF-8" {
+			t.Fatalf("Add must overwrite config.sh LANG=C.UTF-8 and sync default locale into .env: %+v", dotEnv)
+		}
+		if plistEnv["LANG"] != "en_US.UTF-8" || plistEnv["LC_ALL"] != "en_US.UTF-8" {
+			t.Fatalf("Add plist locale mismatch: %+v", plistEnv)
+		}
+		stored, err := ReadRunnerRecord(h, "/Users/e2e", "locale-demo")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := stored.Env["LANG"]; ok {
+			t.Fatalf("default LANG must not pollute descriptor env: %+v", stored.Env)
+		}
+		if _, ok := stored.Env["LC_ALL"]; ok {
+			t.Fatalf("default LC_ALL must not pollute descriptor env: %+v", stored.Env)
+		}
+		if drift := InspectRunnerConfigDrift(h, "/Users/e2e", stored); len(drift) != 0 {
+			t.Fatalf("expected zero drift after Add: %v", drift)
+		}
+
+		h.files[filepath.Join(d, ".env")] = []byte(MergeDotEnv(string(h.files[filepath.Join(d, ".env")]), map[string]string{"LANG": "C.UTF-8"}))
+		reportBefore, err := m.Doctor()
+		if err != nil {
+			t.Fatal(err)
+		}
+		chkBefore := findDoctorCheck(reportBefore.Checks, "Runner config sync")
+		if chkBefore == nil || chkBefore.Status != "WARN" || !strings.Contains(chkBefore.Detail, "LANG") {
+			t.Fatalf("Doctor must warn when .env LANG=C.UTF-8 drifts from plist: %+v", reportBefore.Checks)
+		}
+		if restartRec, err := m.Restart("locale-demo", false, 0, false, false); err != nil || !restartRec.OK {
+			t.Fatalf("Restart failed: err=%v rec=%+v", err, restartRec)
+		}
+		reportAfter, err := m.Doctor()
+		if err != nil {
+			t.Fatal(err)
+		}
+		chkAfter := findDoctorCheck(reportAfter.Checks, "Runner config sync")
+		if chkAfter == nil || chkAfter.Status != "PASS" {
+			t.Fatalf("Restart must clear .env LANG drift so Doctor passes: %+v", chkAfter)
+		}
+
+		if upRec, err := m.Up(UpOptions{
+			URL:           testURL,
+			ID:            "locale-demo",
+			Env:           map[string]string{"LANG": "ja_JP.UTF-8"},
+			WaitOnlineSec: 0,
+		}); err != nil || !upRec.OK {
+			t.Fatalf("Up explicit LANG override failed: err=%v rec=%+v", err, upRec)
+		}
+		dotEnvOverride := ParseDotEnv(string(h.files[filepath.Join(d, ".env")]))
+		plistOverride := parsePlistEnvMapForTest(t, h.files[RunnerPlistPath("/Users/e2e", "locale-demo")])
+		if dotEnvOverride["LANG"] != "ja_JP.UTF-8" || plistOverride["LANG"] != "ja_JP.UTF-8" {
+			t.Fatalf("explicit LANG override must apply to both .env and plist: dotenv=%+v plist=%+v", dotEnvOverride, plistOverride)
+		}
+		storedOverride, err := ReadRunnerRecord(h, "/Users/e2e", "locale-demo")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if drift := InspectRunnerConfigDrift(h, "/Users/e2e", storedOverride); len(drift) != 0 {
+			t.Fatalf("expected zero drift with explicit LANG override: %v", drift)
+		}
+
+		if unsetRec, err := m.Up(UpOptions{
+			URL:           testURL,
+			ID:            "locale-demo",
+			UnsetEnv:      []string{"LANG"},
+			WaitOnlineSec: 0,
+		}); err != nil || !unsetRec.OK {
+			t.Fatalf("Up --unset-env LANG failed: err=%v rec=%+v", err, unsetRec)
+		}
+		dotEnvRestored := ParseDotEnv(string(h.files[filepath.Join(d, ".env")]))
+		plistRestored := parsePlistEnvMapForTest(t, h.files[RunnerPlistPath("/Users/e2e", "locale-demo")])
+		if dotEnvRestored["LANG"] != "en_US.UTF-8" || plistRestored["LANG"] != "en_US.UTF-8" {
+			t.Fatalf("unsetting LANG must restore default en_US.UTF-8 in both .env and plist: dotenv=%+v plist=%+v", dotEnvRestored, plistRestored)
+		}
+		storedRestored, err := ReadRunnerRecord(h, "/Users/e2e", "locale-demo")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if drift := InspectRunnerConfigDrift(h, "/Users/e2e", storedRestored); len(drift) != 0 {
+			t.Fatalf("expected zero drift after unsetting LANG: %v", drift)
+		}
+
+		for _, localeKey := range []string{"LANG", "LC_ALL"} {
+			beforeBootouts, beforeBootstraps := len(h.bootouts), len(h.bootstrapped)
+			repeatRec, err := m.Up(UpOptions{
+				URL:           testURL,
+				ID:            "locale-demo",
+				UnsetEnv:      []string{localeKey},
+				WaitOnlineSec: 0,
+			})
+			if err != nil || !repeatRec.OK {
+				t.Fatalf("repeated Up --unset-env %s failed: err=%v rec=%+v", localeKey, err, repeatRec)
+			}
+			if len(h.bootouts) != beforeBootouts || len(h.bootstrapped) != beforeBootstraps {
+				t.Fatalf("repeated Up --unset-env %s must be a no-op when already at default: bootouts=%d->%d bootstraps=%d->%d", localeKey, beforeBootouts, len(h.bootouts), beforeBootstraps, len(h.bootstrapped))
+			}
+		}
+
+		h.files[filepath.Join(d, ".env")] = []byte(MergeDotEnv(string(h.files[filepath.Join(d, ".env")]), map[string]string{"LANG": "C.UTF-8"}))
+		h.bootoutErr = errors.New("launchctl unavailable")
+		driftOpts := UpOptions{
+			URL:           testURL,
+			ID:            "locale-demo",
+			QoS:           RunnerQoSDefault,
+			WaitOnlineSec: 0,
+		}
+		if _, err := m.Up(driftOpts); err == nil {
+			t.Fatal("expected bootout error during LANG drift reconcile")
+		}
+		h.bootoutErr = nil
+		if driftAfterFail := InspectRunnerConfigDrift(h, "/Users/e2e", storedRestored); len(driftAfterFail) == 0 {
+			t.Fatal("bootout failure must restore pre-sync .env LANG drift so retry still reloads")
+		}
+		bootstrapsBeforeRetry := len(h.bootstrapped)
+		retryRec, err := m.Up(driftOpts)
+		if err != nil || !retryRec.OK {
+			t.Fatalf("retry Up after bootout failure failed: err=%v rec=%+v", err, retryRec)
+		}
+		if len(h.bootstrapped) == bootstrapsBeforeRetry {
+			t.Fatalf("retry Up after failed bootout skipped reload: rec=%+v", retryRec)
+		}
+		if driftAfterRetry := InspectRunnerConfigDrift(h, "/Users/e2e", storedRestored); len(driftAfterRetry) != 0 {
+			t.Fatalf("expected zero drift after retry reload: %v", driftAfterRetry)
+		}
+	})
 }

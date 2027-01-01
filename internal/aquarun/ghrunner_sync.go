@@ -34,6 +34,14 @@ func readOptionalRunnerFile(host RunnerHost, path string) (string, bool, error) 
 	return string(raw), true, nil
 }
 
+func restoreOptionalRunnerFile(host RunnerHost, path, raw string, existed bool, perm os.FileMode) {
+	if existed {
+		_ = host.WriteFile(path, []byte(raw), perm)
+		return
+	}
+	_ = host.Remove(path)
+}
+
 func removeDotPathEntries(existing, home string, removePaths []string) string {
 	if len(removePaths) == 0 || strings.TrimSpace(existing) == "" {
 		return existing
@@ -174,6 +182,10 @@ func isSensitiveEnvKey(key string) bool {
 
 func runnerEffectiveEnv(home string, rec RunnerRecord) map[string]string {
 	return mergeEnvMaps(
+		map[string]string{
+			"LANG":   defaultRunnerLocale,
+			"LC_ALL": defaultRunnerLocale,
+		},
 		BuildRunnerIsolatedEnvForHome(home, rec.Dir, rec.Env, rec.NoIsolateDirs),
 		BuildRunnerHookEnv(rec.ID, rec.Dir, rec.NoJobHooks),
 	)
@@ -550,31 +562,6 @@ func buildRunnerUpConfigRollbackCommand(target GitHubTarget, prev, next RunnerRe
 		}
 	}
 	return strings.Join(parts, " ")
-}
-
-func addedEnvKeys(prev, next map[string]string) []string {
-	var out []string
-	for k := range next {
-		if _, existed := prev[k]; !existed {
-			out = append(out, k)
-		}
-	}
-	sort.Strings(out)
-	return out
-}
-
-func addedSliceEntries(prev, next []string) []string {
-	prevSet := make(map[string]bool, len(prev))
-	for _, item := range prev {
-		prevSet[item] = true
-	}
-	var out []string
-	for _, item := range next {
-		if !prevSet[item] {
-			out = append(out, item)
-		}
-	}
-	return out
 }
 
 func removeExtraPaths(existing, remove []string) []string {

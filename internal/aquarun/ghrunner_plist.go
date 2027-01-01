@@ -89,6 +89,8 @@ func sanitizePlistValue(s string) string {
 	return strings.ReplaceAll(s, "\x00", "")
 }
 
+const defaultRunnerLocale = "en_US.UTF-8"
+
 func BuildRunnerLaunchAgentPlist(spec RunnerPlistSpec) []byte {
 	label := strings.TrimSpace(spec.Label)
 	if label == "" {
@@ -110,8 +112,8 @@ func BuildRunnerLaunchAgentPlist(spec RunnerPlistSpec) []byte {
 	if strings.TrimSpace(spec.HomeDir) != "" {
 		env["HOME"] = spec.HomeDir
 	}
-	env["LANG"] = "en_US.UTF-8"
-	env["LC_ALL"] = "en_US.UTF-8"
+	env["LANG"] = defaultRunnerLocale
+	env["LC_ALL"] = defaultRunnerLocale
 	if !spec.SkipAmbientPassthrough {
 		for _, key := range passthroughEnvKeys {
 			if _, exists := env[key]; exists {
