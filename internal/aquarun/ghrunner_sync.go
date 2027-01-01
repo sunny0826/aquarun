@@ -174,6 +174,10 @@ func isSensitiveEnvKey(key string) bool {
 
 func runnerEffectiveEnv(home string, rec RunnerRecord) map[string]string {
 	return mergeEnvMaps(
+		map[string]string{
+			"LANG":   defaultRunnerLocale,
+			"LC_ALL": defaultRunnerLocale,
+		},
 		BuildRunnerIsolatedEnvForHome(home, rec.Dir, rec.Env, rec.NoIsolateDirs),
 		BuildRunnerHookEnv(rec.ID, rec.Dir, rec.NoJobHooks),
 	)
