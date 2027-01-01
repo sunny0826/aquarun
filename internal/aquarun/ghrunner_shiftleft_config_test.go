@@ -934,5 +934,48 @@ func TestShiftLeftRunnerConfigTruthDriftTmpdirRollbackAndRetry(t *testing.T) {
 		if drift := InspectRunnerConfigDrift(h, "/Users/e2e", storedRestored); len(drift) != 0 {
 			t.Fatalf("expected zero drift after unsetting LANG: %v", drift)
 		}
+
+		for _, localeKey := range []string{"LANG", "LC_ALL"} {
+			beforeBootouts, beforeBootstraps := len(h.bootouts), len(h.bootstrapped)
+			repeatRec, err := m.Up(UpOptions{
+				URL:           testURL,
+				ID:            "locale-demo",
+				UnsetEnv:      []string{localeKey},
+				WaitOnlineSec: 0,
+			})
+			if err != nil || !repeatRec.OK {
+				t.Fatalf("repeated Up --unset-env %s failed: err=%v rec=%+v", localeKey, err, repeatRec)
+			}
+			if len(h.bootouts) != beforeBootouts || len(h.bootstrapped) != beforeBootstraps {
+				t.Fatalf("repeated Up --unset-env %s must be a no-op when already at default: bootouts=%d->%d bootstraps=%d->%d", localeKey, beforeBootouts, len(h.bootouts), beforeBootstraps, len(h.bootstrapped))
+			}
+		}
+
+		h.files[filepath.Join(d, ".env")] = []byte(MergeDotEnv(string(h.files[filepath.Join(d, ".env")]), map[string]string{"LANG": "C.UTF-8"}))
+		h.bootoutErr = errors.New("launchctl unavailable")
+		driftOpts := UpOptions{
+			URL:           testURL,
+			ID:            "locale-demo",
+			QoS:           RunnerQoSDefault,
+			WaitOnlineSec: 0,
+		}
+		if _, err := m.Up(driftOpts); err == nil {
+			t.Fatal("expected bootout error during LANG drift reconcile")
+		}
+		h.bootoutErr = nil
+		if driftAfterFail := InspectRunnerConfigDrift(h, "/Users/e2e", storedRestored); len(driftAfterFail) == 0 {
+			t.Fatal("bootout failure must restore pre-sync .env LANG drift so retry still reloads")
+		}
+		bootstrapsBeforeRetry := len(h.bootstrapped)
+		retryRec, err := m.Up(driftOpts)
+		if err != nil || !retryRec.OK {
+			t.Fatalf("retry Up after bootout failure failed: err=%v rec=%+v", err, retryRec)
+		}
+		if len(h.bootstrapped) == bootstrapsBeforeRetry {
+			t.Fatalf("retry Up after failed bootout skipped reload: rec=%+v", retryRec)
+		}
+		if driftAfterRetry := InspectRunnerConfigDrift(h, "/Users/e2e", storedRestored); len(driftAfterRetry) != 0 {
+			t.Fatalf("expected zero drift after retry reload: %v", driftAfterRetry)
+		}
 	})
 }

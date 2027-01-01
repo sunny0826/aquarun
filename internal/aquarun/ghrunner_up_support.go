@@ -375,9 +375,12 @@ func (m *RunnerManager) reconcileUpExistingConfig(matched RunnerView, target Git
 		return false, rec, nil
 	}
 	m.fillLocatedReceipt(&rec, loc, warnings)
-	prevRecord := loc.record
-	prevRecord.Env = cloneStringMap(loc.record.Env)
-	prevRecord.ExtraPaths = append([]string(nil), loc.record.ExtraPaths...)
+	diskPrevRecord := loc.record
+	diskPrevRecord.Env = cloneStringMap(loc.record.Env)
+	diskPrevRecord.ExtraPaths = append([]string(nil), loc.record.ExtraPaths...)
+	prevRecord := diskPrevRecord
+	prevRecord.Env = cloneStringMap(diskPrevRecord.Env)
+	prevRecord.ExtraPaths = append([]string(nil), diskPrevRecord.ExtraPaths...)
 	migratedProxy, migrateErr := migrateLegacyPlistPassthroughEnv(loc.entry.host, loc.home, &loc.record, opts.UnsetEnv)
 	if migrateErr != nil {
 		return true, rec, migrateErr
@@ -441,12 +444,24 @@ func (m *RunnerManager) reconcileUpExistingConfig(matched RunnerView, target Git
 				delete(nextEnv, k)
 				envChanged = true
 			}
-			if _, exists := existingDotEnv[k]; exists {
-				envChanged = true
-			}
 		}
 		if len(nextEnv) == 0 {
 			nextEnv = nil
+		}
+		if !envChanged {
+			preview := loc.record
+			preview.NoIsolateDirs = targetNoIsolate
+			preview.NoJobHooks = targetNoHooks
+			preview.Env = nextEnv
+			wantEffective := runnerEffectiveEnv(loc.home, preview)
+			for _, k := range removeEnvKeys {
+				if existingVal, exists := existingDotEnv[k]; exists {
+					if wantVal, keep := wantEffective[k]; !keep || existingVal != wantVal {
+						envChanged = true
+						break
+					}
+				}
+			}
 		}
 	}
 
@@ -544,6 +559,33 @@ func (m *RunnerManager) reconcileUpExistingConfig(matched RunnerView, target Git
 		busyRec, busyErr := m.busyFailure(rec, matched.ID, loc, workerPID)
 		return true, busyRec, busyErr
 	}
+	dotPathFile := diskPrevRecord.Dir + "/.path"
+	dotEnvFile := diskPrevRecord.Dir + "/.env"
+	prevDotPath, prevDotPathExisted, readErr := readOptionalRunnerFile(loc.entry.host, dotPathFile)
+	if readErr != nil {
+		return true, rec, readErr
+	}
+	prevDotEnv, prevDotEnvExisted, readErr := readOptionalRunnerFile(loc.entry.host, dotEnvFile)
+	if readErr != nil {
+		return true, rec, readErr
+	}
+	prevPlist, prevPlistExisted, readErr := readOptionalRunnerFile(loc.entry.host, plistPath)
+	if readErr != nil {
+		return true, rec, readErr
+	}
+	rollbackArtifacts := func() {
+		if hooksChanged {
+			if diskPrevRecord.NoJobHooks {
+				RemoveRunnerHookScripts(loc.entry.host, diskPrevRecord.Dir)
+			} else if hookBin, binErr := resolveHookBinary(loc.entry.host, diskPrevRecord.Dir, m.AquarunBin); binErr == nil {
+				_ = EnsureRunnerHookScripts(loc.entry.host, hookBin, matched.ID, diskPrevRecord.Dir, normalizeRunnerSessionTypeValue(diskPrevRecord.SessionType), NormalizeHookMinFreeDiskGB(diskPrevRecord.MinFreeDiskGB))
+			}
+		}
+		_ = WriteRunnerRecord(loc.entry.host, loc.home, diskPrevRecord)
+		restoreOptionalRunnerFile(loc.entry.host, dotPathFile, prevDotPath, prevDotPathExisted, 0o644)
+		restoreOptionalRunnerFile(loc.entry.host, dotEnvFile, prevDotEnv, prevDotEnvExisted, 0o600)
+		restoreOptionalRunnerFile(loc.entry.host, plistPath, prevPlist, prevPlistExisted, 0o644)
+	}
 	rec.Changes = make([]RunnerChange, 0, 8)
 	loc.record = nextRecord
 
@@ -580,6 +622,7 @@ func (m *RunnerManager) reconcileUpExistingConfig(matched RunnerView, target Git
 	})
 	rec.Changes = append(rec.Changes, syncChanges...)
 	if syncErr != nil {
+		rollbackArtifacts()
 		return true, rec, syncErr
 	}
 
@@ -592,18 +635,7 @@ func (m *RunnerManager) reconcileUpExistingConfig(matched RunnerView, target Git
 		}
 		if err != nil {
 			if !bootedOut {
-				if hooksChanged {
-					if prevRecord.NoJobHooks {
-						RemoveRunnerHookScripts(loc.entry.host, prevRecord.Dir)
-					} else if hookBin, binErr := resolveHookBinary(loc.entry.host, prevRecord.Dir, m.AquarunBin); binErr == nil {
-						_ = EnsureRunnerHookScripts(loc.entry.host, hookBin, matched.ID, prevRecord.Dir, normalizeRunnerSessionTypeValue(prevRecord.SessionType), NormalizeHookMinFreeDiskGB(prevRecord.MinFreeDiskGB))
-					}
-				}
-				_ = WriteRunnerRecord(loc.entry.host, loc.home, prevRecord)
-				_, _ = syncRunnerConfigArtifacts(loc.entry.host, loc.home, prevRecord, runnerSyncOptions{
-					RemoveEnvKeys:    addedEnvKeys(prevRecord.Env, loc.record.Env),
-					RemoveExtraPaths: addedSliceEntries(prevRecord.ExtraPaths, loc.record.ExtraPaths),
-				})
+				rollbackArtifacts()
 			}
 			return true, rec, err
 		}
