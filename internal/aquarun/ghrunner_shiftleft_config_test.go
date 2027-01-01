@@ -475,6 +475,7 @@ func TestShiftLeftRunnerConfigTruthDriftTmpdirRollbackAndRetry(t *testing.T) {
 			t.Fatalf("Clean --work must recreate socket-safe tmp dir 0700: hasDir=%t perm=%o", host.hasDir(sockTmp), host.dirPerms[sockTmp])
 		}
 
+		t.Setenv("HOME", home)
 		var cleanedPaths []string
 		hookRec, rc := RunHookComplete(HookCompleteOptions{
 			ID:         "inferyard-64g-arm64",
@@ -597,40 +598,44 @@ func TestShiftLeftRunnerConfigTruthDriftTmpdirRollbackAndRetry(t *testing.T) {
 
 		t.Run("hook_complete_custom_dir_outside_home_kills_detaches_and_cleans", func(t *testing.T) {
 			t.Setenv("HOME", testHome)
-			customDir := filepath.Join(t.TempDir(), "custom-installation-outside-home")
-			tmp := BuildRunnerIsolatedEnvForHome(testHome, customDir, nil, false)["TMPDIR"]
-			killed, detached, cleaned := false, false, false
-			_, rc := RunHookComplete(HookCompleteOptions{
-				ID:         "demo",
-				RunnerDir:  customDir,
-				SelfPID:    991,
-				TargetUID:  501,
-				JobTag:     "probe",
-				EventsPath: filepath.Join(t.TempDir(), "events"),
-				ListProcsFn: func(int) ([]HookProcessInfo, error) {
-					return []HookProcessInfo{{UID: 501, PID: 992, CWD: tmp + "/build", Command: "helper"}}, nil
-				},
-				SignalFn: func(int, syscall.Signal) error {
-					killed = true
-					return nil
-				},
-				AliveFn: func(int) bool { return false },
-				HdiutilInfoFn: func() ([]byte, error) {
-					return []byte(`<plist><dict><key>images</key><array><dict><key>system-entities</key><array><dict><key>mount-point</key><string>` + tmp + `/mount</string></dict></array></dict></array></dict></plist>`), nil
-				},
-				DetachDMGFn: func(string, bool) error {
-					detached = true
-					return nil
-				},
-				CleanTmpFn: func(p string) (int, error) {
-					if p == tmp {
-						cleaned = true
-					}
-					return 0, nil
-				},
-			})
-			if rc != 0 || !killed || !detached || !cleaned {
-				t.Fatalf("custom dir hook cleanup incomplete: rc=%d killed=%t detached=%t cleaned=%t tmp=%q", rc, killed, detached, cleaned, tmp)
+			for _, customDir := range []string{
+				filepath.Join(t.TempDir(), "custom-installation-outside-home"),
+				"/Users/other/.local/share/aquarun/runners/cross-user-custom",
+			} {
+				tmp := BuildRunnerIsolatedEnvForHome(testHome, customDir, nil, false)["TMPDIR"]
+				killed, detached, cleaned := false, false, false
+				_, rc := RunHookComplete(HookCompleteOptions{
+					ID:         "demo",
+					RunnerDir:  customDir,
+					SelfPID:    991,
+					TargetUID:  501,
+					JobTag:     "probe",
+					EventsPath: filepath.Join(t.TempDir(), "events"),
+					ListProcsFn: func(int) ([]HookProcessInfo, error) {
+						return []HookProcessInfo{{UID: 501, PID: 992, CWD: tmp + "/build", Command: "helper"}}, nil
+					},
+					SignalFn: func(int, syscall.Signal) error {
+						killed = true
+						return nil
+					},
+					AliveFn: func(int) bool { return false },
+					HdiutilInfoFn: func() ([]byte, error) {
+						return []byte(`<plist><dict><key>images</key><array><dict><key>system-entities</key><array><dict><key>mount-point</key><string>` + tmp + `/mount</string></dict></array></dict></array></dict></plist>`), nil
+					},
+					DetachDMGFn: func(string, bool) error {
+						detached = true
+						return nil
+					},
+					CleanTmpFn: func(p string) (int, error) {
+						if p == tmp {
+							cleaned = true
+						}
+						return 0, nil
+					},
+				})
+				if rc != 0 || !killed || !detached || !cleaned {
+					t.Fatalf("custom dir hook cleanup incomplete for %s: rc=%d killed=%t detached=%t cleaned=%t tmp=%q", customDir, rc, killed, detached, cleaned, tmp)
+				}
 			}
 		})
 

@@ -143,11 +143,10 @@ func BuildProtectedPIDSet(procs []HookProcessInfo, selfPID int) map[int]bool {
 }
 
 func resolveRunnerHomeForHook(runnerDir string) string {
-	if inferred := inferUserHomeFromRunnerDir(runnerDir); inferred != "" {
-		return inferred
+	if homeDir, err := os.UserHomeDir(); err == nil && strings.TrimSpace(homeDir) != "" {
+		return homeDir
 	}
-	homeDir, _ := os.UserHomeDir()
-	return homeDir
+	return inferUserHomeFromRunnerDir(runnerDir)
 }
 
 func SelectOrphanProcesses(procs []HookProcessInfo, selfPID, targetUID int, runnerID, runnerDir, jobTag, githubRunID string) []HookProcessInfo {
