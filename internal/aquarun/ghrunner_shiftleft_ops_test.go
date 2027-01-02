@@ -1,6 +1,7 @@
 package aquarun
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -38,8 +39,8 @@ func TestShiftLeftLaunchdRebootstrapRaceAndAudit(t *testing.T) {
 	localHome := "/Users/xd"
 	offHost := newFakeHost(RunnerModeOffscreen, "e2e", 502, home)
 	localHost := newFakeHost(RunnerModeHost, "xd", 501, localHome)
-	_ = configureLaunchdExit5Race(offHost, 2)
-	_ = configureLaunchdExit5Race(localHost, 2)
+	offAttempts := configureLaunchdExit5Race(offHost, 2)
+	localAttempts := configureLaunchdExit5Race(localHost, 2)
 
 	tarBytes := makeRunnerTarGz(t)
 	gh, _ := newReleaseGitHubForOps(t, tarBytes)
@@ -69,6 +70,7 @@ func TestShiftLeftLaunchdRebootstrapRaceAndAudit(t *testing.T) {
 		dotRunner:   opsDotRunner("1", "aquarun", "https://github.com/sunny0826/aquarun"),
 	})
 
+	beforeOff := *offAttempts
 	upRec, err := mgr.Up(UpOptions{
 		URL:           "sunny0826/aquarun",
 		ID:            "aquarun",
@@ -78,15 +80,26 @@ func TestShiftLeftLaunchdRebootstrapRaceAndAudit(t *testing.T) {
 	if err != nil || !upRec.OK {
 		t.Fatalf("Up reconcile must survive transient launchd exit-5 race: err=%v rec=%+v", err, upRec)
 	}
+	if *offAttempts-beforeOff != 3 {
+		t.Fatalf("Up reconcile must trigger 2 transient retries + 1 bootstrap, got %d attempts", *offAttempts-beforeOff)
+	}
 
+	beforeOff = *offAttempts
 	restartRec, err := mgr.Restart("aquarun", false, 0, false, false)
 	if err != nil || !restartRec.OK {
 		t.Fatalf("Restart must survive transient launchd exit-5 race: err=%v rec=%+v", err, restartRec)
 	}
+	if *offAttempts-beforeOff != 3 {
+		t.Fatalf("Restart must trigger 2 transient retries + 1 bootstrap, got %d attempts", *offAttempts-beforeOff)
+	}
 
+	beforeOff = *offAttempts
 	updateRec, err := mgr.Update(UpdateOptions{ID: "aquarun", Version: "2.999.0"})
 	if err != nil || !updateRec.OK {
 		t.Fatalf("Update must survive transient launchd exit-5 race: err=%v rec=%+v", err, updateRec)
+	}
+	if *offAttempts-beforeOff != 3 {
+		t.Fatalf("Update must trigger 2 transient retries + 1 bootstrap, got %d attempts", *offAttempts-beforeOff)
 	}
 
 	keepTrue := true
@@ -94,8 +107,12 @@ func TestShiftLeftLaunchdRebootstrapRaceAndAudit(t *testing.T) {
 	if wdRec, wdErr := mgr.WatchdogStart(WatchdogOptions{KeepAwake: &keepTrue, AquaWatchdog: &wdTrue, IntervalSec: 30}); wdErr != nil || !wdRec.OK {
 		t.Fatalf("initial WatchdogStart failed: err=%v rec=%+v", wdErr, wdRec)
 	}
+	beforeLocal := *localAttempts
 	if wdRec2, wdErr2 := mgr.WatchdogStart(WatchdogOptions{KeepAwake: &keepTrue, AquaWatchdog: &wdTrue, IntervalSec: 45}); wdErr2 != nil || !wdRec2.OK {
 		t.Fatalf("WatchdogStart reconfigure must survive transient launchd exit-5 race: err=%v rec=%+v", wdErr2, wdRec2)
+	}
+	if *localAttempts-beforeLocal != 3 {
+		t.Fatalf("WatchdogStart reconfigure must trigger 2 transient retries + 1 bootstrap, got %d attempts", *localAttempts-beforeLocal)
 	}
 
 	stopRec, err := mgr.Stop("aquarun", false, 0, false, false)
@@ -113,16 +130,53 @@ func TestShiftLeftLaunchdRebootstrapRaceAndAudit(t *testing.T) {
 	}
 	eventsAfter, _ := ReadRunnerEvents(mgr.EventsPath, 0)
 	foundPlistChange := false
+	foundDescriptorChange := false
 	for _, ev := range eventsAfter[len(eventsBefore):] {
+		if ev.Action != "up" {
+			continue
+		}
 		for _, ch := range ev.Changes {
-			if ch.Kind == "plist" || ch.Kind == "descriptor" {
+			if ch.Kind == "plist" {
 				foundPlistChange = true
+			}
+			if ch.Kind == "descriptor" {
+				foundDescriptorChange = true
 			}
 		}
 	}
-	if !foundPlistChange {
-		t.Fatalf("Up reconciling a stopped runner dropped descriptor/plist changes from audit log: %+v", eventsAfter[len(eventsBefore):])
+	if !foundPlistChange || !foundDescriptorChange {
+		t.Fatalf("Up reconciling a stopped runner must record both descriptor and plist changes (plist=%t descriptor=%t): %+v", foundPlistChange, foundDescriptorChange, eventsAfter[len(eventsBefore):])
 	}
+
+	t.Run("non_transient_bootstrap_error_fails_immediately", func(t *testing.T) {
+		h := newFakeHost(RunnerModeHost, "xd", 501, localHome)
+		attempts := 0
+		sleeps := 0
+		permErr := errors.New("launchctl bootstrap gui/501 bad.plist: exit status 1 (Invalid property list)")
+		h.bootstrapFn = func(string) error {
+			attempts++
+			return permErr
+		}
+		err := bootstrapLaunchAgentWithRetry(h, "local.aquarun.runner.bad", "/tmp/bad.plist", func(time.Duration) { sleeps++ })
+		if !errors.Is(err, permErr) || attempts != 1 || sleeps != 0 {
+			t.Fatalf("non-transient bootstrap error must fail fast without retrying: err=%v attempts=%d sleeps=%d", err, attempts, sleeps)
+		}
+	})
+
+	t.Run("persistent_transient_error_exhausts_retries_and_returns_last_error", func(t *testing.T) {
+		h := newFakeHost(RunnerModeHost, "xd", 501, localHome)
+		attempts := 0
+		sleeps := 0
+		transientErr := errors.New("launchctl bootstrap gui/501 stuck.plist: exit status 5 (Input/output error)")
+		h.bootstrapFn = func(string) error {
+			attempts++
+			return transientErr
+		}
+		err := bootstrapLaunchAgentWithRetry(h, "local.aquarun.runner.stuck", "/tmp/stuck.plist", func(time.Duration) { sleeps++ })
+		if !errors.Is(err, transientErr) || attempts != 7 || sleeps != 6 {
+			t.Fatalf("persistent transient error must exhaust all 6 retry delays (7 attempts): err=%v attempts=%d sleeps=%d", err, attempts, sleeps)
+		}
+	})
 }
 
 func TestShiftLeftOffscreenScreensaverHygiene(t *testing.T) {
@@ -134,7 +188,7 @@ func TestShiftLeftOffscreenScreensaverHygiene(t *testing.T) {
 	screensaverOutput := "The domain/default pair of (com.apple.screensaver, idleTime) does not exist"
 	screensaverErr := errors.New("exit status 1")
 	offHost.runFn = func(cmd string, stdin []byte) ([]byte, error) {
-		if strings.Contains(cmd, "com.apple.screensaver") {
+		if cmd == screensaverReadCmd {
 			return []byte(screensaverOutput), screensaverErr
 		}
 		return []byte("ok"), nil
@@ -153,8 +207,8 @@ func TestShiftLeftOffscreenScreensaverHygiene(t *testing.T) {
 		t.Fatalf("Doctor failed: %v", err)
 	}
 	chk := findDoctorCheck(report.Checks, "Offscreen screensaver")
-	if chk == nil || chk.Status != "WARN" || !strings.Contains(chk.Fix, "com.apple.screensaver") {
-		t.Fatalf("Doctor must WARN when offscreen screensaver idleTime is unset: %+v", report.Checks)
+	if chk == nil || chk.Status != "WARN" || !strings.Contains(chk.Fix, screensaverWriteCmd) || !strings.Contains(chk.Fix, "127.0.0.1") {
+		t.Fatalf("Doctor must WARN with loopback fix when offscreen screensaver idleTime is unset: %+v", report.Checks)
 	}
 
 	screensaverOutput = "0\n"
@@ -167,12 +221,29 @@ func TestShiftLeftOffscreenScreensaverHygiene(t *testing.T) {
 	if chk2 == nil || chk2.Status != "PASS" {
 		t.Fatalf("Doctor must PASS when offscreen screensaver idleTime=0: %+v", report2.Checks)
 	}
+
+	for _, tc := range []struct {
+		raw    string
+		want   int
+		wantOK bool
+	}{
+		{raw: "0\n", want: 0, wantOK: true},
+		{raw: "300", want: 300, wantOK: true},
+		{raw: "{\n    idleTime = 600;\n}\n", want: 600, wantOK: true},
+		{raw: "idleTime = bogus;", want: 0, wantOK: false},
+		{raw: "The domain/default pair does not exist", want: 0, wantOK: false},
+	} {
+		got, ok := ParseScreensaverIdleTime(tc.raw)
+		if ok != tc.wantOK || got != tc.want {
+			t.Fatalf("ParseScreensaverIdleTime(%q) = (%d, %t), want (%d, %t)", tc.raw, got, ok, tc.want, tc.wantOK)
+		}
+	}
 }
 
 func TestShiftLeftObservabilityAndHygiene(t *testing.T) {
 	t.Run("status_summary_includes_offscreen_watchdog_runners", func(t *testing.T) {
 		home := t.TempDir()
-		host := &localRunnerHost{user: CurrentUsername(), uid: os.Getuid(), home: home}
+		host := newFakeHost(RunnerModeHost, CurrentUsername(), os.Getuid(), home)
 		if err := WriteRunnerRecord(host, home, RunnerRecord{
 			ID:          "local-one",
 			Dir:         filepath.Join(home, "runner"),
@@ -200,9 +271,9 @@ func TestShiftLeftObservabilityAndHygiene(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		summary, ok := quickLocalRunnerStatus(home)
-		if !ok || summary.Total != 2 || summary.PausedScreenLocked != 1 {
-			t.Fatalf("quickLocalRunnerStatus must include offscreen paused_screen_locked runner from watchdog-state: ok=%t summary=%+v", ok, summary)
+		summary, ok := quickLocalRunnerStatusOn(host, home)
+		if !ok || summary.Total != 2 || summary.Degraded != 1 || summary.PausedScreenLocked != 1 {
+			t.Fatalf("quickLocalRunnerStatusOn must include degraded local + offscreen paused_screen_locked runner: ok=%t summary=%+v", ok, summary)
 		}
 	})
 
@@ -252,27 +323,31 @@ func TestShiftLeftObservabilityAndHygiene(t *testing.T) {
 	})
 
 	t.Run("append_runner_event_does_not_leak_tmp_lock_files", func(t *testing.T) {
-		before, _ := filepath.Glob("/tmp/aquarun-events-*.lock")
-		beforeSet := map[string]bool{}
-		for _, p := range before {
-			beforeSet[p] = true
-		}
-
-		eventsPath := filepath.Join(t.TempDir(), "runner-events.jsonl")
+		tmpDir := t.TempDir()
+		t.Setenv("TMPDIR", tmpDir)
+		eventsDir := t.TempDir()
+		eventsPath := filepath.Join(eventsDir, "runner-events.jsonl")
 		if err := AppendRunnerEvent(eventsPath, RunnerEvent{Action: "test", Status: "ok"}); err != nil {
 			t.Fatalf("AppendRunnerEvent failed: %v", err)
 		}
-
-		after, _ := filepath.Glob("/tmp/aquarun-events-*.lock")
-		for _, p := range after {
-			if !beforeSet[p] {
-				t.Fatalf("AppendRunnerEvent leaked lock file in /tmp: %s", p)
-			}
+		tmpEntries, err := os.ReadDir(tmpDir)
+		if err != nil {
+			t.Fatalf("read controlled TMPDIR: %v", err)
+		}
+		if len(tmpEntries) != 0 {
+			t.Fatalf("AppendRunnerEvent leaked files in TMPDIR: %v", tmpEntries)
+		}
+		dirEntries, err := os.ReadDir(eventsDir)
+		if err != nil {
+			t.Fatalf("read events dir: %v", err)
+		}
+		if len(dirEntries) != 1 || dirEntries[0].Name() != "runner-events.jsonl" {
+			t.Fatalf("AppendRunnerEvent left unexpected lock/temp files beside events log: %v", dirEntries)
 		}
 	})
 
 	t.Run("watchdog_logs_transitions_and_errors_to_stderr", func(t *testing.T) {
-		engine := &WatchdogEngine{
+		errEngine := &WatchdogEngine{
 			Interval:         30 * time.Second,
 			KeepAwakeEnabled: false,
 			AquaWatchdog:     true,
@@ -284,11 +359,57 @@ func TestShiftLeftObservabilityAndHygiene(t *testing.T) {
 			},
 		}
 		_, _, errOut := captureTestStdio(t, func() int {
-			_ = engine.Step()
+			_ = errEngine.Step()
 			return 0
 		})
 		if !strings.Contains(errOut, "simulated scan failure") {
 			t.Fatalf("watchdog must write scan errors to stderr/watchdog.log, got %q", errOut)
+		}
+
+		var transitionLog bytes.Buffer
+		locked := false
+		runnerState := RunnerStateRunningIdle
+		transEngine := &WatchdogEngine{
+			Interval:         30 * time.Second,
+			KeepAwakeEnabled: false,
+			AquaWatchdog:     true,
+			StatePath:        filepath.Join(t.TempDir(), "watchdog-trans.json"),
+			EventsPath:       filepath.Join(t.TempDir(), "events-trans.jsonl"),
+			KeepAwake:        &fakeKeepAwake{},
+			LogWriter:        &transitionLog,
+			AquaProbeFn: func(mode, user string) (bool, string) {
+				if locked {
+					return false, "screen locked"
+				}
+				return true, "Aqua active"
+			},
+			ScanRunnersFn: func() ([]RunnerView, []string, error) {
+				return []RunnerView{{
+					ID:          "aquarun",
+					Mode:        RunnerModeOffscreen,
+					User:        "e2e",
+					SessionType: RunnerSessionAqua,
+					State:       runnerState,
+				}}, nil, nil
+			},
+			StopRunnerFn: func(id, mode, user string) (RunnerReceipt, error) {
+				runnerState = RunnerStateStopped
+				return RunnerReceipt{OK: true}, nil
+			},
+			StartRunnerFn: func(id, mode, user string) (RunnerReceipt, error) {
+				runnerState = RunnerStateRunningIdle
+				return RunnerReceipt{OK: true}, nil
+			},
+			NotifyFn: func(RunnerView, string, string) error { return nil },
+		}
+		_ = transEngine.Step()
+		locked = true
+		_ = transEngine.Step()
+		locked = false
+		_ = transEngine.Step()
+		logged := transitionLog.String()
+		if !strings.Contains(logged, "runner aquarun") || !strings.Contains(logged, "paused") || !strings.Contains(logged, "resumed") {
+			t.Fatalf("watchdog must log pause/resume state transitions, got %q", logged)
 		}
 	})
 
@@ -308,6 +429,13 @@ func TestShiftLeftObservabilityAndHygiene(t *testing.T) {
 		rec, err := mgr.Plan(PlanOptions{})
 		if err != nil || !rec.OK {
 			t.Fatalf("Plan failed: err=%v rec=%+v", err, rec)
+		}
+		connectAct := findAction(rec.NextActions, "connect_aqua")
+		if connectAct == nil {
+			t.Fatalf("Plan must emit connect_aqua next_action when offscreen Aqua is locked: %+v", rec.NextActions)
+		}
+		if strings.TrimSpace(connectAct.Summary) == "" || strings.TrimSpace(connectAct.Command) == "" {
+			t.Fatalf("connect_aqua action missing summary or command: %+v", connectAct)
 		}
 		for _, act := range rec.NextActions {
 			if strings.Contains(act.Summary, `runner ""`) {

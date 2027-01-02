@@ -535,9 +535,105 @@ func TestShiftLeftWatchdogRPCBudget(t *testing.T) {
 	offFactoryCalls = 0
 	offHost.resetRPC()
 	_ = engine.Step()
+	if offFactoryCalls > 1 {
+		t.Fatalf("watchdog steady-state locked tick instantiated offscreen host %d times (want <= 1)", offFactoryCalls)
+	}
 	if offHost.rpcCalls > 2 {
 		t.Fatalf("watchdog steady-state locked tick made %d offscreen RPCs (budget <= 2): %v", offHost.rpcCalls, offHost.rpcLog)
 	}
+
+	t.Run("batch_scanner_short_circuits_when_locked", func(t *testing.T) {
+		batchBase := newFakeHost(RunnerModeOffscreen, "e2e", 502, offHome)
+		rec := RunnerRecord{
+			ID:          "aquarun",
+			Dir:         RunnerInstallDir(offHome, "aquarun"),
+			Mode:        RunnerModeOffscreen,
+			User:        "e2e",
+			SessionType: RunnerSessionAqua,
+			Label:       RunnerLabelForID("aquarun"),
+		}
+		seedFakeRunner(t, batchBase, offHome, rec, seedRunnerOptions{
+			createDir:   true,
+			createPlist: true,
+			launchd:     &LaunchdStatus{Loaded: true, PID: 4242, State: "running"},
+			dotRunner:   opsDotRunner("1", "aquarun", "https://github.com/sunny0826/aquarun"),
+		})
+		batchHost := &batchProbeFakeHost{
+			fakeRunnerHost: batchBase,
+			rec:            rec,
+		}
+		batchLocal := newFakeHost(RunnerModeHost, "xd", 501, hostHome)
+		batchMgr, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeHost: batchLocal}, nil)
+		batchMgr.FlagMode = RunnerModeOffscreen
+		batchMgr.FlagUser = "e2e"
+		batchMgr.WatchdogHost = batchLocal
+		batchMgr.HostFactory = func(mode string) (RunnerHost, error) {
+			if mode == RunnerModeOffscreen {
+				return batchHost, nil
+			}
+			return batchLocal, nil
+		}
+		batchEngine := &WatchdogEngine{
+			Manager:          batchMgr,
+			Interval:         30 * time.Second,
+			KeepAwakeEnabled: true,
+			AquaWatchdog:     true,
+			StatePath:        filepath.Join(t.TempDir(), "watchdog-batch-state.json"),
+			EventsPath:       batchMgr.EventsPath,
+			KeepAwake:        &fakeKeepAwake{},
+			NotifyFn:         func(RunnerView, string, string) error { return nil },
+		}
+
+		_ = batchEngine.Step()
+		batchBase.aquaReady = false
+		batchBase.aquaDetail = `user "e2e" GUI session is locked`
+		_ = batchEngine.Step()
+
+		batchHost.scanCalls = 0
+		batchHost.lastSkipRemote = false
+		batchBase.resetRPC()
+		if err := batchEngine.Step(); err != nil {
+			t.Fatalf("steady-state locked batch step failed: %v", err)
+		}
+		if batchHost.scanCalls != 1 || !batchHost.lastSkipRemote {
+			t.Fatalf("steady-state locked batch tick must call BatchWatchdogScan once with skipRemoteWhenLocked=true, got calls=%d skip=%t", batchHost.scanCalls, batchHost.lastSkipRemote)
+		}
+		if batchBase.rpcCalls != 0 {
+			t.Fatalf("steady-state locked batch tick must short-circuit without fallback RPCs, got %d (%v)", batchBase.rpcCalls, batchBase.rpcLog)
+		}
+		st, err := ReadWatchdogState(batchEngine.StatePath)
+		if err != nil {
+			t.Fatalf("ReadWatchdogState: %v", err)
+		}
+		rk := WatchdogRunnerKey(RunnerModeOffscreen, "e2e", "aquarun")
+		if got := st.Runners[rk]; !got.PausedScreenLocked || got.State != RunnerStatePausedScreenLocked {
+			t.Fatalf("expected cached paused_screen_locked state on skipped batch tick, got %+v", got)
+		}
+	})
+}
+
+type batchProbeFakeHost struct {
+	*fakeRunnerHost
+	rec            RunnerRecord
+	scanCalls      int
+	lastSkipRemote bool
+}
+
+func (h *batchProbeFakeHost) BatchWatchdogScan(home string, skipRemoteWhenLocked bool) (bool, string, []watchdogBatchRunner, bool, error) {
+	h.scanCalls++
+	h.lastSkipRemote = skipRemoteWhenLocked
+	if !h.aquaReady && skipRemoteWhenLocked {
+		return false, h.aquaDetail, nil, true, nil
+	}
+	ld := h.launchd[h.rec.Label]
+	return h.aquaReady, h.aquaDetail, []watchdogBatchRunner{{
+		Record:       h.rec,
+		Launchd:      ld,
+		DirExists:    true,
+		DirChecked:   true,
+		PlistExists:  true,
+		PlistChecked: true,
+	}}, false, nil
 }
 
 func TestParseWatchdogBatchOutput(t *testing.T) {

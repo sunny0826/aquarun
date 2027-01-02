@@ -334,13 +334,17 @@ func TestShiftLeftRunnerHookBinaryIntegrity(t *testing.T) {
 		if err != nil {
 			t.Fatalf("DoctorFix failed: %v", err)
 		}
-		idleStart := string(host.files[RunnerStartHookScriptPath(idleDir)])
-		if !strings.Contains(idleStart, persistentBin) || strings.Contains(idleStart, missingBin) {
-			t.Fatalf("DoctorFix must repair idle runner hooks to %s, got:\n%s", persistentBin, idleStart)
+		if gotBin, ok := ParseRunnerHookBinary(host.files[RunnerStartHookScriptPath(idleDir)]); !ok || gotBin != persistentBin {
+			t.Fatalf("DoctorFix must repair idle runner start hook to %s, got (%q, ok=%t)", persistentBin, gotBin, ok)
 		}
-		busyStart := string(host.files[RunnerStartHookScriptPath(busyDir)])
-		if !strings.Contains(busyStart, missingBin) {
-			t.Fatalf("DoctorFix must not mutate hooks of a busy runner, got:\n%s", busyStart)
+		if gotBin, ok := ParseRunnerHookBinary(host.files[RunnerCompleteHookScriptPath(idleDir)]); !ok || gotBin != persistentBin {
+			t.Fatalf("DoctorFix must repair idle runner complete hook to %s, got (%q, ok=%t)", persistentBin, gotBin, ok)
+		}
+		if gotBin, ok := ParseRunnerHookBinary(host.files[RunnerStartHookScriptPath(busyDir)]); !ok || gotBin != missingBin {
+			t.Fatalf("DoctorFix must not mutate start hook of a busy runner, got (%q, ok=%t)", gotBin, ok)
+		}
+		if gotBin, ok := ParseRunnerHookBinary(host.files[RunnerCompleteHookScriptPath(busyDir)]); !ok || gotBin != missingBin {
+			t.Fatalf("DoctorFix must not mutate complete hook of a busy runner, got (%q, ok=%t)", gotBin, ok)
 		}
 		if len(after.Fixed) == 0 || !strings.Contains(strings.Join(after.Fixed, "\n"), "idle-broken") {
 			t.Fatalf("expected DoctorFix report.Fixed to include idle-broken, got %v", after.Fixed)
@@ -581,11 +585,17 @@ func TestShiftLeftRunnerHookBinaryIntegrity(t *testing.T) {
 		if len(refreshed) != 1 || refreshed[0] != "inferyard-64g-arm64" {
 			t.Fatalf("expected only idle runner refreshed, got %v (out=%q)", refreshed, out.String())
 		}
-		if !strings.Contains(string(host.files[RunnerStartHookScriptPath(idleDir)]), persistentBin) {
-			t.Fatalf("expected idle runner hook refreshed to %s, got:\n%s", persistentBin, string(host.files[RunnerStartHookScriptPath(idleDir)]))
+		if gotBin, ok := ParseRunnerHookBinary(host.files[RunnerStartHookScriptPath(idleDir)]); !ok || gotBin != persistentBin {
+			t.Fatalf("expected idle runner start hook refreshed to %s, got (%q, ok=%t)", persistentBin, gotBin, ok)
 		}
-		if !strings.Contains(string(host.files[RunnerStartHookScriptPath(busyDir)]), missingBin) {
-			t.Fatalf("busy runner hook must not be mutated during upgrade")
+		if gotBin, ok := ParseRunnerHookBinary(host.files[RunnerCompleteHookScriptPath(idleDir)]); !ok || gotBin != persistentBin {
+			t.Fatalf("expected idle runner complete hook refreshed to %s, got (%q, ok=%t)", persistentBin, gotBin, ok)
+		}
+		if gotBin, ok := ParseRunnerHookBinary(host.files[RunnerStartHookScriptPath(busyDir)]); !ok || gotBin != missingBin {
+			t.Fatalf("busy runner start hook must not be mutated during upgrade, got (%q, ok=%t)", gotBin, ok)
+		}
+		if gotBin, ok := ParseRunnerHookBinary(host.files[RunnerCompleteHookScriptPath(busyDir)]); !ok || gotBin != missingBin {
+			t.Fatalf("busy runner complete hook must not be mutated during upgrade, got (%q, ok=%t)", gotBin, ok)
 		}
 		if !strings.Contains(out.String(), "busy runner aquarun") {
 			t.Fatalf("expected warning for skipped busy runner, got %q", out.String())

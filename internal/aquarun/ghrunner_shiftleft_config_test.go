@@ -160,6 +160,14 @@ func TestShiftLeftRunnerConfigTruthDriftTmpdirRollbackAndRetry(t *testing.T) {
 		}); err == nil {
 			t.Fatal("Up must reject key passed to both --env and --unset-env")
 		}
+		if _, err := mgr.Up(UpOptions{
+			URL:             "https://github.com/evolocal/inferyard",
+			ID:              "inferyard-64g-arm64",
+			ExtraPaths:      []string{"/opt/conflict/bin"},
+			UnsetExtraPaths: []string{"/opt/conflict/bin"},
+		}); err == nil {
+			t.Fatal("Up must reject path passed to both --extra-path and --unset-extra-path")
+		}
 	})
 
 	t.Run("doctor_detects_dotenv_plist_drift_and_restart_resyncs_with_stable_proxy", func(t *testing.T) {
@@ -259,16 +267,30 @@ func TestShiftLeftRunnerConfigTruthDriftTmpdirRollbackAndRetry(t *testing.T) {
 		if len(simulatedSock) >= 104 {
 			t.Fatalf("unix socket under isolated TMPDIR exceeds 104 bytes: len=%d path=%q", len(simulatedSock), simulatedSock)
 		}
-		probeDir := filepath.Join("/tmp", "aq-sock-budget-probe")
-		_ = os.RemoveAll(probeDir)
-		if err := os.MkdirAll(probeDir, 0o700); err == nil {
-			defer os.RemoveAll(probeDir)
-			ln, lErr := net.Listen("unix", filepath.Join(probeDir, "daemon.sock"))
-			if lErr != nil {
-				t.Fatalf("short socket bind sanity check failed: %v", lErr)
-			}
-			_ = ln.Close()
+		probeRoot, mkErr := os.MkdirTemp("/tmp", "aqsock-")
+		if mkErr != nil {
+			t.Fatalf("create unique /tmp probe dir: %v", mkErr)
 		}
+		t.Cleanup(func() { _ = os.RemoveAll(probeRoot) })
+		probeSub := filepath.Join(probeRoot, "TestLocalNodeDaemonLifecycle")
+		if len(probeRoot) < len(tmpDir) {
+			pad := strings.Repeat("x", len(tmpDir)-len(probeRoot)-1)
+			if pad != "" {
+				probeSub = filepath.Join(probeRoot, pad, "TestLocalNodeDaemonLifecycle")
+			}
+		}
+		if err := os.MkdirAll(probeSub, 0o700); err != nil {
+			t.Fatalf("mkdir socket budget probe dir: %v", err)
+		}
+		probeSock := filepath.Join(probeSub, "localnode.sock")
+		if len(probeSock) < len(simulatedSock) {
+			t.Fatalf("probe socket %q (len=%d) shorter than simulated socket (len=%d)", probeSock, len(probeSock), len(simulatedSock))
+		}
+		ln, lErr := net.Listen("unix", probeSock)
+		if lErr != nil {
+			t.Fatalf("socket bind at simulated budget length %d (%s) failed: %v", len(probeSock), probeSock, lErr)
+		}
+		_ = ln.Close()
 	})
 
 	t.Run("remove_rollback_command_preserves_runner_config_and_redacts_secrets", func(t *testing.T) {

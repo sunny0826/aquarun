@@ -75,13 +75,16 @@ func TestContractRunnerQoSPlist(t *testing.T) {
 	if _, err := NormalizeRunnerQoS("invalid"); err == nil {
 		t.Fatal("invalid qos must fail normalization")
 	}
+
+	t.Run("idempotent_update_and_observability", contractRunnerUpQoSIdempotentUpdateAndObservability)
+	t.Run("plain_up_backfills_hooks_on_stopped_legacy_runner", contractRunnerUpPlainBackfillsHooksOnStoppedLegacyRunner)
 }
 
 func ptrInt64(v int64) *int64 {
 	return &v
 }
 
-func TestRunnerUpQoSIdempotentUpdateAndObservability(t *testing.T) {
+func contractRunnerUpQoSIdempotentUpdateAndObservability(t *testing.T) {
 	home := "/Users/e2e"
 	host := newFakeHost(RunnerModeOffscreen, "e2e", 502, home)
 	localHost := newFakeHost(RunnerModeHost, "xd", 501, "/Users/xd")
@@ -221,7 +224,7 @@ func TestParseRunnerUpV04Flags(t *testing.T) {
 	}
 }
 
-func TestRunnerUpPlainBackfillsHooksOnStoppedLegacyRunner(t *testing.T) {
+func contractRunnerUpPlainBackfillsHooksOnStoppedLegacyRunner(t *testing.T) {
 	home := "/Users/e2e"
 	host := newFakeHost(RunnerModeOffscreen, "e2e", 502, home)
 	mgr, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeOffscreen: host}, nil)

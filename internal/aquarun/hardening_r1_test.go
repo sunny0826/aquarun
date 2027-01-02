@@ -148,6 +148,9 @@ func TestHardeningR1Regressions(t *testing.T) {
 	})
 
 	t.Run("r1_b3_sanitizes_even_when_rsync_exits_partial", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root bypasses chmod 000 read restriction")
+		}
 		if _, err := exec.LookPath("rsync"); err != nil {
 			t.Skip("rsync not installed")
 		}
@@ -179,12 +182,22 @@ func TestHardeningR1Regressions(t *testing.T) {
 			t.Fatal(err)
 		}
 		binDir := t.TempDir()
+		rcLog := filepath.Join(base, "rsync.rc")
+		fakeRsync := filepath.Join(binDir, "rsync")
+		rsyncShim := "#!/bin/sh\n" +
+			ShellQuote(realRsync) + " \"$@\"\n" +
+			"rc=$?\n" +
+			"printf '%d' \"$rc\" > " + ShellQuote(rcLog) + "\n" +
+			"exit \"$rc\"\n"
+		if err := os.WriteFile(fakeRsync, []byte(rsyncShim), 0o755); err != nil {
+			t.Fatal(err)
+		}
 		fakeSSH := filepath.Join(binDir, "ssh")
 		sshShim := "#!/bin/sh\n" +
 			"while [ $# -gt 0 ]; do\n" +
 			"  case \"$1\" in\n" +
 			"    *EXISTS*) echo EXISTS; exit 0 ;;\n" +
-			"    rsync) exec \"$@\" ;;\n" +
+			"    rsync) shift; exec " + ShellQuote(realRsync) + " \"$@\" ;;\n" +
 			"  esac\n" +
 			"  shift\n" +
 			"done\n" +
@@ -195,6 +208,14 @@ func TestHardeningR1Regressions(t *testing.T) {
 		t.Setenv("PATH", binDir+string(os.PathListSeparator)+filepath.Dir(realRsync)+string(os.PathListSeparator)+os.Getenv("PATH"))
 
 		SyncBackWorkspacePaths(remoteRoot, localRoot, "e2e", "", []string{"out"})
+
+		rawRC, err := os.ReadFile(rcLog)
+		if err != nil {
+			t.Fatalf("expected rsync shim to record exit status: %v", err)
+		}
+		if strings.TrimSpace(string(rawRC)) == "0" {
+			t.Fatalf("expected rsync partial failure (non-zero exit), got exit 0")
+		}
 
 		synced := filepath.Join(localRoot, "out", "result.bin")
 		st, err := os.Lstat(synced)
