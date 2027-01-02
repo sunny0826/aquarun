@@ -241,6 +241,14 @@ func TestGovernanceZeroDocCodeIntersection(t *testing.T) {
 	if err := ValidateDeployment(dep); err != nil {
 		t.Fatalf("deployment validation failed: %v", err)
 	}
+	topo := mustLoadTopology(t, root)
+	if err := ValidateTopology(topo); err != nil {
+		t.Fatalf("topology validation failed: %v", err)
+	}
+	gov := mustLoadGovernance(t, root)
+	if err := ValidateGovernance(gov); err != nil {
+		t.Fatalf("governance validation failed: %v", err)
+	}
 	embedded := map[string]bool{}
 	for _, p := range dep.RepositoryClassification.EmbeddedAssets {
 		embedded[filepath.ToSlash(p)] = true
@@ -277,17 +285,19 @@ func TestGovernanceZeroDocCodeIntersection(t *testing.T) {
 	}
 	networkLiterals := []string{
 		"127.0.0.1", "::1", "localhost", "vnc://", ":5900", ":5901", ":22",
-		"api.github.com", "raw.githubusercontent.com", "github.com",
 	}
+	networkLiterals = append(networkLiterals, topo.AllowedExternalHosts...)
 	filesystemLiterals := []string{
 		"/Users/Shared/aquarun", ".config/aquarun", "Library/LaunchAgents", "authorized_keys",
 		"runners.d", "_aquarun", "runner-events.jsonl", "id_e2e_local", "actions.runner.", "local.aquarun.",
 	}
-	cliInvocations := []string{
-		"init", "check", "connect", "runner", "doctor", "status", "auto",
-		"peek", "screenshot", "clean", "config", "upgrade", "install-agent",
+	backtickedLiterals := []string{"`e2e`"}
+	for codeStr := range gov.ExitCodeContracts {
+		if code, err := strconv.Atoi(codeStr); err == nil && code >= 10 {
+			backtickedLiterals = append(backtickedLiterals, "`"+codeStr+"`")
+		}
 	}
-	backtickedLiterals := []string{"`75`", "`124`", "`130`", "`e2e`"}
+	sort.Strings(backtickedLiterals)
 	symbols := exportedSymbols(t, root)
 	symbolREs := make(map[string]*regexp.Regexp, len(symbols))
 	for _, sym := range symbols {
@@ -299,8 +309,8 @@ func TestGovernanceZeroDocCodeIntersection(t *testing.T) {
 			inputREs[input] = regexp.MustCompile(`\b` + regexp.QuoteMeta(input) + `\b`)
 		}
 	}
-	cliREs := make(map[string]*regexp.Regexp, len(cliInvocations))
-	for _, sub := range cliInvocations {
+	cliREs := make(map[string]*regexp.Regexp, len(gov.CLISubcommands))
+	for _, sub := range gov.CLISubcommands {
 		cliREs[sub] = regexp.MustCompile(`\baquarun\s+` + regexp.QuoteMeta(sub) + `\b`)
 	}
 	for _, rel := range docs {
@@ -1533,7 +1543,47 @@ func TestDeploymentAndCIPipelineContract(t *testing.T) {
 	}
 }
 
-func switchCaseStrings(t *testing.T, path, funcName string) map[string]bool {
+func astConstValue(t *testing.T, path, constName string) (string, token.Token) {
+	t.Helper()
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, path, nil, 0)
+	if err != nil {
+		t.Fatalf("parse %s: %v", path, err)
+	}
+	for _, decl := range file.Decls {
+		gd, ok := decl.(*ast.GenDecl)
+		if !ok || gd.Tok != token.CONST {
+			continue
+		}
+		for _, spec := range gd.Specs {
+			vs, ok := spec.(*ast.ValueSpec)
+			if !ok {
+				continue
+			}
+			for i, name := range vs.Names {
+				if name.Name != constName || i >= len(vs.Values) {
+					continue
+				}
+				lit, ok := vs.Values[i].(*ast.BasicLit)
+				if !ok {
+					t.Fatalf("%s: const %s is not a basic literal (%T)", path, constName, vs.Values[i])
+				}
+				if lit.Kind == token.STRING {
+					val, err := strconv.Unquote(lit.Value)
+					if err != nil {
+						t.Fatalf("%s: unquote %s: %v", path, constName, err)
+					}
+					return val, lit.Kind
+				}
+				return lit.Value, lit.Kind
+			}
+		}
+	}
+	t.Fatalf("%s: const %s not found", path, constName)
+	return "", token.ILLEGAL
+}
+
+func primarySwitchCaseStrings(t *testing.T, path, funcName string) map[string]bool {
 	t.Helper()
 	fset := token.NewFileSet()
 	file, err := parser.ParseFile(fset, path, nil, 0)
@@ -1541,33 +1591,41 @@ func switchCaseStrings(t *testing.T, path, funcName string) map[string]bool {
 		t.Fatalf("parse %s: %v", path, err)
 	}
 	out := map[string]bool{}
-	found := false
+	foundFn := false
+	foundSwitch := false
 	ast.Inspect(file, func(n ast.Node) bool {
 		fn, ok := n.(*ast.FuncDecl)
 		if !ok || fn.Name.Name != funcName {
 			return true
 		}
-		found = true
+		foundFn = true
 		ast.Inspect(fn.Body, func(n ast.Node) bool {
-			clause, ok := n.(*ast.CaseClause)
-			if !ok {
+			sw, ok := n.(*ast.SwitchStmt)
+			if !ok || sw.Body == nil {
 				return true
 			}
-			for _, expr := range clause.List {
-				lit, ok := expr.(*ast.BasicLit)
-				if !ok || lit.Kind != token.STRING {
+			foundSwitch = true
+			for _, stmt := range sw.Body.List {
+				clause, ok := stmt.(*ast.CaseClause)
+				if !ok {
 					continue
 				}
-				if value, err := strconv.Unquote(lit.Value); err == nil {
-					out[value] = true
+				for _, expr := range clause.List {
+					lit, ok := expr.(*ast.BasicLit)
+					if !ok || lit.Kind != token.STRING {
+						continue
+					}
+					if value, err := strconv.Unquote(lit.Value); err == nil {
+						out[value] = true
+					}
 				}
 			}
-			return true
+			return false
 		})
-		return true
+		return false
 	})
-	if !found {
-		t.Fatalf("function %s not found in %s", funcName, path)
+	if !foundFn || !foundSwitch {
+		t.Fatalf("dispatch switch in function %s not found in %s", funcName, path)
 	}
 	return out
 }
@@ -1578,16 +1636,54 @@ func TestEmbeddedRuntimeAssetsMatchCLIContract(t *testing.T) {
 	if err := ValidateGovernance(gov); err != nil {
 		t.Fatalf("governance validation failed: %v", err)
 	}
-	cliCases := switchCaseStrings(t, filepath.Join(root, "internal", "aquarun", "cli.go"), "Main")
-	runnerCases := switchCaseStrings(t, filepath.Join(root, "internal", "aquarun", "ghrunner_cli.go"), "RunGHRunner")
+	dep := mustLoadDeployment(t, root)
+	if err := ValidateDeployment(dep); err != nil {
+		t.Fatalf("deployment validation failed: %v", err)
+	}
+	unavailVal, _ := astConstValue(t, filepath.Join(root, "internal", "aquarun", "auto.go"), "DefaultUnavailableExitCode")
+	if unavailVal != strconv.Itoa(dep.CompositeActionContract.DefaultUnavailableExitCode) {
+		t.Fatalf("auto.go DefaultUnavailableExitCode=%s want %d", unavailVal, dep.CompositeActionContract.DefaultUnavailableExitCode)
+	}
+	if _, ok := gov.ExitCodeContracts[unavailVal]; !ok {
+		t.Fatalf("governance.json exit_code_contracts missing DefaultUnavailableExitCode %s", unavailVal)
+	}
+	for _, requiredCode := range []string{"0", "1", "2", "124", "130"} {
+		if strings.TrimSpace(gov.ExitCodeContracts[requiredCode]) == "" {
+			t.Fatalf("governance.json exit_code_contracts missing code %s", requiredCode)
+		}
+	}
+
+	cliCases := primarySwitchCaseStrings(t, filepath.Join(root, "internal", "aquarun", "cli.go"), "Main")
+	runnerCases := primarySwitchCaseStrings(t, filepath.Join(root, "internal", "aquarun", "ghrunner_cli.go"), "RunGHRunner")
+	cliDeclared := map[string]bool{}
 	for _, sub := range gov.CLISubcommands {
+		cliDeclared[sub] = true
 		if !cliCases[sub] {
 			t.Fatalf("cli subcommand %q is not implemented in cli.go Main switch", sub)
 		}
 	}
+	for sub := range cliCases {
+		if strings.HasPrefix(sub, "-") {
+			continue
+		}
+		if !cliDeclared[sub] {
+			t.Fatalf("cli.go Main switch implements undeclared subcommand %q (register in governance.json cli_subcommands)", sub)
+		}
+	}
+	runnerAliases := map[string]bool{"ls": true, "rm": true, "help": true}
+	runnerDeclared := map[string]bool{}
 	for _, sub := range gov.RunnerSubcommands {
+		runnerDeclared[sub] = true
 		if !runnerCases[sub] {
 			t.Fatalf("runner subcommand %q is not implemented in ghrunner_cli.go RunGHRunner switch", sub)
+		}
+	}
+	for sub := range runnerCases {
+		if strings.HasPrefix(sub, "-") || runnerAliases[sub] {
+			continue
+		}
+		if !runnerDeclared[sub] {
+			t.Fatalf("ghrunner_cli.go RunGHRunner switch implements undeclared subcommand %q (register in governance.json runner_subcommands)", sub)
 		}
 	}
 	cmdRE := regexp.MustCompile(`\baquarun\s+([a-z][a-z0-9-]*)`)
