@@ -80,7 +80,8 @@
       "AGENTS.md",
       "MAINTENANCE.md",
       "README.md",
-      "README.zh-CN.md"
+      "README.zh-CN.md",
+      ".agents/skills/deslopify/SKILL.md"
     ],
     "legal_files": [
       "LICENSE"

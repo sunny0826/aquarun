@@ -526,6 +526,74 @@ func TestGovernanceRuleRegistryCompleteness(t *testing.T) {
 	}
 }
 
+func TestGovernanceInternalSkillsBoundary(t *testing.T) {
+	root := repoRoot(t)
+	dep := mustLoadDeployment(t, root)
+	if err := ValidateDeployment(dep); err != nil {
+		t.Fatalf("deployment validation failed: %v", err)
+	}
+	prose := map[string]bool{}
+	for _, p := range dep.RepositoryClassification.ProseDocs {
+		prose[filepath.ToSlash(p)] = true
+	}
+	embedded := map[string]bool{}
+	for _, p := range dep.RepositoryClassification.EmbeddedAssets {
+		rel := filepath.ToSlash(p)
+		if strings.HasPrefix(rel, ".agents/") {
+			t.Fatalf("repository-internal asset %q must never be listed in embedded_assets", rel)
+		}
+		embedded[rel] = true
+	}
+	agentsMD := mustRead(t, filepath.Join(root, "AGENTS.md"))
+	found := 0
+	walkRepo(t, root, func(rel, path string, info os.FileInfo) {
+		if !strings.HasPrefix(rel, ".agents/skills/") || filepath.Base(rel) != "SKILL.md" {
+			return
+		}
+		found++
+		if embedded[rel] {
+			t.Fatalf("%s must not be an embedded runtime asset", rel)
+		}
+		if !prose[rel] {
+			t.Fatalf("%s must be classified under prose_docs so zero doc/code intersection applies", rel)
+		}
+		skillDir := filepath.Base(filepath.Dir(rel))
+		text := mustRead(t, path)
+		if !strings.HasPrefix(text, "---\n") {
+			t.Fatalf("%s missing YAML frontmatter opening delimiter", rel)
+		}
+		rest := strings.TrimPrefix(text, "---\n")
+		endIdx := strings.Index(rest, "\n---\n")
+		if endIdx < 0 {
+			t.Fatalf("%s missing YAML frontmatter closing delimiter", rel)
+		}
+		frontmatter := rest[:endIdx]
+		hasName := false
+		hasDescription := false
+		for _, line := range strings.Split(frontmatter, "\n") {
+			trimmed := strings.TrimSpace(line)
+			if trimmed == "name: "+skillDir {
+				hasName = true
+			}
+			if strings.HasPrefix(trimmed, "description:") && strings.TrimSpace(strings.TrimPrefix(trimmed, "description:")) != "" {
+				hasDescription = true
+			}
+		}
+		if !hasName {
+			t.Fatalf("%s frontmatter must declare name: %s", rel, skillDir)
+		}
+		if !hasDescription {
+			t.Fatalf("%s frontmatter must declare a non-empty description", rel)
+		}
+		if !strings.Contains(agentsMD, rel) {
+			t.Fatalf("AGENTS.md must reference repository-internal skill %s", rel)
+		}
+	})
+	if found == 0 {
+		t.Fatal("expected at least one repository-internal skill under .agents/skills/*/SKILL.md")
+	}
+}
+
 func indexTopology(t *testing.T, topo *TopologySpec) (map[string]TopologyNode, map[string]TopologyLink, map[string]StorageContract) {
 	t.Helper()
 	nodes := map[string]TopologyNode{}
