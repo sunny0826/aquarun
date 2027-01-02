@@ -273,8 +273,12 @@ func TestWatchdogObservabilityInStatusPlanDoctorAndUI(t *testing.T) {
 	}
 
 	statePath := WatchdogStatePath(hostHome)
+	wdPID := localHost.launchd[WatchdogLabel].PID
+	if wdPID <= 0 {
+		t.Fatalf("expected WatchdogStart to bootstrap live watchdog pid, got %+v", localHost.launchd[WatchdogLabel])
+	}
 	stateBytes, _ := json.Marshal(WatchdogState{
-		PID:                  4242,
+		PID:                  wdPID,
 		IntervalSec:          30,
 		KeepAwakeEnabled:     true,
 		KeepAwakeActive:      true,
@@ -314,6 +318,15 @@ func TestWatchdogObservabilityInStatusPlanDoctorAndUI(t *testing.T) {
 	}
 	if planRec.KeepAwakeActive == nil || !*planRec.KeepAwakeActive || planRec.Watchdog == nil || !planRec.Watchdog.Running {
 		t.Fatalf("plan missing watchdog & keep_awake_active: %+v", planRec)
+	}
+
+	docReport, err := mgr.Doctor()
+	if err != nil {
+		t.Fatalf("doctor failed: %v", err)
+	}
+	wdCheck := findDoctorCheck(docReport.Checks, "Aqua watchdog")
+	if wdCheck == nil || wdCheck.Status != "WARN" || !strings.Contains(wdCheck.Detail, "running=true") || !strings.Contains(wdCheck.Detail, "keep_awake_active=true") || !strings.Contains(wdCheck.Detail, "paused_screen_locked=1") {
+		t.Fatalf("doctor must report Aqua watchdog WARN with paused_screen_locked=1, got %+v", wdCheck)
 	}
 
 	srv := startTestUIServer(t, mgr, RunnerUIOptions{})

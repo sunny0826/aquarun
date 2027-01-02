@@ -206,3 +206,28 @@ func TestSSHRunContextKeepsHealthySocketAndRunsCommandOnce(t *testing.T) {
 		t.Fatalf("expected healthy socket to remain: %v", statErr)
 	}
 }
+
+func TestSSHControlArgsSecurityAndBounds(t *testing.T) {
+	shortHome := filepath.Join("/tmp", fmt.Sprintf("aqcm-%d", os.Getpid()))
+	t.Cleanup(func() { _ = os.RemoveAll(shortHome) })
+	args := sshControlArgsForHome(shortHome, "e2e", "/keys/id_e2e_local")
+	if len(args) != 6 || args[1] != "ControlMaster=auto" || args[3] != "ControlPersist=60" {
+		t.Fatalf("unexpected control args: %v", args)
+	}
+	sock := strings.TrimPrefix(args[5], "ControlPath=")
+	if len(sock) >= 96 || !strings.HasPrefix(sock, filepath.Join(shortHome, ".cache", "aquarun", "ssh")+string(os.PathSeparator)) {
+		t.Fatalf("unexpected control socket path %q (len=%d)", sock, len(sock))
+	}
+	info, err := os.Stat(filepath.Dir(sock))
+	if err != nil || info.Mode().Perm() != 0o700 {
+		t.Fatalf("control socket dir must be 0700: err=%v perm=%o", err, info.Mode().Perm())
+	}
+	other := sshControlArgsForHome(shortHome, "e2e", "/keys/other_key")
+	if len(other) == 6 && other[5] == args[5] {
+		t.Fatalf("distinct SSH keys must not share ControlPath: %v vs %v", args, other)
+	}
+	longHome := "/" + strings.Repeat("a", 90)
+	if got := sshControlArgsForHome(longHome, "e2e", "/keys/id_e2e_local"); got != nil {
+		t.Fatalf("expected nil control args when socket path exceeds limit, got %v", got)
+	}
+}

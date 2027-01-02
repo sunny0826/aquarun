@@ -1220,18 +1220,22 @@ func TestHeadlessReviewRegressions(t *testing.T) {
 		if rc := Main([]string{"config", "add-user", "second", "--config", cfgPath}); rc != 0 {
 			t.Fatalf("config add-user returned %d", rc)
 		}
-		time.Sleep(50 * time.Millisecond)
 		if err := syscall.Kill(os.Getpid(), syscall.SIGUSR1); err != nil {
 			t.Fatalf("SIGUSR1 failed: %v", err)
 		}
 		waitTick()
-		time.Sleep(50 * time.Millisecond)
-		st, err := ReadWatchdogState(e.StatePath)
-		if err != nil {
-			t.Fatalf("ReadWatchdogState: %v", err)
-		}
-		if !st.HeadlessKeepalive["second"].Active {
-			t.Fatalf("expected newly added user second to be active after SIGUSR1, got %+v", st.HeadlessKeepalive)
+		deadline := time.Now().Add(3 * time.Second)
+		var st WatchdogState
+		for {
+			var err error
+			st, err = ReadWatchdogState(e.StatePath)
+			if err == nil && st.HeadlessKeepalive["second"].Active {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("expected newly added user second to be active after SIGUSR1, got err=%v state=%+v", err, st.HeadlessKeepalive)
+			}
+			time.Sleep(10 * time.Millisecond)
 		}
 	})
 
