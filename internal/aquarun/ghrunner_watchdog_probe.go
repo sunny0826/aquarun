@@ -42,8 +42,9 @@ type watchdogBatchScanner interface {
 }
 
 type watchdogProbeCache struct {
-	tick  int
-	hosts map[string]*watchdogCachedHost
+	tick            int
+	hosts           map[string]*watchdogCachedHost
+	hostsIncomplete bool
 }
 
 func watchdogHostCacheKey(mode, user string) string {
@@ -62,7 +63,7 @@ func (e *WatchdogEngine) scanForTick() ([]RunnerView, map[string]watchdogProbeRe
 		e.probeCache = &watchdogProbeCache{hosts: map[string]*watchdogCachedHost{}}
 	}
 	e.probeCache.tick++
-	refreshHosts := len(e.probeCache.hosts) == 0 || e.probeCache.tick%watchdogDescriptorRefreshInterval == 1
+	refreshHosts := len(e.probeCache.hosts) == 0 || e.probeCache.hostsIncomplete || e.probeCache.tick%watchdogDescriptorRefreshInterval == 1
 
 	var entries []runnerHostEntry
 	var warnings []string
@@ -70,16 +71,26 @@ func (e *WatchdogEngine) scanForTick() ([]RunnerView, map[string]watchdogProbeRe
 		collected, warn, err := e.Manager.collectHosts()
 		warnings = append(warnings, warn...)
 		if err != nil {
+			e.probeCache.hostsIncomplete = true
 			return nil, nil, warnings, err
 		}
-		entries = collected
-		nextCache := make(map[string]*watchdogCachedHost, len(entries))
-		for _, entry := range entries {
+		incomplete := len(warn) > 0
+		nextCache := make(map[string]*watchdogCachedHost, len(collected)+len(e.probeCache.hosts))
+		if incomplete {
+			for k, prev := range e.probeCache.hosts {
+				nextCache[k] = prev
+			}
+		}
+		for _, entry := range collected {
 			k := watchdogHostCacheKey(entry.mode, entry.host.User())
 			prev := e.probeCache.hosts[k]
 			home, homeErr := entry.host.HomeDir()
 			if homeErr != nil {
+				incomplete = true
 				warnings = append(warnings, fmt.Sprintf("%s: home directory: %s", entry.mode, firstLine(homeErr.Error())))
+				if prev != nil {
+					nextCache[k] = prev
+				}
 				continue
 			}
 			ch := &watchdogCachedHost{entry: entry, home: home}
@@ -87,8 +98,10 @@ func (e *WatchdogEngine) scanForTick() ([]RunnerView, map[string]watchdogProbeRe
 				ch.records = prev.records
 			}
 			nextCache[k] = ch
+			entries = append(entries, entry)
 		}
 		e.probeCache.hosts = nextCache
+		e.probeCache.hostsIncomplete = incomplete
 	} else {
 		for _, ch := range e.probeCache.hosts {
 			entries = append(entries, ch.entry)

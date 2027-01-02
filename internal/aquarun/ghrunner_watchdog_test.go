@@ -2,6 +2,7 @@ package aquarun
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"os"
 	"os/exec"
@@ -435,5 +436,140 @@ func TestPlanRunnerAddCommandPreservesV04Flags(t *testing.T) {
 		if !strings.Contains(addCmd, want) {
 			t.Fatalf("plan runner_add command missing %q: %s", want, addCmd)
 		}
+	}
+}
+
+func TestWatchdogPartialHostRefreshPreservesOffscreenState(t *testing.T) {
+	offHome := t.TempDir()
+	hostHome := t.TempDir()
+	offHost := newFakeHost(RunnerModeOffscreen, "e2e", 502, offHome)
+	offHost.aquaReady = false
+	offHost.aquaDetail = "locked"
+	localHost := newFakeHost(RunnerModeHost, "owner", 501, hostHome)
+
+	seedFakeRunner(t, offHost, offHome, RunnerRecord{
+		ID:          "gui-slot",
+		Dir:         RunnerInstallDir(offHome, "gui-slot"),
+		Mode:        RunnerModeOffscreen,
+		User:        "e2e",
+		SessionType: RunnerSessionAqua,
+		NoJobHooks:  true,
+	}, seedRunnerOptions{
+		createDir:   true,
+		createPlist: true,
+		launchd:     &LaunchdStatus{Loaded: true, PID: 33, State: "running"},
+	})
+
+	offFail := false
+	offFactoryCalls := 0
+	mgr := &RunnerManager{
+		ConfigPath:        filepath.Join(t.TempDir(), "missing-config.json"),
+		Config:            DefaultConfig(),
+		FlagMode:          RunnerModeOffscreen,
+		FlagUser:          "e2e",
+		EventsPath:        filepath.Join(t.TempDir(), "events.jsonl"),
+		WatchdogHost:      localHost,
+		WatchdogStatePath: WatchdogStatePath(hostHome),
+		Sleep:             func(time.Duration) {},
+		HostFactory: func(mode string) (RunnerHost, error) {
+			if mode == RunnerModeOffscreen {
+				offFactoryCalls++
+				if offFail {
+					return nil, errors.New("ssh connect refused")
+				}
+				return offHost, nil
+			}
+			return localHost, nil
+		},
+	}
+
+	ka := &fakeKeepAwake{}
+	engine := &WatchdogEngine{
+		Manager:          mgr,
+		Interval:         30 * time.Second,
+		KeepAwakeEnabled: true,
+		AquaWatchdog:     true,
+		StatePath:        mgr.WatchdogStatePath,
+		EventsPath:       mgr.EventsPath,
+		KeepAwake:        ka,
+		NotifyFn:         func(RunnerView, string, string) error { return nil },
+	}
+
+	if err := engine.Step(); err != nil {
+		t.Fatalf("tick 1 failed: %v", err)
+	}
+	key := WatchdogRunnerKey(RunnerModeOffscreen, "e2e", "gui-slot")
+	if !engine.State().Runners[key].PausedScreenLocked || !ka.Active() {
+		t.Fatalf("expected paused runner and active keep-awake after tick 1: state=%+v ka=%+v", engine.State(), ka)
+	}
+
+	for tick := 2; tick <= watchdogDescriptorRefreshInterval; tick++ {
+		if err := engine.Step(); err != nil {
+			t.Fatalf("tick %d failed: %v", tick, err)
+		}
+	}
+
+	offFail = true
+	offFactoryCalls = 0
+	if err := engine.Step(); err != nil {
+		t.Fatalf("refresh tick 11 failed: %v", err)
+	}
+	if offFactoryCalls == 0 {
+		t.Fatal("expected tick 11 to refresh offscreen host")
+	}
+
+	offFactoryCalls = 0
+	if err := engine.Step(); err != nil {
+		t.Fatalf("tick 12 failed: %v", err)
+	}
+	if offFactoryCalls == 0 {
+		t.Fatal("tick 12 must retry collectHosts after partial refresh failure instead of silently dropping offscreen host")
+	}
+	if !engine.State().Runners[key].PausedScreenLocked {
+		t.Fatalf("partial refresh failure wiped offscreen paused state on tick 12: %+v", engine.State().Runners)
+	}
+	if !ka.Active() {
+		t.Fatalf("partial refresh failure stopped keep-awake on tick 12")
+	}
+
+	offFail = false
+	offHost.aquaReady = true
+	offHost.aquaDetail = "unlocked"
+	if err := engine.Step(); err != nil {
+		t.Fatalf("recovery tick 13 failed: %v", err)
+	}
+	if len(offHost.bootstrapped)+len(offHost.kickstarts) == 0 {
+		t.Fatalf("offscreen runner failed to auto-resume after transient partial host refresh failure")
+	}
+}
+
+func TestWatchdogStateHostIsolationAndUserScopedLookup(t *testing.T) {
+	diskDir := t.TempDir()
+	statePath := WatchdogStatePath(diskDir)
+	if err := WriteWatchdogState(statePath, WatchdogState{PID: 99999, NotifyCmd: "real-disk"}); err != nil {
+		t.Fatalf("WriteWatchdogState: %v", err)
+	}
+	fakeHost := newFakeHost(RunnerModeHost, "owner", 501, diskDir)
+	got := readWatchdogStateFromHost(fakeHost, statePath)
+	if got.PID != 0 || got.NotifyCmd != "" {
+		t.Fatalf("readWatchdogStateFromHost with non-nil host leaked local disk state: %+v", got)
+	}
+
+	ws := &WatchdogStatus{
+		Runners: map[string]WatchdogRunnerState{
+			WatchdogRunnerKey(RunnerModeOffscreen, "e2e1", "demo"): {
+				ID:                 "demo",
+				Mode:               RunnerModeOffscreen,
+				User:               "e2e1",
+				State:              RunnerStatePausedScreenLocked,
+				PausedScreenLocked: true,
+			},
+		},
+	}
+	if rs, ok := lookupWatchdogRunnerState(ws, RunnerModeOffscreen, "e2e2", "demo"); ok {
+		t.Fatalf("lookupWatchdogRunnerState leaked runner state across distinct offscreen users: %+v", rs)
+	}
+	if rs, ok := lookupWatchdogRunnerState(ws, RunnerModeOffscreen, "e2e1", "demo"); !ok || !rs.PausedScreenLocked {
+		t.Fatalf("lookupWatchdogRunnerState missed exact user match: ok=%t rs=%+v", ok, rs)
 	}
 }

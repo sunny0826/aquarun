@@ -383,12 +383,15 @@ func (m *RunnerManager) watchdogStatePath(home string) string {
 
 func readWatchdogStateFromHost(host RunnerHost, statePath string) WatchdogState {
 	if host != nil {
-		if raw, err := host.ReadFile(statePath); err == nil {
-			var st WatchdogState
-			if json.Unmarshal(raw, &st) == nil {
-				return st
-			}
+		raw, err := host.ReadFile(statePath)
+		if err != nil {
+			return WatchdogState{}
 		}
+		var st WatchdogState
+		if json.Unmarshal(raw, &st) == nil {
+			return st
+		}
+		return WatchdogState{}
 	}
 	st, _ := ReadWatchdogState(statePath)
 	return st
@@ -469,10 +472,19 @@ func lookupWatchdogRunnerState(ws *WatchdogStatus, mode, user, id string) (Watch
 	if rs, ok := ws.Runners[key]; ok {
 		return rs, true
 	}
+	trimmedMode := strings.TrimSpace(mode)
+	trimmedUser := strings.TrimSpace(user)
 	for _, rs := range ws.Runners {
-		if rs.ID == id && (strings.TrimSpace(mode) == "" || rs.Mode == mode) {
-			return rs, true
+		if rs.ID != id {
+			continue
 		}
+		if trimmedMode != "" && rs.Mode != trimmedMode {
+			continue
+		}
+		if trimmedUser != "" && strings.TrimSpace(rs.User) != "" && strings.TrimSpace(rs.User) != trimmedUser {
+			continue
+		}
+		return rs, true
 	}
 	return WatchdogRunnerState{}, false
 }
