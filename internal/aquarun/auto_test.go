@@ -648,11 +648,26 @@ func TestRunCommandValidatesUsageBeforeSessionCheck(t *testing.T) {
 		{"--config", missingCfg, "--memory-admission", "bogus", "--", "echo", "hi"},
 		{"--config", missingCfg, "--preserve-path", "../evil", "--", "echo", "hi"},
 		{"--config", missingCfg, "--stage-asset", "INVALID", "--", "echo", "hi"},
+		{"--config", missingCfg, "--stage-asset", "FOO=", "--", "echo", "hi"},
 	}
 	for _, argv := range cases {
 		if rc := runCommand(argv); rc != 2 {
 			t.Fatalf("runCommand(%v) rc=%d, want 2", argv, rc)
 		}
+	}
+	marker := filepath.Join(tmp, "should-not-run")
+	autoCases := [][]string{
+		{"--config", missingCfg, "--fallback-foreground", "--stage-asset", "INVALID", "--", "/bin/sh", "-c", "touch " + ShellQuote(marker)},
+		{"--config", missingCfg, "--fallback-foreground", "--stage-asset", "FOO=", "--", "/bin/sh", "-c", "touch " + ShellQuote(marker)},
+		{"--config", missingCfg, "--user", "offscreen", "--fallback-foreground", "--stage-asset", "=path", "--", "/bin/sh", "-c", "touch " + ShellQuote(marker)},
+	}
+	for _, argv := range autoCases {
+		if rc := RunAuto(argv); rc != 2 {
+			t.Fatalf("RunAuto(%v) rc=%d, want 2", argv, rc)
+		}
+	}
+	if fileExists(marker) {
+		t.Fatal("RunAuto must reject malformed --stage-asset before running foreground command")
 	}
 	if checkCalls != 0 {
 		t.Fatalf("expected usage validation to fail before CheckOffscreenSession, got %d calls", checkCalls)

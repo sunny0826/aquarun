@@ -561,5 +561,63 @@ func TestRunCleanAndRunConfigValidationBoundaries(t *testing.T) {
 		if rc := RunClean([]string{"--config", missingCfg, "--user", "root", "--shared-root", "/tmp/aquarun-clean-test"}); rc != 2 {
 			t.Fatalf("RunClean root user rc=%d, want 2", rc)
 		}
+
+		tmp := t.TempDir()
+		remoteHome := filepath.Join(tmp, "secondary-home")
+		safeShared := filepath.Join(tmp, "safe-shared")
+		linkToHome := filepath.Join(tmp, "link-to-home")
+		if err := os.MkdirAll(filepath.Join(remoteHome, "bin"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(remoteHome, "bin", "keep"), []byte("keep"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(safeShared, "runs"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(remoteHome, linkToHome); err != nil {
+			t.Fatal(err)
+		}
+		rmLog := filepath.Join(tmp, "rm.log")
+		binDir := t.TempDir()
+		sshShim := "#!/bin/sh\n" +
+			"while [ $# -gt 0 ]; do\n" +
+			"  case \"$1\" in\n" +
+			"    -O) exit 1 ;;\n" +
+			"    *@127.0.0.1)\n" +
+			"      shift\n" +
+			"      case \"$*\" in\n" +
+			"        *\"rm -rf\"*) printf '%s\\n' \"$*\" >> " + ShellQuote(rmLog) + " ;;\n" +
+			"      esac\n" +
+			"      HOME=" + ShellQuote(remoteHome) + " exec /bin/sh -c \"$*\"\n" +
+			"      ;;\n" +
+			"  esac\n" +
+			"  shift\n" +
+			"done\n" +
+			"exit 1\n"
+		if err := os.WriteFile(filepath.Join(binDir, "ssh"), []byte(sshShim), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+		if rc := RunClean([]string{"--config", missingCfg, "--user", "e2e", "--shared-root", remoteHome}); rc != 2 {
+			t.Fatalf("RunClean targeting secondary user HOME rc=%d, want 2", rc)
+		}
+		if rc := RunClean([]string{"--config", missingCfg, "--user", "e2e", "--shared-root", linkToHome}); rc != 2 {
+			t.Fatalf("RunClean targeting symlink to secondary user HOME rc=%d, want 2", rc)
+		}
+		if fileExists(rmLog) {
+			t.Fatalf("RunClean must never run rm -rf when shared root targets secondary HOME")
+		}
+		if !fileExists(filepath.Join(remoteHome, "bin", "keep")) {
+			t.Fatal("secondary user ~/bin/keep must remain untouched")
+		}
+
+		if rc := RunClean([]string{"--config", missingCfg, "--user", "e2e", "--shared-root", safeShared}); rc != 0 {
+			t.Fatalf("RunClean on legitimate shared root rc=%d, want 0", rc)
+		}
+		if fileExists(filepath.Join(safeShared, "runs")) {
+			t.Fatal("expected legitimate shared root runs dir to be cleaned")
+		}
 	}
 }

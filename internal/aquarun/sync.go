@@ -203,12 +203,32 @@ func ensureSafeLocalSyncBackDir(localRoot, rel string) (string, string, error) {
 	return walkSafeSubpath(localRoot, rel, "sync-back destination", true)
 }
 
+func validateRemoteRsyncPath(remotePath string) error {
+	if remotePath == "" {
+		return errors.New("remote rsync path is empty")
+	}
+	for i := 0; i < len(remotePath); i++ {
+		c := remotePath[i]
+		isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+		isDigit := c >= '0' && c <= '9'
+		if isAlpha || isDigit || c == '/' || c == '.' || c == '-' || c == '_' || c == '+' || c == '@' {
+			continue
+		}
+		return fmt.Errorf("remote rsync path contains shell-active character %q", c)
+	}
+	return nil
+}
+
 func BuildSyncBackArgs(remoteRoot, localRoot, relPath, user, sshKey string) []string {
 	cleanRel, err := sanitizeSyncBackRelPath(relPath)
 	if err != nil {
 		return nil
 	}
-	remoteSrc := fmt.Sprintf("%s@127.0.0.1:%s/", user, filepath.Join(remoteRoot, cleanRel))
+	remoteDir := filepath.Join(remoteRoot, cleanRel)
+	if err := validateRemoteRsyncPath(remoteDir); err != nil {
+		return nil
+	}
+	remoteSrc := fmt.Sprintf("%s@127.0.0.1:%s/", user, remoteDir)
 	localDst := filepath.Join(localRoot, cleanRel) + "/"
 	return []string{
 		"-r", "-t",
@@ -278,6 +298,10 @@ func SyncBackWorkspacePaths(remoteRoot, localRoot, user, sshKey string, relPaths
 		rel, err := sanitizeSyncBackRelPath(rawRel)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "[aquarun] WARN: skipping unsafe sync-back path %q: %v\n", rawRel, err)
+			continue
+		}
+		if err := validateRemoteRsyncPath(filepath.Join(remoteRoot, rel)); err != nil {
+			fmt.Fprintf(os.Stderr, "[aquarun] WARN: skipping unsafe remote sync-back path %q: %v\n", rawRel, err)
 			continue
 		}
 		checkCmd := buildRemoteSyncBackDirCheckCmd(remoteRoot, rel)

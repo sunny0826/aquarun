@@ -210,6 +210,11 @@ func RunAuto(argv []string) int {
 		fmt.Fprintf(os.Stderr, "[aquarun] ERROR: invalid --sync-back: %v\n", syncBackErr)
 		return 2
 	}
+	stageAssets, assetErr := parseStageAssetFlags(assetFlags)
+	if assetErr != nil {
+		fmt.Fprintf(os.Stderr, "[aquarun] ERROR: %v\n", assetErr)
+		return 2
+	}
 	excludes := append(append([]string{}, cfg.Excludes...), excludeFlags...)
 	extraPaths := cleanExtraPaths(append(append([]string{}, cfg.ExtraPaths...), extraPathFlags...))
 	sharedRoot := ExpandHome(*flagSharedRoot)
@@ -245,10 +250,8 @@ func RunAuto(argv []string) int {
 				fgEnv[k] = v
 			}
 		}
-		for _, item := range assetFlags {
-			if k, rawPath, ok := strings.Cut(item, "="); ok && strings.TrimSpace(k) != "" {
-				fgEnv[k] = ExpandHome(rawPath)
-			}
+		for _, asset := range stageAssets {
+			fgEnv[asset.EnvName] = ExpandHome(asset.LocalPath)
 		}
 		if _, explicitPath := fgEnv["PATH"]; !explicitPath {
 			if len(extraPaths) > 0 {
@@ -308,7 +311,7 @@ func RunAuto(argv []string) int {
 			Excludes:        excludes,
 			ExtraPaths:      extraPaths,
 			EnvFlags:        envFlags,
-			AssetFlags:      assetFlags,
+			Assets:          stageAssets,
 			Command:         cmdArgs,
 		})
 	}

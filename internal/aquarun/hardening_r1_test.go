@@ -237,10 +237,23 @@ func TestHardeningR1Regressions(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(outside, "nested", "secret2.txt"), []byte("top-secret-2"), 0o600); err != nil {
 			t.Fatal(err)
 		}
+		if err := os.MkdirAll(filepath.Join(remoteRoot, "a*"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(remoteRoot, "a*", "literal.txt"), []byte("lit"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, filepath.Join(remoteRoot, "ab")); err != nil {
+			t.Fatal(err)
+		}
 
 		realRsync, err := exec.LookPath("rsync")
 		if err != nil {
 			t.Fatal(err)
+		}
+		remoteShell := "/bin/sh"
+		if _, err := os.Stat("/bin/zsh"); err == nil {
+			remoteShell = "/bin/zsh"
 		}
 		binDir := t.TempDir()
 		fakeSSH := filepath.Join(binDir, "ssh")
@@ -248,11 +261,9 @@ func TestHardeningR1Regressions(t *testing.T) {
 			"while [ $# -gt 0 ]; do\n" +
 			"  case \"$1\" in\n" +
 			"    -O) exit 1 ;;\n" +
-			"    rsync) exec \"$@\" ;;\n" +
 			"    *@127.0.0.1)\n" +
 			"      shift\n" +
-			"      if [ \"$1\" = \"rsync\" ]; then exec \"$@\"; fi\n" +
-			"      exec /bin/sh -c \"$*\"\n" +
+			"      exec " + remoteShell + " -c \"$*\"\n" +
 			"      ;;\n" +
 			"  esac\n" +
 			"  shift\n" +
@@ -263,13 +274,19 @@ func TestHardeningR1Regressions(t *testing.T) {
 		}
 		t.Setenv("PATH", binDir+string(os.PathListSeparator)+filepath.Dir(realRsync)+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-		SyncBackWorkspacePaths(remoteRoot, localRoot, "e2e", "", []string{"direct_link", "ancestor/nested", "good"})
+		SyncBackWorkspacePaths(remoteRoot, localRoot, "e2e", "", []string{"direct_link", "ancestor/nested", "a*", "good"})
 
 		if _, err := os.Lstat(filepath.Join(localRoot, "direct_link", "secret.txt")); !os.IsNotExist(err) {
 			t.Fatalf("remote target symlink must not sync external file, err=%v", err)
 		}
 		if _, err := os.Lstat(filepath.Join(localRoot, "ancestor", "nested", "secret2.txt")); !os.IsNotExist(err) {
 			t.Fatalf("remote ancestor symlink must not sync external file, err=%v", err)
+		}
+		if _, err := os.Lstat(filepath.Join(localRoot, "a*", "secret.txt")); !os.IsNotExist(err) {
+			t.Fatalf("remote glob path must not expand to sibling symlink, err=%v", err)
+		}
+		if got := BuildSyncBackArgs(remoteRoot, localRoot, "a*", "e2e", ""); got != nil {
+			t.Fatalf("BuildSyncBackArgs must reject shell-active path, got %v", got)
 		}
 		got, err := os.ReadFile(filepath.Join(localRoot, "good", "ok.txt"))
 		if err != nil || string(got) != "ok" {

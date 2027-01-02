@@ -104,6 +104,30 @@ func Main(argv []string) int {
 	return runCommand(argv)
 }
 
+type stageAssetSpec struct {
+	EnvName   string
+	LocalPath string
+}
+
+func parseStageAssetFlags(items []string) ([]stageAssetSpec, error) {
+	if len(items) == 0 {
+		return nil, nil
+	}
+	specs := make([]stageAssetSpec, 0, len(items))
+	for _, item := range items {
+		k, rawPath, ok := strings.Cut(item, "=")
+		k = strings.TrimSpace(k)
+		if !ok || k == "" || strings.TrimSpace(rawPath) == "" {
+			return nil, fmt.Errorf("invalid --stage-asset %q, expected ENV_NAME=/path", item)
+		}
+		specs = append(specs, stageAssetSpec{
+			EnvName:   k,
+			LocalPath: rawPath,
+		})
+	}
+	return specs, nil
+}
+
 type offscreenCommandSpec struct {
 	User            string
 	UID             int
@@ -119,7 +143,7 @@ type offscreenCommandSpec struct {
 	Excludes        []string
 	ExtraPaths      []string
 	EnvFlags        []string
-	AssetFlags      []string
+	Assets          []stageAssetSpec
 	Command         []string
 }
 
@@ -208,6 +232,7 @@ func runCommand(argv []string) int {
 		memoryAdmission string
 		preservePaths   []string
 		syncBackPaths   []string
+		stageAssets     []stageAssetSpec
 	)
 	if !*flagCheck {
 		if len(cmdArgs) == 0 {
@@ -232,12 +257,11 @@ func runCommand(argv []string) int {
 			fmt.Fprintf(os.Stderr, "[aquarun] ERROR: invalid --sync-back: %v\n", syncBackErr)
 			return 2
 		}
-		for _, item := range assetFlags {
-			k, _, ok := strings.Cut(item, "=")
-			if !ok || strings.TrimSpace(k) == "" {
-				fmt.Fprintf(os.Stderr, "[aquarun] ERROR: invalid --stage-asset %q, expected ENV_NAME=/path\n", item)
-				return 2
-			}
+		var assetErr error
+		stageAssets, assetErr = parseStageAssetFlags(assetFlags)
+		if assetErr != nil {
+			fmt.Fprintf(os.Stderr, "[aquarun] ERROR: %v\n", assetErr)
+			return 2
 		}
 	}
 
@@ -303,7 +327,7 @@ func runCommand(argv []string) int {
 		Excludes:        append(append([]string{}, cfg.Excludes...), excludeFlags...),
 		ExtraPaths:      cleanExtraPaths(append(append([]string{}, cfg.ExtraPaths...), extraPathFlags...)),
 		EnvFlags:        envFlags,
-		AssetFlags:      assetFlags,
+		Assets:          stageAssets,
 		Command:         cmdArgs,
 	})
 }
@@ -322,18 +346,13 @@ func executeOffscreenCommand(spec offscreenCommandSpec) int {
 			envVars[item] = val
 		}
 	}
-	for _, item := range spec.AssetFlags {
-		k, rawPath, ok := strings.Cut(item, "=")
-		if !ok || strings.TrimSpace(k) == "" {
-			fmt.Fprintf(os.Stderr, "[aquarun] ERROR: invalid --stage-asset %q, expected ENV_NAME=/path\n", item)
-			return 2
-		}
-		staged, stageErr := StageAsset(k, rawPath, spec.User, spec.SSHKey, spec.SharedRoot)
+	for _, asset := range spec.Assets {
+		staged, stageErr := StageAsset(asset.EnvName, asset.LocalPath, spec.User, spec.SSHKey, spec.SharedRoot)
 		if stageErr != nil {
 			fmt.Fprintf(os.Stderr, "[aquarun] ERROR: %v\n", stageErr)
 			return 2
 		}
-		envVars[k] = staged
+		envVars[asset.EnvName] = staged
 	}
 
 	localRoot := ""
