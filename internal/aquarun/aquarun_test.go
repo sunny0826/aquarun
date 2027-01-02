@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -469,5 +470,96 @@ func TestBuildSyncBackArgs(t *testing.T) {
 	}
 	if args[len(args)-1] != "/tmp/work/studio/build/out/" {
 		t.Fatalf("unexpected local dst: %v", args)
+	}
+}
+
+func TestValidateReleaseTagAndUpgradeRejectsInvalidTags(t *testing.T) {
+	for _, good := range []string{"v0.1.0", "v1.2.3", "v1.2.3-rc.1", "v2.0.0-alpha1.2"} {
+		if err := ValidateReleaseTag(good); err != nil {
+			t.Fatalf("ValidateReleaseTag(%q) unexpected error: %v", good, err)
+		}
+	}
+	badTags := []string{
+		"",
+		"v1",
+		"0.1.0",
+		"v1.0.0/../../attacker/repo/releases/download/v1.0.0",
+		"../evil",
+		"v1.0.0?foo=bar",
+		"v1.0.0#frag",
+		"v1.0.0;id",
+	}
+	for _, bad := range badTags {
+		if err := ValidateReleaseTag(bad); err == nil {
+			t.Fatalf("ValidateReleaseTag(%q) expected error, got nil", bad)
+		}
+	}
+
+	if runtime.GOOS != "darwin" {
+		return
+	}
+	origGet := upgradeHTTPGetBytesFn
+	t.Cleanup(func() { upgradeHTTPGetBytesFn = origGet })
+
+	httpCalls := 0
+	upgradeHTTPGetBytesFn = func(url string) ([]byte, error) {
+		httpCalls++
+		return []byte(`{"tag_name":"v1.0.0/../../evil"}`), nil
+	}
+	if rc := RunUpgrade([]string{"--version", "v1.0.0/../../attacker/repo/releases/download/v1.0.0"}); rc != 2 {
+		t.Fatalf("RunUpgrade invalid --version rc=%d, want 2", rc)
+	}
+	if httpCalls != 0 {
+		t.Fatalf("RunUpgrade invalid --version must not make HTTP calls, got %d", httpCalls)
+	}
+	if rc := RunUpgrade(nil); rc != 1 {
+		t.Fatalf("RunUpgrade poisoned API tag rc=%d, want 1", rc)
+	}
+	if httpCalls != 1 {
+		t.Fatalf("RunUpgrade poisoned API tag must abort before downloading archive, got %d HTTP calls", httpCalls)
+	}
+}
+
+func TestRunCleanAndRunConfigValidationBoundaries(t *testing.T) {
+	home, _ := os.UserHomeDir()
+	for _, bad := range []string{"", "relative/path", "/", "/usr", "/tmp", "/Users", "/Users/Shared", "/private/tmp", "/usr/local", home} {
+		if bad == "" && home == "" {
+			continue
+		}
+		if err := validateSharedRootForClean(bad); err == nil {
+			t.Fatalf("validateSharedRootForClean(%q) expected error, got nil", bad)
+		}
+	}
+	for _, good := range []string{DefaultSharedRoot, "/tmp/aquarun-test", filepath.Join(t.TempDir(), "shared")} {
+		if err := validateSharedRootForClean(good); err != nil {
+			t.Fatalf("validateSharedRootForClean(%q) unexpected error: %v", good, err)
+		}
+	}
+
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	if rc := RunConfig([]string{"--config", cfgPath, "add-user", "root"}); rc != 2 {
+		t.Fatalf("RunConfig add-user root rc=%d, want 2", rc)
+	}
+	if rc := RunConfig([]string{"--config", cfgPath, "add-user", "../evil"}); rc != 2 {
+		t.Fatalf("RunConfig add-user traversal rc=%d, want 2", rc)
+	}
+	if rc := RunConfig([]string{"--config", cfgPath, "add-preserve", "../outside"}); rc != 2 {
+		t.Fatalf("RunConfig add-preserve traversal rc=%d, want 2", rc)
+	}
+	if fileExists(cfgPath) {
+		t.Fatalf("invalid RunConfig mutations must not create %s", cfgPath)
+	}
+
+	if runtime.GOOS == "darwin" {
+		missingCfg := filepath.Join(t.TempDir(), "missing.json")
+		if rc := RunClean([]string{"--config", missingCfg, "--user", "e2e", "--shared-root", "/"}); rc != 2 {
+			t.Fatalf("RunClean root shared-root rc=%d, want 2", rc)
+		}
+		if rc := RunClean([]string{"--config", missingCfg, "--user", "e2e", "--shared-root", "relative/dir"}); rc != 2 {
+			t.Fatalf("RunClean relative shared-root rc=%d, want 2", rc)
+		}
+		if rc := RunClean([]string{"--config", missingCfg, "--user", "root", "--shared-root", "/tmp/aquarun-clean-test"}); rc != 2 {
+			t.Fatalf("RunClean root user rc=%d, want 2", rc)
+		}
 	}
 }

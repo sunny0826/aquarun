@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
@@ -21,6 +22,44 @@ import (
 )
 
 const repoSlug = "sunny0826/aquarun"
+
+var (
+	releaseTagPattern     = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$`)
+	upgradeHTTPGetBytesFn = httpGetBytes
+)
+
+func ValidateReleaseTag(tag string) error {
+	trimmed := strings.TrimSpace(tag)
+	if !releaseTagPattern.MatchString(trimmed) {
+		return fmt.Errorf("invalid release tag %q (expected semantic version tag like v0.1.0)", tag)
+	}
+	return nil
+}
+
+func validateSharedRootForClean(raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return errors.New("shared root cannot be empty")
+	}
+	if strings.ContainsRune(trimmed, '\x00') {
+		return errors.New("shared root contains NUL byte")
+	}
+	if !filepath.IsAbs(trimmed) {
+		return fmt.Errorf("shared root %q must be an absolute path", raw)
+	}
+	clean := filepath.Clean(trimmed)
+	if clean == "/" || filepath.Dir(clean) == "/" {
+		return fmt.Errorf("shared root %q cannot target root or top-level system directory", raw)
+	}
+	switch clean {
+	case "/Users/Shared", "/private/tmp", "/private/var", "/usr/local", "/opt/homebrew":
+		return fmt.Errorf("shared root %q cannot target system shared directory", raw)
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" && clean == filepath.Clean(home) {
+		return fmt.Errorf("shared root %q cannot target home directory directly", raw)
+	}
+	return nil
+}
 
 func isTTY(f *os.File) bool {
 	if os.Getenv("NO_COLOR") != "" || os.Getenv("TERM") == "dumb" {
@@ -71,8 +110,17 @@ func RunClean(argv []string) int {
 	}
 
 	user := strings.TrimSpace(*flagUser)
+	if err := ValidateUsername(user); err != nil {
+		fmt.Fprintf(os.Stderr, "[aquarun] ERROR: invalid user %q: %v\n", user, err)
+		return 2
+	}
 	sshKey := ExpandHome(*flagSSHKey)
 	sharedRoot := ExpandHome(*flagSharedRoot)
+	if err := validateSharedRootForClean(sharedRoot); err != nil {
+		fmt.Fprintf(os.Stderr, "[aquarun] ERROR: invalid --shared-root: %v\n", err)
+		return 2
+	}
+	sharedRoot = filepath.Clean(sharedRoot)
 
 	duCmd := fmt.Sprintf("for d in runs assets bin workspaces; do p=%s/\"$d\"; [ -e \"$p\" ] && du -sh \"$p\"; done", ShellQuote(sharedRoot))
 	if out, err := sshRun(user, sshKey, duCmd, nil); err == nil {
@@ -138,6 +186,10 @@ func RunConfig(argv []string) int {
 			fmt.Fprintln(os.Stderr, "Usage: aquarun config add-user <username> [--ssh-key <path>]")
 			return 2
 		}
+		if err := ValidateUsername(args[1]); err != nil {
+			fmt.Fprintf(os.Stderr, "[aquarun] ERROR: invalid username %q: %v\n", args[1], err)
+			return 2
+		}
 		cfg, _ = AddOffscreenUser(cfg, args[1], *flagSSHKey)
 		if err := SaveConfig(*flagConfig, cfg); err != nil {
 			fmt.Fprintf(os.Stderr, "[aquarun] ERROR: save config: %v\n", err)
@@ -161,6 +213,12 @@ func RunConfig(argv []string) int {
 		if len(args) < 2 {
 			fmt.Fprintf(os.Stderr, "Usage: aquarun config %s <path> [path...]\n", action)
 			return 2
+		}
+		if action == "add-preserve" {
+			if _, err := sanitizeWorkspaceRelPaths(args[1:]); err != nil {
+				fmt.Fprintf(os.Stderr, "[aquarun] ERROR: invalid preserve path: %v\n", err)
+				return 2
+			}
 		}
 		cfg = ApplyConfigMutation(cfg, action, args[1:])
 		if err := SaveConfig(*flagConfig, cfg); err != nil {
@@ -414,8 +472,13 @@ func RunUpgrade(argv []string) int {
 	}
 
 	tag := strings.TrimSpace(*flagVersion)
-	if tag == "" {
-		raw, err := httpGetBytes(fmt.Sprintf("https://api.github.com/repos/%s/releases/latest", repoSlug))
+	if tag != "" {
+		if err := ValidateReleaseTag(tag); err != nil {
+			fmt.Fprintf(os.Stderr, "[aquarun] ERROR: %v\n", err)
+			return 2
+		}
+	} else {
+		raw, err := upgradeHTTPGetBytesFn(fmt.Sprintf("https://api.github.com/repos/%s/releases/latest", repoSlug))
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "[aquarun] ERROR: fetch latest release: %v\n", err)
 			return 1
@@ -427,7 +490,11 @@ func RunUpgrade(argv []string) int {
 			fmt.Fprintln(os.Stderr, "[aquarun] ERROR: invalid release response from GitHub")
 			return 1
 		}
-		tag = rel.TagName
+		tag = strings.TrimSpace(rel.TagName)
+		if err := ValidateReleaseTag(tag); err != nil {
+			fmt.Fprintf(os.Stderr, "[aquarun] ERROR: %v\n", err)
+			return 1
+		}
 	}
 
 	if *flagCheck {
@@ -448,12 +515,12 @@ func RunUpgrade(argv []string) int {
 	baseURL := fmt.Sprintf("https://github.com/%s/releases/download/%s", repoSlug, tag)
 
 	fmt.Printf("[aquarun] Downloading %s (%s)...\n", archiveName, tag)
-	archiveBytes, err := httpGetBytes(baseURL + "/" + archiveName)
+	archiveBytes, err := upgradeHTTPGetBytesFn(baseURL + "/" + archiveName)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[aquarun] ERROR: %v\n", err)
 		return 1
 	}
-	checksumsBytes, err := httpGetBytes(baseURL + "/checksums.txt")
+	checksumsBytes, err := upgradeHTTPGetBytesFn(baseURL + "/checksums.txt")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[aquarun] ERROR: fetch checksums.txt: %v\n", err)
 		return 1

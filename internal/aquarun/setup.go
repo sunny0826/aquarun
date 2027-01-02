@@ -145,6 +145,11 @@ func RunInit(argv []string) int {
 		})
 	}
 
+	if err := ValidateUsername(user); err != nil {
+		fmt.Fprintf(os.Stderr, "[aquarun] ERROR: invalid target user %q: %v\n", user, err)
+		return 2
+	}
+
 	fmt.Printf("== aquarun init (target user: %s) ==\n", user)
 
 	uid, err := ResolveTargetUID(user, LookupUserID, os.Getuid())
