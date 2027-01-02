@@ -654,14 +654,8 @@ func TestShiftLeftRunnerHookBinaryIntegrity(t *testing.T) {
 		dir := RunnerInstallDir(home, "rollback-demo")
 		startPath := RunnerStartHookScriptPath(dir)
 		completePath := RunnerCompleteHookScriptPath(dir)
-		if err := host.MkdirAll(RunnerHooksDir(dir), 0o700); err != nil {
-			t.Fatalf("mkdir hooks dir: %v", err)
-		}
-		if err := host.WriteFile(startPath, RenderRunnerStartHookScript("/opt/old/aquarun", "rollback-demo", dir, RunnerSessionAqua, 30), 0o755); err != nil {
-			t.Fatalf("seed old start hook: %v", err)
-		}
-		if err := host.WriteFile(completePath, RenderRunnerCompleteHookScript("/opt/old/aquarun", "rollback-demo", dir), 0o755); err != nil {
-			t.Fatalf("seed old complete hook: %v", err)
+		if _, err := syncRunnerHookScripts(host, dir, "/opt/old/aquarun", "rollback-demo", RunnerSessionAqua, 30); err != nil {
+			t.Fatalf("seed old hooks: %v", err)
 		}
 		oldStart := append([]byte(nil), host.files[startPath]...)
 		oldComplete := append([]byte(nil), host.files[completePath]...)
@@ -761,6 +755,38 @@ func TestShiftLeftRunnerHookBinaryIntegrity(t *testing.T) {
 		issues2 := InspectRunnerHookIssues(host, home, rec)
 		if len(issues2) != 1 || issues2[0].Script != "job-completed.sh" || !strings.Contains(issues2[0].Reason, customCompletePath) {
 			t.Fatalf("expected missing plist complete hook %s to be reported when .env only defines start hook, got %+v", customCompletePath, issues2)
+		}
+	})
+
+	t.Run("watchdog_repair_unparseable_plist_respects_start_if_stopped", func(t *testing.T) {
+		home := "/Users/xd"
+		host := newFakeHost(RunnerModeHost, "xd", 501, home)
+		plistPath := WatchdogPlistPath(home)
+		host.files[plistPath] = []byte("not-valid-plist")
+		mgr, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeHost: host}, nil)
+		mgr.WatchdogHost = host
+		mgr.AquarunBin = "/usr/local/bin/aquarun"
+		mgr.Sleep = func(time.Duration) {}
+
+		repaired, err := mgr.repairWatchdogPlistBinary(host, home, mgr.InspectWatchdogStatus(), false)
+		if err != nil || !repaired {
+			t.Fatalf("expected unparseable plist repair to succeed: repaired=%t err=%v", repaired, err)
+		}
+		if len(host.bootstrapped) != 0 {
+			t.Fatalf("startIfStopped=false must not bootstrap stopped watchdog: %v", host.bootstrapped)
+		}
+		if !host.hasDir(filepath.Dir(WatchdogLogPath(home))) {
+			t.Fatalf("watchdog repair must ensure log directory %s", filepath.Dir(WatchdogLogPath(home)))
+		}
+		events, _ := ReadRunnerEvents(mgr.EventsPath, 0)
+		foundRepairEvent := false
+		for _, ev := range events {
+			if ev.Action == "watchdog_repair" {
+				foundRepairEvent = true
+			}
+		}
+		if !foundRepairEvent {
+			t.Fatalf("watchdog repair must emit audit event, got %+v", events)
 		}
 	})
 }

@@ -639,14 +639,16 @@ func TestAdoptRollbackRestoresLegacyPlistOnWriteFailure(t *testing.T) {
 	home := "/Users/xd"
 	host := newFakeHost(RunnerModeHost, "xd", 501, home)
 	mgr, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeHost: host}, nil)
+	mgr.AquarunBin = "/usr/local/bin/aquarun"
 	dir := "/Users/xd/actions-runner"
 	legacyPath, legacyRaw := seedLegacyRunner(t, host, home, legacySeedOptions{
 		Dir: dir, Label: "actions.runner.acme-demo.rollback", AgentName: "rollback", RunsvcInBin: true, Env: "KEEP=1\n",
 	})
+	host.files[filepath.Join(dir, ".path")] = []byte("/custom/bin:/usr/bin\n")
 	newPlistPath := RunnerPlistPath(home, "rollback")
 	host.writeErrs[newPlistPath] = errors.New("disk full")
 
-	rec, err := mgr.Adopt(AdoptOptions{Dir: dir, ID: "rollback"})
+	rec, err := mgr.Adopt(AdoptOptions{Dir: dir, ID: "rollback", ExtraPaths: []string{"/opt/new"}})
 	if err == nil || rec.OK || rec.ExitCode != 1 {
 		t.Fatalf("expected write failure, err=%v rec=%+v", err, rec)
 	}
@@ -659,12 +661,143 @@ func TestAdoptRollbackRestoresLegacyPlistOnWriteFailure(t *testing.T) {
 	if host.hasFile(newPlistPath) || host.hasFile(RunnerDescriptorPath(home, "rollback")) {
 		t.Fatal("failed adopt left half-written new plist or descriptor behind")
 	}
+	if string(host.files[filepath.Join(dir, ".env")]) != "KEEP=1\n" {
+		t.Fatalf("failed adopt left mutated .env behind: %q", string(host.files[filepath.Join(dir, ".env")]))
+	}
+	if string(host.files[filepath.Join(dir, ".path")]) != "/custom/bin:/usr/bin\n" {
+		t.Fatalf("failed adopt left mutated .path behind: %q", string(host.files[filepath.Join(dir, ".path")]))
+	}
+	if host.hasFile(filepath.Join(dir, "runsvc.sh")) {
+		t.Fatal("failed adopt left copied runsvc.sh behind")
+	}
+	if host.hasFile(RunnerStartHookScriptPath(dir)) || host.hasFile(RunnerCompleteHookScriptPath(dir)) {
+		t.Fatal("failed adopt left newly written hook scripts behind")
+	}
 	if len(host.bootouts) != 1 || host.bootouts[0] != "actions.runner.acme-demo.rollback" {
 		t.Fatalf("expected legacy bootout before failure, got %+v", host.bootouts)
 	}
 	if !host.hasFile(filepath.Join(dir, ".runner")) || !host.hasFile(filepath.Join(dir, ".credentials")) {
 		t.Fatal("rollback must not delete runner registration files")
 	}
+}
+
+type slowDrainAdoptHost struct {
+	*fakeRunnerHost
+	drainingLabel      string
+	remainingPolls     int
+	bootstrappedActive bool
+}
+
+func (h *slowDrainAdoptHost) LaunchctlBootout(label, plistPath string) error {
+	h.bootouts = append(h.bootouts, label)
+	h.drainingLabel = label
+	h.remainingPolls = 2
+	return nil
+}
+
+func (h *slowDrainAdoptHost) LaunchctlPrint(label string) (LaunchdStatus, error) {
+	if h.drainingLabel != "" && label == h.drainingLabel {
+		if h.remainingPolls > 0 {
+			h.remainingPolls--
+			return LaunchdStatus{Loaded: true, PID: 888, State: "running"}, nil
+		}
+		delete(h.launchd, label)
+		h.drainingLabel = ""
+		return LaunchdStatus{}, nil
+	}
+	return h.fakeRunnerHost.LaunchctlPrint(label)
+}
+
+func (h *slowDrainAdoptHost) LaunchctlBootstrap(plistPath string) error {
+	if h.drainingLabel != "" {
+		h.bootstrappedActive = true
+		return errors.New("previous LaunchAgent still draining")
+	}
+	return h.fakeRunnerHost.LaunchctlBootstrap(plistPath)
+}
+
+func TestAdoptAndDetachRestoreWaitForBootoutDrain(t *testing.T) {
+	home := "/Users/xd"
+	base := newFakeHost(RunnerModeHost, "xd", 501, home)
+	host := &slowDrainAdoptHost{fakeRunnerHost: base}
+	mgr, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeHost: base}, nil)
+	mgr.HostFactory = func(mode string) (RunnerHost, error) {
+		if mode != RunnerModeHost {
+			return nil, errors.New("unavailable")
+		}
+		return host, nil
+	}
+	mgr.AquarunBin = "/usr/local/bin/aquarun"
+	mgr.Sleep = func(time.Duration) {}
+
+	dir := "/Users/xd/slow-drain-runner"
+	legacyLabel := "actions.runner.acme-demo.drain"
+	seedLegacyRunner(t, base, home, legacySeedOptions{
+		Dir:       dir,
+		Label:     legacyLabel,
+		AgentName: "drain",
+		TopRunsvc: true,
+		Launchd:   &LaunchdStatus{Loaded: true, PID: 888, State: "running"},
+	})
+
+	adoptRec, err := mgr.Adopt(AdoptOptions{Dir: dir, ID: "drain-app"})
+	if err != nil || !adoptRec.OK {
+		t.Fatalf("Adopt must wait for legacy bootout drain before bootstrapping: err=%v rec=%+v", err, adoptRec)
+	}
+	if host.bootstrappedActive {
+		t.Fatal("Adopt bootstrapped new LaunchAgent before legacy LaunchAgent finished draining")
+	}
+
+	base.launchd[RunnerLabelForID("drain-app")] = LaunchdStatus{Loaded: true, PID: 999, State: "running"}
+	detachRec, err := mgr.Detach("drain-app", DetachOptions{RestoreLegacy: true})
+	if err != nil || !detachRec.OK {
+		t.Fatalf("Detach --restore-legacy must wait for aquarun bootout drain before restoring legacy LaunchAgent: err=%v rec=%+v", err, detachRec)
+	}
+	if host.bootstrappedActive {
+		t.Fatal("Detach --restore-legacy bootstrapped legacy LaunchAgent before aquarun LaunchAgent finished draining")
+	}
+
+	stuckBase := newFakeHost(RunnerModeHost, "xd", 501, home)
+	stuckBootout := &stuckDrainHost{fakeRunnerHost: stuckBase}
+	stuckMgr, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeHost: stuckBase}, nil)
+	stuckMgr.HostFactory = func(mode string) (RunnerHost, error) {
+		if mode != RunnerModeHost {
+			return nil, errors.New("unavailable")
+		}
+		return stuckBootout, nil
+	}
+	stuckMgr.AquarunBin = "/usr/local/bin/aquarun"
+	stuckMgr.Sleep = func(time.Duration) {}
+
+	stuckDir := "/Users/xd/stuck-drain-runner"
+	stuckLabel := "actions.runner.acme-demo.stuck"
+	stuckPlist, _ := seedLegacyRunner(t, stuckBase, home, legacySeedOptions{
+		Dir:       stuckDir,
+		Label:     stuckLabel,
+		AgentName: "stuck",
+		TopRunsvc: true,
+		Launchd:   &LaunchdStatus{Loaded: true, PID: 889, State: "running"},
+	})
+	stuckRec, stuckErr := stuckMgr.Adopt(AdoptOptions{Dir: stuckDir, ID: "stuck-app"})
+	if stuckErr == nil || stuckRec.OK {
+		t.Fatalf("Adopt must fail closed when legacy LaunchAgent never finishes draining: err=%v rec=%+v", stuckErr, stuckRec)
+	}
+	if !stuckBase.hasFile(stuckPlist) || len(stuckBase.bootstrapped) != 0 {
+		t.Fatalf("Adopt must preserve legacy plist and refuse bootstrapping replacement when drain times out: hasLegacy=%t bootstraps=%v", stuckBase.hasFile(stuckPlist), stuckBase.bootstrapped)
+	}
+}
+
+type stuckDrainHost struct {
+	*fakeRunnerHost
+}
+
+func (h *stuckDrainHost) LaunchctlBootout(label, plistPath string) error {
+	h.bootouts = append(h.bootouts, label)
+	return nil
+}
+
+func (h *stuckDrainHost) LaunchctlPrint(label string) (LaunchdStatus, error) {
+	return LaunchdStatus{Loaded: true, PID: 889, State: "running"}, nil
 }
 
 func TestAdoptAllDiscovered(t *testing.T) {

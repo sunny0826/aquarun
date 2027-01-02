@@ -36,23 +36,24 @@ type DiscoveredRunner struct {
 }
 
 type AdoptOptions struct {
-	Dir           string
-	AllDiscovered bool
-	ID            string
-	SessionType   string
-	QoS           string
-	Mode          string
-	User          string
-	ExtraPaths    []string
-	Env           map[string]string
-	UnsetEnv      []string
-	NoIsolateDirs bool
-	NoJobHooks    bool
-	MinFreeDiskGB int
-	WaitSec       int
-	Force         bool
-	NoStart       bool
-	DryRun        bool
+	Dir             string
+	AllDiscovered   bool
+	ID              string
+	SessionType     string
+	QoS             string
+	Mode            string
+	User            string
+	ExtraPaths      []string
+	UnsetExtraPaths []string
+	Env             map[string]string
+	UnsetEnv        []string
+	NoIsolateDirs   bool
+	NoJobHooks      bool
+	MinFreeDiskGB   int
+	WaitSec         int
+	Force           bool
+	NoStart         bool
+	DryRun          bool
 }
 
 type DetachOptions struct {
@@ -767,6 +768,12 @@ func (m *RunnerManager) adoptOne(entry runnerHostEntry, opts AdoptOptions, dir s
 	if opts.MinFreeDiskGB < 0 {
 		return failRunnerReceipt(rec, fmt.Errorf("invalid --min-free-disk-gb %d (expected >= 0)", opts.MinFreeDiskGB), 2)
 	}
+	if err := validateRunnerEnvMutation(opts.Env, opts.UnsetEnv); err != nil {
+		return failRunnerReceipt(rec, err, 2)
+	}
+	if err := validateRunnerExtraPathMutation(opts.ExtraPaths, opts.UnsetExtraPaths); err != nil {
+		return failRunnerReceipt(rec, err, 2)
+	}
 	minFreeGB := NormalizeHookMinFreeDiskGB(opts.MinFreeDiskGB)
 
 	aquaReady, aquaDetail := host.AquaSessionReady()
@@ -924,25 +931,22 @@ func (m *RunnerManager) adoptOne(entry runnerHostEntry, opts AdoptOptions, dir s
 		return rec, nil
 	}
 
+	snap, snapErr := captureRunnerArtifactSnapshot(host, home, RunnerRecord{ID: id, Dir: dir}, needRunsvcCopy)
+	if snapErr != nil {
+		return m.failWithEvent(rec, snapErr, 1)
+	}
 	changes := make([]RunnerChange, 0, 14)
 	changes = append(changes, RunnerChange{Kind: "dir", Action: "adopt", Target: dir, Summary: "Adopted existing runner directory in place (no chown)"})
 
 	var stopped []legacyPlan
 	var removed []legacyPlan
 	serviceRemoved := false
-	newPlistWritten := false
-	descriptorWritten := false
 	bootstrapAttempted := false
 	restoreLegacy := func() {
 		if bootstrapAttempted {
-			_ = host.LaunchctlBootout(label, plistPath)
+			_, _ = bootoutLaunchAgentAndWait(host, label, plistPath, m.sleep)
 		}
-		if newPlistWritten {
-			_ = host.Remove(plistPath)
-		}
-		if descriptorWritten {
-			_ = host.Remove(descriptorPath)
-		}
+		snap.Restore(host)
 		if serviceRemoved {
 			_ = host.WriteFile(serviceMarkerPath, serviceMarkerRaw, 0o644)
 		}
@@ -975,7 +979,7 @@ func (m *RunnerManager) adoptOne(entry runnerHostEntry, opts AdoptOptions, dir s
 	}
 
 	for _, plan := range plans {
-		if err := host.LaunchctlBootout(plan.ref.Label, plan.ref.Path); err != nil {
+		if _, err := bootoutLaunchAgentAndWait(host, plan.ref.Label, plan.ref.Path, m.sleep); err != nil {
 			return abort(fmt.Errorf("stop legacy LaunchAgent %s: %w", plan.ref.Label, err))
 		}
 		stopped = append(stopped, plan)
@@ -1086,21 +1090,21 @@ func (m *RunnerManager) adoptOne(entry runnerHostEntry, opts AdoptOptions, dir s
 		ManualStopped:       opts.NoStart,
 		CreatedAt:           m.now().UTC().Format(time.RFC3339),
 	}
-	syncChanges, syncErr := syncRunnerConfigArtifacts(host, home, record, runnerSyncOptions{
+	syncChanges, syncErr := reconcileRunnerManagedState(host, home, &record, runnerManagedSyncOptions{
+		AquarunBin:          m.AquarunBin,
+		SkipIsolated:        true,
+		SkipHooks:           true,
 		RemoveEnvKeys:       opts.UnsetEnv,
+		RemoveExtraPaths:    cleanExtraPaths(opts.UnsetExtraPaths),
 		RecordDotEnvChange:  existingEnv != "" || len(persistedEnv) > 0 || len(opts.UnsetEnv) > 0 || !opts.NoIsolateDirs || !opts.NoJobHooks,
 		RecordDotPathChange: true,
+		WriteDescriptor:     true,
+		DescriptorSummary:   "Wrote thin runner descriptor (0600, adopted=true)",
 	})
+	changes = append(changes, syncChanges...)
 	if syncErr != nil {
 		return abort(syncErr)
 	}
-	newPlistWritten = true
-	changes = append(changes, syncChanges...)
-	if writeErr := WriteRunnerRecord(host, home, record); writeErr != nil {
-		return abort(fmt.Errorf("write runner descriptor: %w", writeErr))
-	}
-	descriptorWritten = true
-	changes = append(changes, RunnerChange{Kind: "descriptor", Action: "write", Target: descriptorPath, Summary: "Wrote thin runner descriptor (0600, adopted=true)"})
 
 	pendingAqua := false
 	switch {
@@ -1400,7 +1404,7 @@ func (m *RunnerManager) Detach(id string, opts DetachOptions) (RunnerReceipt, er
 
 	changes := make([]RunnerChange, 0, 8)
 	if status.Loaded || status.Running() || plistExists {
-		if err := loc.entry.host.LaunchctlBootout(label, plistPath); err != nil {
+		if _, err := bootoutLaunchAgentAndWait(loc.entry.host, label, plistPath, m.sleep); err != nil {
 			return m.failWithEvent(rec, err, 1)
 		}
 		changes = append(changes, RunnerChange{Kind: "launchd", Action: "stop", Target: label, Summary: "Booted out LaunchAgent"})

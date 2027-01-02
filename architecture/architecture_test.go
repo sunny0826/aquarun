@@ -490,6 +490,39 @@ func TestGovernanceRepositoryFileClassification(t *testing.T) {
 	}
 }
 
+func mustFuncContainLiteral(t *testing.T, root, rel, funcName string, literals ...string) {
+	t.Helper()
+	path := filepath.Join(root, filepath.FromSlash(rel))
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, path, nil, 0)
+	if err != nil {
+		t.Fatalf("parse %s: %v", rel, err)
+	}
+	var target *ast.FuncDecl
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if ok && fn.Name.Name == funcName && fn.Body != nil {
+			target = fn
+			break
+		}
+	}
+	if target == nil {
+		t.Fatalf("%s missing func %s", rel, funcName)
+	}
+	found := map[string]bool{}
+	ast.Inspect(target.Body, func(n ast.Node) bool {
+		if lit, ok := n.(*ast.BasicLit); ok {
+			found[lit.Value] = true
+		}
+		return true
+	})
+	for _, want := range literals {
+		if !found[want] {
+			t.Fatalf("%s func %s must contain literal %s", rel, funcName, want)
+		}
+	}
+}
+
 func TestGovernanceRuleRegistryCompleteness(t *testing.T) {
 	root := repoRoot(t)
 	gov := mustLoadGovernance(t, root)
@@ -497,6 +530,7 @@ func TestGovernanceRuleRegistryCompleteness(t *testing.T) {
 		t.Fatalf("governance validation failed: %v", err)
 	}
 	tests := map[string]bool{}
+	governedTests := map[string]bool{}
 	walkRepo(t, root, func(rel, path string, info os.FileInfo) {
 		if !strings.HasSuffix(path, "_test.go") {
 			return
@@ -511,18 +545,34 @@ func TestGovernanceRuleRegistryCompleteness(t *testing.T) {
 			if !ok || fn.Recv != nil {
 				continue
 			}
-			if strings.HasPrefix(fn.Name.Name, "Test") {
-				tests[fn.Name.Name] = true
+			name := fn.Name.Name
+			if strings.HasPrefix(name, "Test") {
+				tests[name] = true
+			}
+			if strings.HasPrefix(name, "TestGovernance") || strings.HasPrefix(name, "TestContract") || strings.HasPrefix(name, "TestShiftLeft") {
+				governedTests[name] = true
 			}
 		}
 	})
 	if len(gov.Rules) == 0 {
 		t.Fatal("governance rule registry is empty")
 	}
+	registered := map[string]bool{}
 	for _, rule := range gov.Rules {
 		if !tests[rule.EnforcedBy] {
 			t.Fatalf("rule %s (%s) references missing test %q", rule.ID, rule.Name, rule.EnforcedBy)
 		}
+		registered[rule.EnforcedBy] = true
+	}
+	var unregistered []string
+	for name := range governedTests {
+		if !registered[name] {
+			unregistered = append(unregistered, name)
+		}
+	}
+	sort.Strings(unregistered)
+	if len(unregistered) > 0 {
+		t.Fatalf("governance/contract/shift-left tests missing from architecture/governance.json: %s", strings.Join(unregistered, ", "))
 	}
 }
 
@@ -884,21 +934,42 @@ func TestTopologyBidirectionalVerification(t *testing.T) {
 	}
 	mustContainFile(t, root, "internal/aquarun/ghrunner_store.go", hostNode.LabelPrefix)
 	mustContainFile(t, root, "internal/aquarun/ghrunner_host.go", "RunnerModeHost", "RunnerModeOffscreen", "launchctl bootstrap gui/%d", "launchctl print gui/%d")
+	hostRequired := map[string]bool{
+		"ProcessType=Interactive": false,
+		"SuccessfulExit=false":    false,
+		"unified-config-sync":     false,
+		"persistent-hook-binary":  false,
+	}
 	for _, control := range links["runner_host_launchd"].SecurityControls {
+		hostRequired[control] = true
 		switch control {
 		case "ProcessType=Interactive":
 			mustContainFile(t, root, "internal/aquarun/ghrunner_plist.go", "ProcessType", "<string>Interactive</string>")
 		case "SuccessfulExit=false":
 			mustContainFile(t, root, "internal/aquarun/ghrunner_plist.go", "SuccessfulExit", "<false/>")
 		case "unified-config-sync":
-			mustContainFile(t, root, "internal/aquarun/ghrunner_sync.go", "syncRunnerConfigArtifacts", "InspectRunnerConfigDrift")
+			mustContainFile(t, root, "internal/aquarun/ghrunner_sync.go", "reconcileRunnerManagedState", "syncRunnerConfigArtifacts", "InspectRunnerConfigDrift")
 		case "persistent-hook-binary":
 			mustContainFile(t, root, "internal/aquarun/ghrunner_hooks.go", "IsEphemeralBinaryPath", "syncRunnerHookScripts", "InspectRunnerHookIssues")
 		default:
 			t.Fatalf("unmapped host launchd control %q", control)
 		}
 	}
+	for control, seen := range hostRequired {
+		if !seen {
+			t.Fatalf("runner_host_launchd missing required security control %q", control)
+		}
+	}
+	offRequired := map[string]bool{
+		"ProcessType=Interactive": false,
+		"SuccessfulExit=false":    false,
+		"isolated-_aquarun-dirs":  false,
+		"tmpdir_len<=48":          false,
+		"unified-config-sync":     false,
+		"persistent-hook-binary":  false,
+	}
 	for _, control := range links["runner_offscreen_launchd"].SecurityControls {
+		offRequired[control] = true
 		switch control {
 		case "ProcessType=Interactive":
 			mustContainFile(t, root, "internal/aquarun/ghrunner_plist.go", "ProcessType", "<string>Interactive</string>")
@@ -909,11 +980,16 @@ func TestTopologyBidirectionalVerification(t *testing.T) {
 		case "tmpdir_len<=48":
 			mustContainFile(t, root, "internal/aquarun/ghrunner_isolate.go", "MaxRunnerIsolatedTmpDirLen = 48", "RunnerSocketSafeTmpDir")
 		case "unified-config-sync":
-			mustContainFile(t, root, "internal/aquarun/ghrunner_sync.go", "syncRunnerConfigArtifacts", "InspectRunnerConfigDrift")
+			mustContainFile(t, root, "internal/aquarun/ghrunner_sync.go", "reconcileRunnerManagedState", "syncRunnerConfigArtifacts", "InspectRunnerConfigDrift")
 		case "persistent-hook-binary":
 			mustContainFile(t, root, "internal/aquarun/ghrunner_hooks.go", "IsEphemeralBinaryPath", "syncRunnerHookScripts", "InspectRunnerHookIssues")
 		default:
 			t.Fatalf("unmapped offscreen launchd control %q", control)
+		}
+	}
+	for control, seen := range offRequired {
+		if !seen {
+			t.Fatalf("runner_offscreen_launchd missing required security control %q", control)
 		}
 	}
 
@@ -922,7 +998,13 @@ func TestTopologyBidirectionalVerification(t *testing.T) {
 		t.Fatalf("unexpected runner_watchdog node: %+v", watchdogNode)
 	}
 	mustContainFile(t, root, "internal/aquarun/ghrunner_watchdog.go", watchdogNode.LabelPrefix, "<string>Aqua</string>", `"-i"`)
+	wdRequired := map[string]bool{
+		"LimitLoadToSessionType=Aqua": false,
+		"caffeinate-idle-only":        false,
+		"persistent-watchdog-binary":  false,
+	}
 	for _, control := range links["watchdog_host_launchd"].SecurityControls {
+		wdRequired[control] = true
 		switch control {
 		case "LimitLoadToSessionType=Aqua":
 			mustContainFile(t, root, "internal/aquarun/ghrunner_watchdog.go", "LimitLoadToSessionType", "<string>Aqua</string>")
@@ -933,6 +1015,11 @@ func TestTopologyBidirectionalVerification(t *testing.T) {
 			mustContainFile(t, root, "internal/aquarun/ghrunner_watchdog_lifecycle.go", "resolveWatchdogBinary")
 		default:
 			t.Fatalf("unmapped watchdog host control %q", control)
+		}
+	}
+	for control, seen := range wdRequired {
+		if !seen {
+			t.Fatalf("watchdog_host_launchd missing required security control %q", control)
 		}
 	}
 	wakeLink := links["watchdog_wake_signal_ipc"]
@@ -1075,17 +1162,19 @@ func TestTopologyBidirectionalVerification(t *testing.T) {
 	if descriptors.Perm != "0600" {
 		t.Fatalf("unexpected runner_descriptors perm %q", descriptors.Perm)
 	}
-	mustContainFile(t, root, "internal/aquarun/ghrunner_store.go", `".local"`, `"share"`, `"aquarun"`, `"runners.d"`, "0o600")
+	mustContainFile(t, root, "internal/aquarun/ghrunner_store.go", `".local"`, `"share"`, `"aquarun"`, `"runners.d"`)
+	mustFuncContainLiteral(t, root, "internal/aquarun/ghrunner_store.go", "WriteRunnerRecord", "0o700", "0o600")
 	audit := storage["runner_audit_events"]
 	if audit.RingLimit != 200 || !audit.RedactsSecrets || audit.Perm != "0600" {
 		t.Fatalf("unexpected runner_audit_events contract: %+v", audit)
 	}
 	storeText := mustRead(t, filepath.Join(root, "internal", "aquarun", "ghrunner_store.go"))
-	for _, needle := range []string{`"runner-events.jsonl"`, "[REDACTED]", "0o600"} {
+	for _, needle := range []string{`"runner-events.jsonl"`, "[REDACTED]"} {
 		if !strings.Contains(storeText, needle) {
 			t.Fatalf("ghrunner_store.go must contain %q", needle)
 		}
 	}
+	mustFuncContainLiteral(t, root, "internal/aquarun/ghrunner_store.go", "AppendRunnerEvent", "0o700", "0o600")
 	limitMatch := regexp.MustCompile(`RunnerEventLimit\s*=\s*(\d+)`).FindStringSubmatch(storeText)
 	if len(limitMatch) != 2 || limitMatch[1] != strconv.Itoa(audit.RingLimit) {
 		t.Fatalf("RunnerEventLimit must equal topology ring_limit %d, got %v", audit.RingLimit, limitMatch)
@@ -1094,7 +1183,8 @@ func TestTopologyBidirectionalVerification(t *testing.T) {
 	if isolated.Perm != "0700" || isolated.FallbackPath == "" {
 		t.Fatalf("unexpected runner_isolated_dirs contract: %+v", isolated)
 	}
-	mustContainFile(t, root, "internal/aquarun/ghrunner_isolate.go", `"_aquarun"`, `"tmp"`, `"cache"`, `".aq"`, "0o700", "MaxRunnerIsolatedTmpDirLen = 48")
+	mustContainFile(t, root, "internal/aquarun/ghrunner_isolate.go", `"_aquarun"`, `"tmp"`, `"cache"`, `".aq"`, "MaxRunnerIsolatedTmpDirLen = 48")
+	mustFuncContainLiteral(t, root, "internal/aquarun/ghrunner_isolate.go", "EnsureRunnerIsolatedDirsForHome", "0o700")
 	for _, key := range isolated.EnvKeys {
 		mustContainFile(t, root, "internal/aquarun/ghrunner_isolate.go", `"`+key+`"`)
 	}
@@ -1105,15 +1195,34 @@ func TestTopologyBidirectionalVerification(t *testing.T) {
 	if wdState.Perm != "0600" {
 		t.Fatalf("unexpected runner_watchdog_state perm %q", wdState.Perm)
 	}
-	mustContainFile(t, root, "internal/aquarun/ghrunner_watchdog.go", `"watchdog-state.json"`, "0o600")
+	mustContainFile(t, root, "internal/aquarun/ghrunner_watchdog.go", `"watchdog-state.json"`)
+	mustFuncContainLiteral(t, root, "internal/aquarun/ghrunner_watchdog.go", "WriteWatchdogState", "0o700", "0o600")
 	jobHooks := storage["runner_job_hooks"]
 	if jobHooks.Perm != "0700" {
 		t.Fatalf("unexpected runner_job_hooks perm %q", jobHooks.Perm)
 	}
-	mustContainFile(t, root, "internal/aquarun/ghrunner_hooks.go", `"hooks"`, "0o700")
+	mustContainFile(t, root, "internal/aquarun/ghrunner_hooks.go", `"hooks"`)
+	mustFuncContainLiteral(t, root, "internal/aquarun/ghrunner_hooks.go", "syncRunnerHookScripts", "0o700", "0o755")
 	for _, key := range jobHooks.EnvKeys {
 		mustContainFile(t, root, "internal/aquarun/ghrunner_hooks.go", `"`+key+`"`)
 	}
+	runnerStaged := storage["runner_staged_binary"]
+	if runnerStaged.Perm != "0755" || runnerStaged.DirPerm != "0700" || runnerStaged.Format != "binary" {
+		t.Fatalf("unexpected runner_staged_binary contract: %+v", runnerStaged)
+	}
+	mustFuncContainLiteral(t, root, "internal/aquarun/ghrunner_hooks.go", "RunnerStagedBinaryPath", `"bin"`, `"aquarun"`)
+	mustFuncContainLiteral(t, root, "internal/aquarun/ghrunner_hooks.go", "stageBinaryToHost", "0o700", "0o755")
+	wdStaged := storage["watchdog_staged_binary"]
+	if wdStaged.Perm != "0755" || wdStaged.DirPerm != "0700" || wdStaged.Format != "binary" {
+		t.Fatalf("unexpected watchdog_staged_binary contract: %+v", wdStaged)
+	}
+	mustFuncContainLiteral(t, root, "internal/aquarun/ghrunner_hooks.go", "WatchdogStagedBinaryPath", `".local"`, `"share"`, `"aquarun"`, `"bin"`, `"aquarun"`)
+	backupPlists := storage["runner_backup_plists"]
+	if backupPlists.Perm != "0600" || backupPlists.DirPerm != "0700" || backupPlists.Format != "plist" {
+		t.Fatalf("unexpected runner_backup_plists contract: %+v", backupPlists)
+	}
+	mustFuncContainLiteral(t, root, "internal/aquarun/ghrunner_store.go", "RunnerBackupPlistsDir", `".local"`, `"share"`, `"aquarun"`, `"backup-plists"`)
+	mustFuncContainLiteral(t, root, "internal/aquarun/ghrunner_adopt.go", "adoptOne", "0o700", "0o600")
 
 	mustContainFile(t, root, "install.sh", "--proto '=https' --tlsv1.2", "shasum -a 256")
 	mustContainFile(t, root, "internal/aquarun/auto.go", "DefaultUnavailableExitCode = 75", "GITHUB_OUTPUT", "mode=%s", `"unavailable-exit"`, `"fallback-foreground"`, `"preserve-path"`, `"sync-back"`, `"extra-path"`, `"stage-asset"`, `"timeout"`)

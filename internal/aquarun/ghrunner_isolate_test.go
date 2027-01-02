@@ -76,24 +76,6 @@ func TestEnsureRunnerIsolatedDirs(t *testing.T) {
 	}
 }
 
-func TestAdoptIsolatedEnvAdditions(t *testing.T) {
-	dir := "/Users/xd/runner"
-	existing := "EXISTING=keep\nTMPDIR=/custom/tmp\n# comment\n"
-	got := AdoptIsolatedEnvAdditions(existing, map[string]string{"NEW_VAR": "1"}, dir, false)
-	if got["EXISTING"] != "" || got["NEW_VAR"] != "1" {
-		t.Fatalf("unexpected user additions: %+v", got)
-	}
-	if _, ok := got["TMPDIR"]; ok {
-		t.Fatalf("existing non-empty TMPDIR must not be overridden: %+v", got)
-	}
-	if got["RUNNER_TEMP"] != RunnerIsolatedTmpDir(dir) || got["XDG_CACHE_HOME"] != RunnerIsolatedCacheDir(dir) {
-		t.Fatalf("missing isolation additions: %+v", got)
-	}
-	if off := AdoptIsolatedEnvAdditions(existing, nil, dir, true); len(off) != 0 {
-		t.Fatalf("disabled additions=%+v", off)
-	}
-}
-
 func TestAddRunnerIsolationDefaultAndOptOut(t *testing.T) {
 	home := "/Users/e2e"
 	tarBytes := makeRunnerTarGz(t)

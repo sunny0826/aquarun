@@ -405,4 +405,163 @@ func TestRunnerStopWaitsForAsyncBootoutExit(t *testing.T) {
 	if sleeps != 2 || host.printsAfter != 4 {
 		t.Fatalf("expected 2 sleeps and 4 post-bootout prints (3 polls + 1 inspect), got sleeps=%d prints=%d", sleeps, host.printsAfter)
 	}
+
+	baseSlow := newFakeHost(RunnerModeHost, "e2e", 501, home)
+	seedFakeRunner(t, baseSlow, home, RunnerRecord{ID: "slow", Dir: RunnerInstallDir(home, "slow"), Mode: RunnerModeHost}, seedRunnerOptions{
+		createDir: true, createPlist: true, launchd: &running,
+		dotRunner: dotRunnerFixture("mac-slow", upTestURL),
+	})
+	slowHost := &delayedStopHost{fakeRunnerHost: baseSlow, delayPolls: 20}
+	slowMgr := &RunnerManager{
+		ConfigPath:  filepath.Join(t.TempDir(), "missing.json"),
+		Config:      DefaultConfig(),
+		Actor:       "tester",
+		EventsPath:  filepath.Join(t.TempDir(), "events.jsonl"),
+		CacheDir:    filepath.Join(t.TempDir(), "cache"),
+		HostFactory: func(mode string) (RunnerHost, error) { return slowHost, nil },
+	}
+	var waited time.Duration
+	slowMgr.Sleep = func(d time.Duration) { waited += d }
+	slowRec, slowErr := slowMgr.Stop("slow", false, 0, false, false)
+	if slowErr != nil || !slowRec.OK || slowRec.Status != RunnerStateStopped {
+		t.Fatalf("expected stop to wait 4s for slow async bootout exit: err=%v rec=%+v waited=%v", slowErr, slowRec, waited)
+	}
+	if waited != 4*time.Second {
+		t.Fatalf("expected 4s wait window across 20 polls, got %v", waited)
+	}
+}
+
+func TestRunnerAddAndAdoptCLIValidationAndForwarding(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "missing.json")
+	addOpts, _, err := parseRunnerAddArgs([]string{"--url", upTestURL, "--env", "FOO=1", "--unset-env", "HTTP_PROXY", "--unset-extra-path", "/opt/old"}, cfgPath)
+	if err != nil {
+		t.Fatalf("parseRunnerAddArgs failed: %v", err)
+	}
+	if len(addOpts.UnsetEnv) != 1 || addOpts.UnsetEnv[0] != "HTTP_PROXY" || addOpts.Env["FOO"] != "1" {
+		t.Fatalf("unexpected parsed add options: %+v", addOpts)
+	}
+	for _, bad := range [][]string{
+		{"--url", upTestURL, "--extra-path", "/opt/dup", "--unset-extra-path", "/opt/dup"},
+		{"--url", upTestURL, "--env", "BAD-KEY=1"},
+		{"--url", upTestURL, "--env", "DUP=1", "--unset-env", "DUP"},
+	} {
+		if _, _, err := parseRunnerAddArgs(bad, cfgPath); err == nil {
+			t.Fatalf("expected parseRunnerAddArgs error for %v", bad)
+		}
+	}
+	addRC, addOut := contractCaptureOutput(t, func() int {
+		return runRunnerAdd([]string{"--config", cfgPath, "--mode", "host", "--unset-extra-path", "/opt/old", "--json", "--dry-run"})
+	})
+	if addRC != 2 || !strings.Contains(addOut, `"action": "add"`) {
+		t.Fatalf("runRunnerAdd with --unset-extra-path --json must preserve JSON error receipt: rc=%d out=%q", addRC, addOut)
+	}
+
+	adoptOpts, scan, _, err := parseRunnerAdoptArgs([]string{
+		"--id", "legacy-one",
+		"--env", "FOO=1",
+		"--unset-env", "OLD_KEY",
+		"--extra-path", "/opt/new",
+		"--unset-extra-path", "/opt/old",
+		"/Users/xd/runner",
+	}, cfgPath)
+	if err != nil || scan {
+		t.Fatalf("parseRunnerAdoptArgs failed: scan=%t err=%v", scan, err)
+	}
+	if len(adoptOpts.UnsetEnv) != 1 || adoptOpts.UnsetEnv[0] != "OLD_KEY" || len(adoptOpts.UnsetExtraPaths) != 1 || adoptOpts.UnsetExtraPaths[0] != "/opt/old" {
+		t.Fatalf("unexpected parsed adopt options: %+v", adoptOpts)
+	}
+	for _, bad := range [][]string{
+		{"--env", "BAD-KEY=1", "/Users/xd/runner"},
+		{"--env", "DUP=1", "--unset-env", "DUP", "/Users/xd/runner"},
+		{"--extra-path", "/opt/dup", "--unset-extra-path", "/opt/dup", "/Users/xd/runner"},
+	} {
+		if _, _, _, err := parseRunnerAdoptArgs(bad, cfgPath); err == nil {
+			t.Fatalf("expected parseRunnerAdoptArgs error for %v", bad)
+		}
+	}
+
+	home := "/Users/xd"
+	host := newFakeHost(RunnerModeHost, "xd", 501, home)
+	mgr, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeHost: host}, nil)
+	mgr.FlagMode = RunnerModeHost
+	if rec, err := mgr.Add(AddOptions{URL: upTestURL, Env: map[string]string{"BAD-KEY": "1"}}); err == nil || rec.ExitCode != 2 {
+		t.Fatalf("Add must reject invalid env key with exit 2: err=%v rec=%+v", err, rec)
+	}
+	if rec, err := mgr.Add(AddOptions{URL: upTestURL, Env: map[string]string{"DUP": "1"}, UnsetEnv: []string{"DUP"}}); err == nil || rec.ExitCode != 2 {
+		t.Fatalf("Add must reject conflicting env/unset-env with exit 2: err=%v rec=%+v", err, rec)
+	}
+
+	legacyDir := filepath.Join(home, "legacy-unset-path")
+	seedLegacyRunner(t, host, home, legacySeedOptions{
+		Dir: legacyDir, AgentName: "legacy-unset", GitHubURL: upTestURL, RunsvcInBin: true,
+	})
+	host.files[filepath.Join(legacyDir, ".path")] = []byte("/opt/stale:/usr/bin:/bin\n")
+	if rec, err := mgr.Adopt(AdoptOptions{Dir: legacyDir, Env: map[string]string{"BAD-KEY": "1"}}); err == nil || rec.ExitCode != 2 {
+		t.Fatalf("Adopt must reject invalid env key with exit 2: err=%v rec=%+v", err, rec)
+	}
+	upRec, err := mgr.Up(UpOptions{
+		URL:             upTestURL,
+		ID:              "legacy-unset",
+		UnsetExtraPaths: []string{"/opt/stale"},
+		WaitOnlineSec:   0,
+	})
+	if err != nil || !upRec.OK || upRec.Runner == nil || !upRec.Runner.Adopted {
+		t.Fatalf("Up adopting legacy runner with --unset-extra-path failed: err=%v rec=%+v", err, upRec)
+	}
+	if gotPath := string(host.files[filepath.Join(legacyDir, ".path")]); strings.Contains(gotPath, "/opt/stale") {
+		t.Fatalf("Up adopt must strip --unset-extra-path from .path: %q", gotPath)
+	}
+}
+
+func TestRunnerAllFlagRejectsExplicitIDAndLocateFailureFailsClosed(t *testing.T) {
+	if _, err := resolveRunnerIDWithAll([]string{"alpha"}, "", true); err == nil {
+		t.Fatal("expected error combining --all with positional id")
+	}
+	if _, err := resolveRunnerIDWithAll(nil, "alpha", true); err == nil {
+		t.Fatal("expected error combining --all with --id")
+	}
+	home := "/Users/xd"
+	host := newFakeHost(RunnerModeHost, "xd", 501, home)
+	mgr, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeHost: host}, nil)
+	mgr.FlagMode = RunnerModeHost
+	if rec, err := mgr.Start("alpha", true, false); err == nil || rec.ExitCode != 2 {
+		t.Fatalf("Start must reject id+--all with exit 2: err=%v rec=%+v", err, rec)
+	}
+	if rec, err := mgr.Stop("alpha", true, 0, false, false); err == nil || rec.ExitCode != 2 {
+		t.Fatalf("Stop must reject id+--all with exit 2: err=%v rec=%+v", err, rec)
+	}
+	if rec, err := mgr.Restart("alpha", true, 0, false, false); err == nil || rec.ExitCode != 2 {
+		t.Fatalf("Restart must reject id+--all with exit 2: err=%v rec=%+v", err, rec)
+	}
+	if rec, err := mgr.Update(UpdateOptions{ID: "alpha", All: true}); err == nil || rec.ExitCode != 2 {
+		t.Fatalf("Update must reject id+--all with exit 2: err=%v rec=%+v", err, rec)
+	}
+
+	dir := RunnerInstallDir(home, "alpha")
+	seedFakeRunner(t, host, home, RunnerRecord{ID: "alpha", Dir: dir, Mode: RunnerModeHost, NoJobHooks: true}, seedRunnerOptions{
+		createDir:   true,
+		createPlist: true,
+		dotRunner:   dotRunnerFixture("alpha", upTestURL),
+		launchd:     &LaunchdStatus{Loaded: true, PID: 1234, State: "running"},
+	})
+	calls := 0
+	mgr.HostFactory = func(mode string) (RunnerHost, error) {
+		if mode != RunnerModeHost {
+			return nil, errors.New("unavailable")
+		}
+		calls++
+		if calls >= 4 {
+			return nil, errors.New("transient host failure")
+		}
+		return host, nil
+	}
+	upRec, upErr := mgr.Up(UpOptions{
+		URL:           upTestURL,
+		ID:            "alpha",
+		Env:           map[string]string{"NEW_KEY": "1"},
+		WaitOnlineSec: 0,
+	})
+	if upErr == nil || upRec.OK {
+		t.Fatalf("Up must fail closed when locateRunnerOn fails during config reconcile: err=%v rec=%+v", upErr, upRec)
+	}
 }

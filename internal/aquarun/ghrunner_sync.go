@@ -13,7 +13,184 @@ type runnerSyncOptions struct {
 	RemoveExtraPaths    []string
 	RecordDotEnvChange  bool
 	RecordDotPathChange bool
-	EnvOverride         map[string]string
+}
+
+type runnerManagedSyncOptions struct {
+	AquarunBin                 string
+	MigrateLegacyPassthrough   bool
+	ExplicitlyUnsetEnv         []string
+	RemoveEnvKeys              []string
+	RemoveExtraPaths           []string
+	RecordIsolatedDirChange    bool
+	RecordDotEnvChange         bool
+	RecordDotPathChange        bool
+	WriteDescriptor            bool
+	WriteDescriptorBeforeFiles bool
+	DescriptorSummary          string
+	SkipIsolated               bool
+	SkipHooks                  bool
+}
+
+type optionalRunnerFileSnapshot struct {
+	path    string
+	raw     []byte
+	existed bool
+	perm    os.FileMode
+}
+
+type runnerArtifactSnapshot struct {
+	files []optionalRunnerFileSnapshot
+}
+
+func captureOptionalRunnerFile(host RunnerHost, path string, defaultPerm os.FileMode) (optionalRunnerFileSnapshot, error) {
+	exists, isDir, statErr := host.PathExists(path)
+	if statErr != nil {
+		return optionalRunnerFileSnapshot{}, fmt.Errorf("stat %s: %w", path, statErr)
+	}
+	if !exists {
+		return optionalRunnerFileSnapshot{path: path, perm: defaultPerm}, nil
+	}
+	if isDir {
+		return optionalRunnerFileSnapshot{}, fmt.Errorf("%s is a directory", path)
+	}
+	raw, readErr := host.ReadFile(path)
+	if readErr != nil {
+		return optionalRunnerFileSnapshot{}, fmt.Errorf("read %s: %w", path, readErr)
+	}
+	perm := defaultPerm
+	if modeHost, ok := host.(runnerFileModeHost); ok {
+		if actual, known := modeHost.FilePerm(path); known && actual != 0 {
+			perm = actual
+		}
+	}
+	return optionalRunnerFileSnapshot{
+		path:    path,
+		raw:     append([]byte(nil), raw...),
+		existed: true,
+		perm:    perm,
+	}, nil
+}
+
+func captureRunnerArtifactSnapshot(host RunnerHost, home string, rec RunnerRecord, includeRunsvc bool) (runnerArtifactSnapshot, error) {
+	targets := []struct {
+		path string
+		perm os.FileMode
+	}{
+		{path: RunnerDescriptorPath(home, rec.ID), perm: 0o600},
+		{path: filepath.Join(rec.Dir, ".path"), perm: 0o644},
+		{path: filepath.Join(rec.Dir, ".env"), perm: 0o600},
+		{path: RunnerPlistPath(home, rec.ID), perm: 0o644},
+		{path: RunnerStartHookScriptPath(rec.Dir), perm: 0o755},
+		{path: RunnerCompleteHookScriptPath(rec.Dir), perm: 0o755},
+		{path: RunnerStagedBinaryPath(rec.Dir), perm: 0o755},
+	}
+	if includeRunsvc {
+		targets = append(targets, struct {
+			path string
+			perm os.FileMode
+		}{path: filepath.Join(rec.Dir, "runsvc.sh"), perm: 0o755})
+	}
+	files := make([]optionalRunnerFileSnapshot, 0, len(targets))
+	for _, target := range targets {
+		snap, err := captureOptionalRunnerFile(host, target.path, target.perm)
+		if err != nil {
+			return runnerArtifactSnapshot{}, err
+		}
+		files = append(files, snap)
+	}
+	return runnerArtifactSnapshot{files: files}, nil
+}
+
+func (s runnerArtifactSnapshot) Restore(host RunnerHost) {
+	for i := len(s.files) - 1; i >= 0; i-- {
+		f := s.files[i]
+		if f.existed {
+			_ = host.WriteFile(f.path, f.raw, f.perm)
+		} else {
+			_ = host.Remove(f.path)
+		}
+	}
+}
+
+func reconcileRunnerManagedState(host RunnerHost, home string, rec *RunnerRecord, opts runnerManagedSyncOptions) ([]RunnerChange, error) {
+	if rec == nil {
+		return nil, fmt.Errorf("runner record must not be nil")
+	}
+	changes := make([]RunnerChange, 0, 8)
+	sessionType := normalizeRunnerSessionTypeValue(rec.SessionType)
+	minFreeGB := NormalizeHookMinFreeDiskGB(rec.MinFreeDiskGB)
+
+	if !opts.SkipIsolated && !rec.NoIsolateDirs {
+		if err := EnsureRunnerIsolatedDirsForHome(host, home, rec.Dir); err != nil {
+			return changes, fmt.Errorf("create isolated runner directories: %w", err)
+		}
+		if opts.RecordIsolatedDirChange {
+			changes = append(changes, RunnerChange{Kind: "dir", Action: "create", Target: RunnerIsolatedRootDir(rec.Dir), Summary: "Ensured isolated tmp/cache directories (0700)"})
+		}
+	}
+	if !opts.SkipHooks {
+		if rec.NoJobHooks {
+			startExists, _, _ := host.PathExists(RunnerStartHookScriptPath(rec.Dir))
+			completeExists, _, _ := host.PathExists(RunnerCompleteHookScriptPath(rec.Dir))
+			if startExists || completeExists {
+				RemoveRunnerHookScripts(host, rec.Dir)
+				changes = append(changes, RunnerChange{Kind: "hook", Action: "delete", Target: RunnerHooksDir(rec.Dir), Summary: "Disabled Pre/Post-Job hygiene hooks"})
+			}
+		} else {
+			hookChanges, hookErr := syncRunnerHookScripts(host, rec.Dir, opts.AquarunBin, rec.ID, sessionType, minFreeGB)
+			if hookErr != nil {
+				return changes, fmt.Errorf("sync runner hook scripts: %w", hookErr)
+			}
+			changes = append(changes, hookChanges...)
+		}
+	}
+
+	migratedProxy := false
+	if opts.MigrateLegacyPassthrough {
+		var migrateErr error
+		migratedProxy, migrateErr = migrateLegacyPlistPassthroughEnv(host, home, rec, opts.ExplicitlyUnsetEnv)
+		if migrateErr != nil {
+			return changes, migrateErr
+		}
+	}
+
+	writeDescriptor := opts.WriteDescriptor || migratedProxy
+	descriptorSummary := strings.TrimSpace(opts.DescriptorSummary)
+	if descriptorSummary == "" {
+		if migratedProxy && !opts.WriteDescriptor {
+			descriptorSummary = "Migrated legacy plist passthrough env into runner descriptor"
+		} else {
+			descriptorSummary = fmt.Sprintf("Updated runner descriptor (session=%s, qos=%s, job_hooks=%t)", sessionType, normalizeRunnerQoSValue(rec.QoS), !rec.NoJobHooks)
+		}
+	}
+	descriptorPath := RunnerDescriptorPath(home, rec.ID)
+
+	if writeDescriptor && opts.WriteDescriptorBeforeFiles {
+		if err := WriteRunnerRecord(host, home, *rec); err != nil {
+			return changes, fmt.Errorf("write runner descriptor: %w", err)
+		}
+		changes = append(changes, RunnerChange{Kind: "descriptor", Action: "write", Target: descriptorPath, Summary: descriptorSummary})
+	}
+
+	syncChanges, syncErr := syncRunnerConfigArtifacts(host, home, *rec, runnerSyncOptions{
+		RemoveEnvKeys:       opts.RemoveEnvKeys,
+		RemoveExtraPaths:    opts.RemoveExtraPaths,
+		RecordDotEnvChange:  opts.RecordDotEnvChange,
+		RecordDotPathChange: opts.RecordDotPathChange,
+	})
+	changes = append(changes, syncChanges...)
+	if syncErr != nil {
+		return changes, syncErr
+	}
+
+	if writeDescriptor && !opts.WriteDescriptorBeforeFiles {
+		if err := WriteRunnerRecord(host, home, *rec); err != nil {
+			return changes, fmt.Errorf("write runner descriptor: %w", err)
+		}
+		changes = append(changes, RunnerChange{Kind: "descriptor", Action: "write", Target: descriptorPath, Summary: descriptorSummary})
+	}
+
+	return changes, nil
 }
 
 func readOptionalRunnerFile(host RunnerHost, path string) (string, bool, error) {
@@ -192,20 +369,14 @@ func runnerEffectiveEnv(home string, rec RunnerRecord) map[string]string {
 }
 
 func syncRunnerConfigArtifacts(host RunnerHost, home string, rec RunnerRecord, opts runnerSyncOptions) ([]RunnerChange, error) {
-	label := strings.TrimSpace(rec.Label)
-	if label == "" {
-		label = RunnerLabelForID(rec.ID)
-	}
+	label := rec.EffectiveLabel()
 	sessionType := normalizeRunnerSessionTypeValue(rec.SessionType)
 	qos := normalizeRunnerQoSValue(rec.QoS)
 	plistPath := RunnerPlistPath(home, rec.ID)
 	envPath := filepath.Join(rec.Dir, ".env")
 	dotPathFile := filepath.Join(rec.Dir, ".path")
 
-	effectiveEnv := opts.EnvOverride
-	if effectiveEnv == nil {
-		effectiveEnv = runnerEffectiveEnv(home, rec)
-	}
+	effectiveEnv := runnerEffectiveEnv(home, rec)
 
 	removeSet := map[string]bool{}
 	for _, k := range opts.RemoveEnvKeys {
@@ -318,6 +489,49 @@ func sortedEnvKeys(m map[string]string) []string {
 	return keys
 }
 
+func pathListContains(raw, home, target string) bool {
+	want := filepath.Clean(strings.TrimSpace(target))
+	if want == "" || want == "." {
+		return false
+	}
+	cleaned := strings.TrimPrefix(raw, "\ufeff")
+	cleaned = strings.ReplaceAll(cleaned, "\r", "")
+	for _, line := range strings.Split(cleaned, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		for _, entry := range filepath.SplitList(line) {
+			e := strings.TrimSpace(entry)
+			if e == "" {
+				continue
+			}
+			if filepath.Clean(e) == want {
+				return true
+			}
+			if home != "" {
+				if expanded := expandTargetHome(e, home); expanded != "" && filepath.Clean(expanded) == want {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func parseStartHookMinFreeDiskGB(raw []byte) (int, bool) {
+	fields := strings.Fields(string(raw))
+	for i := 0; i+1 < len(fields); i++ {
+		if fields[i] == "--min-free-disk-gb" {
+			var n int
+			if _, err := fmt.Sscanf(strings.Trim(fields[i+1], `'"`), "%d", &n); err == nil {
+				return n, true
+			}
+		}
+	}
+	return 0, false
+}
+
 func InspectRunnerConfigDrift(host RunnerHost, home string, rec RunnerRecord) []string {
 	if host == nil || strings.TrimSpace(rec.ID) == "" || strings.TrimSpace(rec.Dir) == "" {
 		return nil
@@ -330,22 +544,26 @@ func InspectRunnerConfigDrift(host RunnerHost, home string, rec RunnerRecord) []
 	plistPath := RunnerPlistPath(home, rec.ID)
 	plistEnv := map[string]string{}
 	plistParsed := false
-	if rawPlist, err := host.ReadFile(plistPath); err == nil {
-		if parsed, parseErr := parsePlistXML(rawPlist); parseErr == nil {
-			if dict, ok := parsed.(map[string]any); ok {
-				plistParsed = true
-				wantSession := normalizeRunnerSessionTypeValue(rec.SessionType)
-				if gotSession, _ := dict["LimitLoadToSessionType"].(string); gotSession != "" && gotSession != wantSession {
-					addDrift(fmt.Sprintf("plist session_type=%s differs from descriptor=%s", gotSession, wantSession))
-				}
-				if !plistQoSMatches(dict, rec.QoS) {
-					addDrift(fmt.Sprintf("plist QoS differs from descriptor=%s", normalizeRunnerQoSValue(rec.QoS)))
-				}
-				if rawEnv, ok := dict["EnvironmentVariables"].(map[string]any); ok {
-					for k, v := range rawEnv {
-						if s, ok := v.(string); ok {
-							plistEnv[k] = s
-						}
+	if rawPlist, exists, readErr := readOptionalRunnerFile(host, plistPath); readErr != nil {
+		addDrift(fmt.Sprintf("plist unreadable: %s", firstLine(readErr.Error())))
+	} else if exists {
+		if parsed, parseErr := parsePlistXML([]byte(rawPlist)); parseErr != nil {
+			addDrift(fmt.Sprintf("plist XML malformed: %s", firstLine(parseErr.Error())))
+		} else if dict, ok := parsed.(map[string]any); !ok {
+			addDrift("plist XML root is not a dictionary")
+		} else {
+			plistParsed = true
+			wantSession := normalizeRunnerSessionTypeValue(rec.SessionType)
+			if gotSession, _ := dict["LimitLoadToSessionType"].(string); gotSession != "" && gotSession != wantSession {
+				addDrift(fmt.Sprintf("plist session_type=%s differs from descriptor=%s", gotSession, wantSession))
+			}
+			if !plistQoSMatches(dict, rec.QoS) {
+				addDrift(fmt.Sprintf("plist QoS differs from descriptor=%s", normalizeRunnerQoSValue(rec.QoS)))
+			}
+			if rawEnv, ok := dict["EnvironmentVariables"].(map[string]any); ok {
+				for k, v := range rawEnv {
+					if s, ok := v.(string); ok {
+						plistEnv[k] = s
 					}
 				}
 			}
@@ -355,9 +573,11 @@ func InspectRunnerConfigDrift(host RunnerHost, home string, rec RunnerRecord) []
 	envPath := filepath.Join(rec.Dir, ".env")
 	dotEnv := map[string]string{}
 	dotEnvExists := false
-	if rawEnv, err := host.ReadFile(envPath); err == nil {
+	if rawEnv, exists, readErr := readOptionalRunnerFile(host, envPath); readErr != nil {
+		addDrift(fmt.Sprintf(".env unreadable: %s", firstLine(readErr.Error())))
+	} else if exists {
 		dotEnvExists = true
-		dotEnv = ParseDotEnv(string(rawEnv))
+		dotEnv = ParseDotEnv(rawEnv)
 	}
 
 	recKeys := sortedEnvKeys(rec.Env)
@@ -414,11 +634,50 @@ func InspectRunnerConfigDrift(host RunnerHost, home string, rec RunnerRecord) []
 		}
 	}
 
+	if rec.NoJobHooks {
+		for _, key := range []string{EnvHookJobStarted, EnvHookJobCompleted} {
+			if dotEnvExists {
+				if v := strings.TrimSpace(dotEnv[key]); v != "" {
+					addDrift(fmt.Sprintf(".env still defines %s while job hooks are disabled", key))
+				}
+			}
+			if plistParsed {
+				if v := strings.TrimSpace(plistEnv[key]); v != "" {
+					addDrift(fmt.Sprintf("plist still defines %s while job hooks are disabled", key))
+				}
+			}
+		}
+	} else {
+		startPath := RunnerStartHookScriptPath(rec.Dir)
+		if rawHook, err := host.ReadFile(startPath); err == nil {
+			if gotGB, ok := parseStartHookMinFreeDiskGB(rawHook); ok {
+				wantGB := NormalizeHookMinFreeDiskGB(rec.MinFreeDiskGB)
+				if gotGB != wantGB {
+					addDrift(fmt.Sprintf("hook job-started.sh min_free_disk_gb=%d differs from descriptor=%d", gotGB, wantGB))
+				}
+			}
+		}
+	}
+
+	if len(rec.ExtraPaths) > 0 {
+		dotPathRaw, dotPathExists, dotPathErr := readOptionalRunnerFile(host, filepath.Join(rec.Dir, ".path"))
+		if dotPathErr != nil {
+			addDrift(fmt.Sprintf(".path unreadable: %s", firstLine(dotPathErr.Error())))
+		} else if dotPathExists {
+			for _, ep := range rec.ExtraPaths {
+				expanded := expandTargetHome(ep, home)
+				if expanded != "" && !pathListContains(dotPathRaw, home, expanded) {
+					addDrift(fmt.Sprintf(".path missing extra_path %s", expanded))
+				}
+			}
+		}
+	}
+
 	if plistParsed {
 		if pathVal := plistEnv["PATH"]; pathVal != "" && len(rec.ExtraPaths) > 0 {
 			for _, ep := range rec.ExtraPaths {
 				expanded := expandTargetHome(ep, home)
-				if expanded != "" && !strings.Contains(pathVal, expanded) {
+				if expanded != "" && !pathListContains(pathVal, home, expanded) {
 					addDrift(fmt.Sprintf("plist PATH missing extra_path %s", expanded))
 				}
 			}

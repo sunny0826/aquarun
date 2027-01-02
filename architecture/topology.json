@@ -511,6 +511,30 @@
         "ACTIONS_RUNNER_HOOK_JOB_COMPLETED"
       ],
       "format": "directory"
+    },
+    {
+      "id": "runner_staged_binary",
+      "zone": "offscreen_aqua",
+      "path": "<runner_dir>/_aquarun/bin/aquarun",
+      "perm": "0755",
+      "dir_perm": "0700",
+      "format": "binary"
+    },
+    {
+      "id": "watchdog_staged_binary",
+      "zone": "host_desktop",
+      "path": "~/.local/share/aquarun/bin/aquarun",
+      "perm": "0755",
+      "dir_perm": "0700",
+      "format": "binary"
+    },
+    {
+      "id": "runner_backup_plists",
+      "zone": "offscreen_aqua",
+      "path": "<target_home>/.local/share/aquarun/backup-plists",
+      "perm": "0600",
+      "dir_perm": "0700",
+      "format": "plist"
     }
   ],
   "allowed_external_hosts": [

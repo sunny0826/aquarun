@@ -118,36 +118,6 @@ func BuildRunnerIsolatedEnvForHome(home, runnerDir string, userEnv map[string]st
 	return out
 }
 
-func AdoptIsolatedEnvAdditions(existingEnv string, userEnv map[string]string, runnerDir string, disabled bool) map[string]string {
-	return AdoptIsolatedEnvAdditionsForHome("", existingEnv, userEnv, runnerDir, disabled)
-}
-
-func AdoptIsolatedEnvAdditionsForHome(home, existingEnv string, userEnv map[string]string, runnerDir string, disabled bool) map[string]string {
-	out := make(map[string]string, len(userEnv)+3)
-	existingKeys := map[string]bool{}
-	for k, v := range ParseDotEnv(existingEnv) {
-		if strings.TrimSpace(v) != "" {
-			existingKeys[k] = true
-		}
-	}
-	for k, v := range userEnv {
-		out[k] = v
-	}
-	if disabled || strings.TrimSpace(runnerDir) == "" {
-		return out
-	}
-	for k, v := range BuildRunnerIsolatedEnvForHome(home, runnerDir, nil, false) {
-		if existingKeys[k] {
-			continue
-		}
-		if _, set := out[k]; set {
-			continue
-		}
-		out[k] = v
-	}
-	return out
-}
-
 func RunnerIsolatedEnvKeys() []string {
 	return []string{"TMPDIR", "RUNNER_TEMP", "XDG_CACHE_HOME"}
 }

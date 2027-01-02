@@ -246,6 +246,36 @@
       "id": "CTR-021",
       "name": "runner_hook_binary_integrity_no_ephemeral_paths_and_shiftleft_doctor",
       "enforced_by": "TestShiftLeftRunnerHookBinaryIntegrity"
+    },
+    {
+      "id": "CTR-022",
+      "name": "watchdog_batch_shell_framing_isolation",
+      "enforced_by": "TestShiftLeftWatchdogBatchShellFramingIsolation"
+    },
+    {
+      "id": "CTR-023",
+      "name": "launchd_slow_drain_confirms_real_bootstrap",
+      "enforced_by": "TestShiftLeftLaunchdSlowDrainMustConfirmRealBootstrap"
+    },
+    {
+      "id": "CTR-024",
+      "name": "up_partial_failure_preserves_audit_changes",
+      "enforced_by": "TestShiftLeftUpPartialFailurePreservesAuditChanges"
+    },
+    {
+      "id": "CTR-025",
+      "name": "connect_applies_screensaver_hygiene_when_already_unlocked",
+      "enforced_by": "TestShiftLeftConnectAppliesScreensaverHygieneWhenAlreadyUnlocked"
+    },
+    {
+      "id": "CTR-026",
+      "name": "stop_fails_closed_when_descriptor_write_denied",
+      "enforced_by": "TestShiftLeftStopFailsClosedWhenDescriptorWriteDenied"
+    },
+    {
+      "id": "CTR-027",
+      "name": "watchdog_batch_engine_integration",
+      "enforced_by": "TestShiftLeftWatchdogBatchEngineIntegration"
     }
   ]
 }

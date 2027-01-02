@@ -231,7 +231,7 @@ func (m *RunnerManager) syncWatchdogLaunchAgent(host RunnerHost, home string, sp
 	wasLoaded := existingStatus.Loaded || existingStatus.Running()
 	shouldStart := wasLoaded || startIfStopped
 	if wasLoaded {
-		if err := bootoutLaunchAgentAndWait(host, WatchdogLabel, plistPath, m.sleep); err != nil {
+		if _, err := bootoutLaunchAgentAndWait(host, WatchdogLabel, plistPath, m.sleep); err != nil {
 			return false, changes, fmt.Errorf("bootstrap watchdog LaunchAgent: %w", err)
 		}
 	}
@@ -275,15 +275,50 @@ func (m *RunnerManager) repairWatchdogPlistBinary(host RunnerHost, home string, 
 	spec, parsedOK := watchdogSpecFromExistingPlist(existingBytes, home, ws)
 	if !parsedOK {
 		wdOpts := watchdogOptionsFromExisting(host, home, ws, true, true)
-		rec, err := m.WatchdogStart(wdOpts)
-		return err == nil && rec.OK, err
+		interval := wdOpts.IntervalSec
+		if interval <= 0 {
+			interval = DefaultWatchdogIntervalSec
+		}
+		keepAwake, aquaWatchdog := m.resolveWatchdogBooleans(wdOpts)
+		wdUser := strings.TrimSpace(m.FlagUser)
+		if wdUser != "" && strings.TrimSpace(m.ConfigPath) != "" {
+			if info, statErr := os.Stat(m.ConfigPath); statErr == nil && !info.IsDir() {
+				for _, u := range m.Config.AllOffscreenUsers() {
+					if u.User == wdUser {
+						wdUser = ""
+						break
+					}
+				}
+			}
+		}
+		spec = WatchdogPlistSpec{
+			HomeDir:      home,
+			ConfigPath:   m.ConfigPath,
+			User:         wdUser,
+			SSHKey:       strings.TrimSpace(m.SSHKey),
+			IntervalSec:  interval,
+			KeepAwake:    keepAwake,
+			AquaWatchdog: aquaWatchdog,
+			NotifyCmd:    strings.TrimSpace(wdOpts.NotifyCmd),
+			LogPath:      WatchdogLogPath(home),
+		}
 	}
 	binPath, stagedChanged, binErr := resolveWatchdogBinary(host, home, m.AquarunBin, false)
 	if binErr != nil {
 		return false, binErr
 	}
 	spec.BinaryPath = binPath
-	changed, _, err := m.syncWatchdogLaunchAgent(host, home, spec, stagedChanged, startIfStopped)
+	changed, changes, err := m.syncWatchdogLaunchAgent(host, home, spec, stagedChanged, startIfStopped)
+	if err == nil && changed {
+		rec := RunnerReceipt{Action: "watchdog_repair", Actor: m.actor(), Mode: host.Mode(), User: host.User(), Changes: changes}
+		m.appendEvent(&rec, RunnerEvent{
+			Action:  "watchdog_repair",
+			Mode:    host.Mode(),
+			User:    host.User(),
+			Status:  "ok",
+			Message: fmt.Sprintf("Repaired %s plist binary (%s)", WatchdogLabel, binPath),
+		})
+	}
 	return changed, err
 }
 
@@ -424,7 +459,7 @@ func (m *RunnerManager) WatchdogStop(dryRun bool) (RunnerReceipt, error) {
 	status, _ := host.LaunchctlPrint(WatchdogLabel)
 	plistExists, _, _ := host.PathExists(plistPath)
 	if status.Loaded || status.Running() || plistExists {
-		if err := host.LaunchctlBootout(WatchdogLabel, plistPath); err != nil {
+		if _, err := bootoutLaunchAgentAndWait(host, WatchdogLabel, plistPath, m.sleep); err != nil {
 			return m.failWithEvent(rec, err, 1)
 		}
 		changes = append(changes, RunnerChange{Kind: "launchd", Action: "stop", Target: WatchdogLabel, Summary: "Booted out watchdog LaunchAgent"})

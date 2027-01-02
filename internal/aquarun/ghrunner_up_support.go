@@ -317,26 +317,28 @@ func (m *RunnerManager) applyUpWatchdog(rec *RunnerReceipt, opts UpOptions) {
 	rec.KeepAwakeActive = wdRec.KeepAwakeActive
 }
 
-func validateUpEnvMutation(env map[string]string, unsetEnv []string) error {
+func validateRunnerEnvMutation(env map[string]string, unsetEnv []string) error {
+	setKeys := make(map[string]bool, len(env))
 	for rawKey := range env {
 		k := strings.TrimSpace(rawKey)
 		if !validDotEnvKey(k) {
 			return fmt.Errorf("invalid --env key %q", rawKey)
 		}
+		setKeys[k] = true
 	}
 	for _, rawKey := range unsetEnv {
 		k := strings.TrimSpace(rawKey)
 		if !validDotEnvKey(k) {
 			return fmt.Errorf("invalid --unset-env key %q", rawKey)
 		}
-		if _, both := env[k]; both {
+		if setKeys[k] {
 			return fmt.Errorf("env key %q cannot be passed to both --env and --unset-env", k)
 		}
 	}
 	return nil
 }
 
-func validateUpExtraPathMutation(addPaths, unsetPaths []string) error {
+func validateRunnerExtraPathMutation(addPaths, unsetPaths []string) error {
 	added := make(map[string]bool, len(addPaths))
 	for _, raw := range addPaths {
 		if p := strings.TrimSpace(raw); p != "" {
@@ -355,72 +357,78 @@ func validateUpExtraPathMutation(addPaths, unsetPaths []string) error {
 	return nil
 }
 
-func (m *RunnerManager) reconcileUpExistingConfig(matched RunnerView, target GitHubTarget, opts UpOptions) (bool, RunnerReceipt, error) {
-	rec := RunnerReceipt{Action: "up", DryRun: opts.DryRun, Actor: m.actor(), RunnerID: matched.ID}
-	wantQoSExplicit := strings.TrimSpace(opts.QoS) != ""
-	wantSessionExplicit := opts.SessionTypeExplicit || strings.TrimSpace(opts.SessionType) != ""
-	wantIsolateExplicit := opts.NoIsolateDirsExplicit || opts.NoIsolateDirs
-	wantEnvExplicit := len(opts.Env) > 0
-	wantUnsetExplicit := len(opts.UnsetEnv) > 0
-	wantExtraPathsExplicit := len(opts.ExtraPaths) > 0
-	wantUnsetExtraPathsExplicit := len(opts.UnsetExtraPaths) > 0
-	wantMinGBExplicit := opts.MinFreeDiskGB > 0
-	watchdogRequested := opts.KeepAwake != nil || opts.AquaWatchdog != nil || strings.TrimSpace(opts.NotifyCmd) != ""
-	stopped := !isRunningState(matched.State)
-	if !stopped && !wantQoSExplicit && !wantSessionExplicit && !wantIsolateExplicit && !wantEnvExplicit && !wantUnsetExplicit && !wantExtraPathsExplicit && !wantUnsetExtraPathsExplicit && !opts.JobHooksExplicit && !wantMinGBExplicit && !watchdogRequested {
-		return false, rec, nil
-	}
-	loc, warnings, err := m.locateRunnerOn(matched.ID, matched.Mode, matched.User)
-	if err != nil {
-		return false, rec, nil
-	}
-	m.fillLocatedReceipt(&rec, loc, warnings)
-	diskPrevRecord := loc.record
-	diskPrevRecord.Env = cloneStringMap(loc.record.Env)
-	diskPrevRecord.ExtraPaths = append([]string(nil), loc.record.ExtraPaths...)
-	prevRecord := diskPrevRecord
-	prevRecord.Env = cloneStringMap(diskPrevRecord.Env)
-	prevRecord.ExtraPaths = append([]string(nil), diskPrevRecord.ExtraPaths...)
-	migratedProxy, migrateErr := migrateLegacyPlistPassthroughEnv(loc.entry.host, loc.home, &loc.record, opts.UnsetEnv)
-	if migrateErr != nil {
-		return true, rec, migrateErr
-	}
-	if migratedProxy {
-		prevRecord.Env = cloneStringMap(loc.record.Env)
-	}
+type upConfigOverrides struct {
+	QoS                   string
+	SessionType           string
+	SessionTypeExplicit   bool
+	Env                   map[string]string
+	UnsetEnv              []string
+	ExtraPaths            []string
+	UnsetExtraPaths       []string
+	NoIsolateDirs         bool
+	NoIsolateDirsExplicit bool
+	NoJobHooks            bool
+	JobHooksExplicit      bool
+	MinFreeDiskGB         int
+}
 
-	curQoS := normalizeRunnerQoSValue(loc.record.QoS)
+type upReconcilePlan struct {
+	nextRecord        RunnerRecord
+	removeEnvKeys     []string
+	removeExtraPaths  []string
+	qosChanged        bool
+	sessionChanged    bool
+	isolateChanged    bool
+	envChanged        bool
+	extraPathsChanged bool
+	hooksChanged      bool
+	driftDetected     bool
+	changed           bool
+}
+
+func planUpConfigReconcile(host RunnerHost, home string, cur RunnerRecord, ov upConfigOverrides) (upReconcilePlan, error) {
+	wantQoSExplicit := strings.TrimSpace(ov.QoS) != ""
+	wantSessionExplicit := ov.SessionTypeExplicit || strings.TrimSpace(ov.SessionType) != ""
+	wantIsolateExplicit := ov.NoIsolateDirsExplicit || ov.NoIsolateDirs
+	wantJobHooksExplicit := ov.JobHooksExplicit || ov.NoJobHooks
+	wantEnvExplicit := len(ov.Env) > 0
+	wantUnsetExplicit := len(ov.UnsetEnv) > 0
+	wantExtraPathsExplicit := len(ov.ExtraPaths) > 0
+	wantUnsetExtraPathsExplicit := len(ov.UnsetExtraPaths) > 0
+	wantMinGBExplicit := ov.MinFreeDiskGB > 0
+
+	curQoS := normalizeRunnerQoSValue(cur.QoS)
 	targetQoS := curQoS
 	if wantQoSExplicit {
-		targetQoS = normalizeRunnerQoSValue(opts.QoS)
+		targetQoS = normalizeRunnerQoSValue(ov.QoS)
 	}
-	curSession := normalizeRunnerSessionTypeValue(loc.record.SessionType)
+	curSession := normalizeRunnerSessionTypeValue(cur.SessionType)
 	targetSession := curSession
 	if wantSessionExplicit {
-		targetSession = normalizeRunnerSessionTypeValue(opts.SessionType)
+		targetSession = normalizeRunnerSessionTypeValue(ov.SessionType)
 	}
-	targetNoIsolate := loc.record.NoIsolateDirs
+	targetNoIsolate := cur.NoIsolateDirs
 	if wantIsolateExplicit {
-		targetNoIsolate = opts.NoIsolateDirs
+		targetNoIsolate = ov.NoIsolateDirs
 	}
-	targetNoHooks := loc.record.NoJobHooks
-	if opts.JobHooksExplicit {
-		targetNoHooks = opts.NoJobHooks
+	targetNoHooks := cur.NoJobHooks
+	if wantJobHooksExplicit {
+		targetNoHooks = ov.NoJobHooks
 	}
-	curMinGB := NormalizeHookMinFreeDiskGB(loc.record.MinFreeDiskGB)
+	curMinGB := NormalizeHookMinFreeDiskGB(cur.MinFreeDiskGB)
 	targetMinGB := curMinGB
 	if wantMinGBExplicit {
-		targetMinGB = NormalizeHookMinFreeDiskGB(opts.MinFreeDiskGB)
+		targetMinGB = NormalizeHookMinFreeDiskGB(ov.MinFreeDiskGB)
 	}
 
-	nextEnv := cloneStringMap(loc.record.Env)
+	nextEnv := cloneStringMap(cur.Env)
 	envChanged := false
 	if wantEnvExplicit {
 		if nextEnv == nil {
-			nextEnv = make(map[string]string, len(opts.Env))
+			nextEnv = make(map[string]string, len(ov.Env))
 		}
-		for _, k := range sortedEnvKeys(opts.Env) {
-			v := opts.Env[k]
+		for _, k := range sortedEnvKeys(ov.Env) {
+			v := ov.Env[k]
 			if curVal, exists := nextEnv[k]; !exists || curVal != v {
 				nextEnv[k] = v
 				envChanged = true
@@ -429,12 +437,12 @@ func (m *RunnerManager) reconcileUpExistingConfig(matched RunnerView, target Git
 	}
 	var removeEnvKeys []string
 	if wantUnsetExplicit {
-		existingDotEnvRaw, _, readErr := readOptionalRunnerFile(loc.entry.host, loc.record.Dir+"/.env")
+		existingDotEnvRaw, _, readErr := readOptionalRunnerFile(host, cur.Dir+"/.env")
 		if readErr != nil {
-			return true, rec, readErr
+			return upReconcilePlan{}, readErr
 		}
 		existingDotEnv := ParseDotEnv(existingDotEnvRaw)
-		for _, rawKey := range opts.UnsetEnv {
+		for _, rawKey := range ov.UnsetEnv {
 			k := strings.TrimSpace(rawKey)
 			if k == "" {
 				continue
@@ -449,11 +457,11 @@ func (m *RunnerManager) reconcileUpExistingConfig(matched RunnerView, target Git
 			nextEnv = nil
 		}
 		if !envChanged {
-			preview := loc.record
+			preview := cur.Clone()
 			preview.NoIsolateDirs = targetNoIsolate
 			preview.NoJobHooks = targetNoHooks
 			preview.Env = nextEnv
-			wantEffective := runnerEffectiveEnv(loc.home, preview)
+			wantEffective := runnerEffectiveEnv(home, preview)
 			for _, k := range removeEnvKeys {
 				if existingVal, exists := existingDotEnv[k]; exists {
 					if wantVal, keep := wantEffective[k]; !keep || existingVal != wantVal {
@@ -465,10 +473,10 @@ func (m *RunnerManager) reconcileUpExistingConfig(matched RunnerView, target Git
 		}
 	}
 
-	nextExtraPaths := append([]string(nil), loc.record.ExtraPaths...)
+	nextExtraPaths := append([]string(nil), cur.ExtraPaths...)
 	extraPathsChanged := false
 	if wantExtraPathsExplicit {
-		merged := mergeExtraPaths(nextExtraPaths, cleanExtraPaths(opts.ExtraPaths))
+		merged := mergeExtraPaths(nextExtraPaths, cleanExtraPaths(ov.ExtraPaths))
 		if !equalStringSlices(merged, nextExtraPaths) {
 			nextExtraPaths = merged
 			extraPathsChanged = true
@@ -476,43 +484,41 @@ func (m *RunnerManager) reconcileUpExistingConfig(matched RunnerView, target Git
 	}
 	var removeExtraPathList []string
 	if wantUnsetExtraPathsExplicit {
-		removeExtraPathList = cleanExtraPaths(opts.UnsetExtraPaths)
+		removeExtraPathList = cleanExtraPaths(ov.UnsetExtraPaths)
 		filtered := removeExtraPaths(nextExtraPaths, removeExtraPathList)
 		if !equalStringSlices(filtered, nextExtraPaths) {
 			nextExtraPaths = filtered
 			extraPathsChanged = true
 		}
-		existingDotPathRaw, _, readErr := readOptionalRunnerFile(loc.entry.host, loc.record.Dir+"/.path")
+		existingDotPathRaw, _, readErr := readOptionalRunnerFile(host, cur.Dir+"/.path")
 		if readErr != nil {
-			return true, rec, readErr
+			return upReconcilePlan{}, readErr
 		}
-		if removeDotPathEntries(existingDotPathRaw, loc.home, removeExtraPathList) != strings.TrimRight(existingDotPathRaw, "\r\n") {
+		if removeDotPathEntries(existingDotPathRaw, home, removeExtraPathList) != strings.TrimRight(existingDotPathRaw, "\r\n") {
 			extraPathsChanged = true
 		}
 	}
 
 	missingHooks := false
 	if !targetNoHooks {
-		startExists, _, _ := loc.entry.host.PathExists(RunnerStartHookScriptPath(loc.record.Dir))
-		completeExists, _, _ := loc.entry.host.PathExists(RunnerCompleteHookScriptPath(loc.record.Dir))
-		if !startExists || !completeExists || len(InspectRunnerHookIssues(loc.entry.host, loc.home, loc.record)) > 0 {
+		startExists, _, _ := host.PathExists(RunnerStartHookScriptPath(cur.Dir))
+		completeExists, _, _ := host.PathExists(RunnerCompleteHookScriptPath(cur.Dir))
+		if !startExists || !completeExists || len(InspectRunnerHookIssues(host, home, cur)) > 0 {
 			missingHooks = true
 		}
 	}
+
 	qosChanged := targetQoS != curQoS
 	sessionChanged := targetSession != curSession
-	isolateChanged := targetNoIsolate != loc.record.NoIsolateDirs
-	hooksChanged := targetNoHooks != loc.record.NoJobHooks || (wantMinGBExplicit && targetMinGB != curMinGB) || missingHooks || (sessionChanged && !targetNoHooks)
-	explicitConfigRequested := wantQoSExplicit || wantSessionExplicit || wantIsolateExplicit || wantEnvExplicit || wantUnsetExplicit || wantExtraPathsExplicit || wantUnsetExtraPathsExplicit || opts.JobHooksExplicit || wantMinGBExplicit
+	isolateChanged := targetNoIsolate != cur.NoIsolateDirs
+	hooksChanged := targetNoHooks != cur.NoJobHooks || (wantMinGBExplicit && targetMinGB != curMinGB) || missingHooks || (sessionChanged && !targetNoHooks)
+	explicitConfigRequested := wantQoSExplicit || wantSessionExplicit || wantIsolateExplicit || wantEnvExplicit || wantUnsetExplicit || wantExtraPathsExplicit || wantUnsetExtraPathsExplicit || wantJobHooksExplicit || wantMinGBExplicit
 	driftDetected := false
 	if explicitConfigRequested {
-		driftDetected = len(InspectRunnerConfigDrift(loc.entry.host, loc.home, loc.record)) > 0
-	}
-	if !qosChanged && !sessionChanged && !isolateChanged && !envChanged && !extraPathsChanged && !hooksChanged && !driftDetected {
-		return false, rec, nil
+		driftDetected = len(InspectRunnerConfigDrift(host, home, cur)) > 0
 	}
 
-	nextRecord := loc.record
+	nextRecord := cur.Clone()
 	nextRecord.QoS = targetQoS
 	nextRecord.SessionType = targetSession
 	nextRecord.NoIsolateDirs = targetNoIsolate
@@ -521,31 +527,99 @@ func (m *RunnerManager) reconcileUpExistingConfig(matched RunnerView, target Git
 	nextRecord.Env = nextEnv
 	nextRecord.ExtraPaths = nextExtraPaths
 
-	label := strings.TrimSpace(nextRecord.Label)
-	if label == "" {
-		label = RunnerLabelForID(matched.ID)
+	return upReconcilePlan{
+		nextRecord:        nextRecord,
+		removeEnvKeys:     removeEnvKeys,
+		removeExtraPaths:  removeExtraPathList,
+		qosChanged:        qosChanged,
+		sessionChanged:    sessionChanged,
+		isolateChanged:    isolateChanged,
+		envChanged:        envChanged,
+		extraPathsChanged: extraPathsChanged,
+		hooksChanged:      hooksChanged,
+		driftDetected:     driftDetected,
+		changed:           qosChanged || sessionChanged || isolateChanged || envChanged || extraPathsChanged || hooksChanged || driftDetected,
+	}, nil
+}
+
+func (m *RunnerManager) reconcileUpExistingConfig(matched RunnerView, target GitHubTarget, opts UpOptions) (bool, RunnerReceipt, error) {
+	rec := RunnerReceipt{Action: "up", DryRun: opts.DryRun, Actor: m.actor(), RunnerID: matched.ID}
+	overrides := upConfigOverrides{
+		QoS:                   opts.QoS,
+		SessionType:           opts.SessionType,
+		SessionTypeExplicit:   opts.SessionTypeExplicit,
+		Env:                   opts.Env,
+		UnsetEnv:              opts.UnsetEnv,
+		ExtraPaths:            opts.ExtraPaths,
+		UnsetExtraPaths:       opts.UnsetExtraPaths,
+		NoIsolateDirs:         opts.NoIsolateDirs,
+		NoIsolateDirsExplicit: opts.NoIsolateDirsExplicit,
+		NoJobHooks:            opts.NoJobHooks,
+		JobHooksExplicit:      opts.JobHooksExplicit,
+		MinFreeDiskGB:         opts.MinFreeDiskGB,
 	}
+	wantAnyConfig := strings.TrimSpace(overrides.QoS) != "" ||
+		overrides.SessionTypeExplicit || strings.TrimSpace(overrides.SessionType) != "" ||
+		overrides.NoIsolateDirsExplicit || overrides.NoIsolateDirs ||
+		len(overrides.Env) > 0 || len(overrides.UnsetEnv) > 0 ||
+		len(overrides.ExtraPaths) > 0 || len(overrides.UnsetExtraPaths) > 0 ||
+		overrides.JobHooksExplicit || overrides.NoJobHooks ||
+		overrides.MinFreeDiskGB > 0
+	watchdogRequested := opts.KeepAwake != nil || opts.AquaWatchdog != nil || strings.TrimSpace(opts.NotifyCmd) != ""
+	stopped := !isRunningState(matched.State)
+	if !stopped && !wantAnyConfig && !watchdogRequested {
+		return false, rec, nil
+	}
+	loc, warnings, err := m.locateRunnerOn(matched.ID, matched.Mode, matched.User)
+	if err != nil {
+		rec.Warnings = append(rec.Warnings, warnings...)
+		failRec, failErr := failRunnerReceipt(rec, err, 1)
+		return true, failRec, failErr
+	}
+	m.fillLocatedReceipt(&rec, loc, warnings)
+	diskPrevRecord := loc.record.Clone()
+	prevRecord := diskPrevRecord.Clone()
+	migratedProxy, migrateErr := migrateLegacyPlistPassthroughEnv(loc.entry.host, loc.home, &loc.record, overrides.UnsetEnv)
+	if migrateErr != nil {
+		return true, rec, migrateErr
+	}
+	if migratedProxy {
+		prevRecord.Env = cloneStringMap(loc.record.Env)
+	}
+
+	plan, planErr := planUpConfigReconcile(loc.entry.host, loc.home, loc.record, overrides)
+	if planErr != nil {
+		return true, rec, planErr
+	}
+	if !plan.changed {
+		return false, rec, nil
+	}
+
+	nextRecord := plan.nextRecord
+	label := nextRecord.EffectiveLabel()
 	plistPath := RunnerPlistPath(loc.home, matched.ID)
 	descriptorPath := RunnerDescriptorPath(loc.home, matched.ID)
+	targetSession := normalizeRunnerSessionTypeValue(nextRecord.SessionType)
+	targetQoS := normalizeRunnerQoSValue(nextRecord.QoS)
 	rec.RollbackCommand = buildRunnerUpConfigRollbackCommand(target, prevRecord, nextRecord)
 
 	if opts.DryRun {
 		planned := []RunnerChange{}
-		if hooksChanged {
-			if targetNoHooks {
+		if plan.hooksChanged {
+			if nextRecord.NoJobHooks {
 				planned = append(planned, RunnerChange{Kind: "hook", Action: "delete", Target: RunnerHooksDir(loc.record.Dir), Summary: "Would remove Pre/Post-Job hook scripts and .env entries"})
 			} else {
 				planned = append(planned, RunnerChange{Kind: "hook", Action: "write", Target: RunnerHooksDir(loc.record.Dir), Summary: "Would write Pre/Post-Job hook scripts and .env entries"})
 			}
 		}
-		if envChanged || isolateChanged || hooksChanged || driftDetected {
+		if plan.envChanged || plan.isolateChanged || plan.hooksChanged || plan.driftDetected {
 			planned = append(planned, RunnerChange{Kind: "file", Action: "write", Target: loc.record.Dir + "/.env", Summary: "Would sync .env with runner descriptor (0600)"})
 		}
-		if extraPathsChanged || driftDetected {
+		if plan.extraPathsChanged || plan.driftDetected {
 			planned = append(planned, RunnerChange{Kind: "file", Action: "write", Target: loc.record.Dir + "/.path", Summary: "Would sync .path with runner descriptor"})
 		}
 		planned = append(planned,
-			RunnerChange{Kind: "descriptor", Action: "write", Target: descriptorPath, Summary: fmt.Sprintf("Would update runner descriptor (session=%s, qos=%s, job_hooks=%t)", targetSession, targetQoS, !targetNoHooks)},
+			RunnerChange{Kind: "descriptor", Action: "write", Target: descriptorPath, Summary: fmt.Sprintf("Would update runner descriptor (session=%s, qos=%s, job_hooks=%t)", targetSession, targetQoS, !nextRecord.NoJobHooks)},
 			RunnerChange{Kind: "plist", Action: "write", Target: plistPath, Summary: fmt.Sprintf("Would re-render LaunchAgent plist (%s, %s)", targetSession, runnerPlistQoSSummary(targetQoS))},
 		)
 		rec.PlannedChanges = planned
@@ -559,67 +633,26 @@ func (m *RunnerManager) reconcileUpExistingConfig(matched RunnerView, target Git
 		busyRec, busyErr := m.busyFailure(rec, matched.ID, loc, workerPID)
 		return true, busyRec, busyErr
 	}
-	dotPathFile := diskPrevRecord.Dir + "/.path"
-	dotEnvFile := diskPrevRecord.Dir + "/.env"
-	prevDotPath, prevDotPathExisted, readErr := readOptionalRunnerFile(loc.entry.host, dotPathFile)
-	if readErr != nil {
-		return true, rec, readErr
-	}
-	prevDotEnv, prevDotEnvExisted, readErr := readOptionalRunnerFile(loc.entry.host, dotEnvFile)
-	if readErr != nil {
-		return true, rec, readErr
-	}
-	prevPlist, prevPlistExisted, readErr := readOptionalRunnerFile(loc.entry.host, plistPath)
-	if readErr != nil {
-		return true, rec, readErr
-	}
-	rollbackArtifacts := func() {
-		if hooksChanged {
-			if diskPrevRecord.NoJobHooks {
-				RemoveRunnerHookScripts(loc.entry.host, diskPrevRecord.Dir)
-			} else {
-				_, _ = syncRunnerHookScripts(loc.entry.host, diskPrevRecord.Dir, m.AquarunBin, matched.ID, normalizeRunnerSessionTypeValue(diskPrevRecord.SessionType), NormalizeHookMinFreeDiskGB(diskPrevRecord.MinFreeDiskGB))
-			}
-		}
-		_ = WriteRunnerRecord(loc.entry.host, loc.home, diskPrevRecord)
-		restoreOptionalRunnerFile(loc.entry.host, dotPathFile, prevDotPath, prevDotPathExisted, 0o644)
-		restoreOptionalRunnerFile(loc.entry.host, dotEnvFile, prevDotEnv, prevDotEnvExisted, 0o600)
-		restoreOptionalRunnerFile(loc.entry.host, plistPath, prevPlist, prevPlistExisted, 0o644)
+	snap, snapErr := captureRunnerArtifactSnapshot(loc.entry.host, loc.home, diskPrevRecord, false)
+	if snapErr != nil {
+		return true, rec, snapErr
 	}
 	rec.Changes = make([]RunnerChange, 0, 8)
 	loc.record = nextRecord
 
-	if !loc.record.NoIsolateDirs {
-		if isoErr := EnsureRunnerIsolatedDirsForHome(loc.entry.host, loc.home, loc.record.Dir); isoErr != nil {
-			return true, rec, fmt.Errorf("create isolated runner directories: %w", isoErr)
-		}
-	}
-	if hooksChanged {
-		if targetNoHooks {
-			RemoveRunnerHookScripts(loc.entry.host, loc.record.Dir)
-			rec.Changes = append(rec.Changes, RunnerChange{Kind: "hook", Action: "delete", Target: RunnerHooksDir(loc.record.Dir), Summary: "Disabled Pre/Post-Job hygiene hooks"})
-		} else {
-			hookChanges, hookErr := syncRunnerHookScripts(loc.entry.host, loc.record.Dir, m.AquarunBin, matched.ID, targetSession, targetMinGB)
-			if hookErr != nil {
-				return true, rec, hookErr
-			}
-			rec.Changes = append(rec.Changes, hookChanges...)
-		}
-	}
-	if err := WriteRunnerRecord(loc.entry.host, loc.home, loc.record); err != nil {
-		return true, rec, fmt.Errorf("write runner descriptor: %w", err)
-	}
-	rec.Changes = append(rec.Changes, RunnerChange{Kind: "descriptor", Action: "write", Target: descriptorPath, Summary: fmt.Sprintf("Updated runner descriptor (session=%s, qos=%s, job_hooks=%t)", targetSession, targetQoS, !targetNoHooks)})
-
-	syncChanges, syncErr := syncRunnerConfigArtifacts(loc.entry.host, loc.home, loc.record, runnerSyncOptions{
-		RemoveEnvKeys:       removeEnvKeys,
-		RemoveExtraPaths:    removeExtraPathList,
-		RecordDotEnvChange:  envChanged || hooksChanged || isolateChanged,
-		RecordDotPathChange: extraPathsChanged,
+	syncChanges, syncErr := reconcileRunnerManagedState(loc.entry.host, loc.home, &loc.record, runnerManagedSyncOptions{
+		AquarunBin:                 m.AquarunBin,
+		RemoveEnvKeys:              plan.removeEnvKeys,
+		RemoveExtraPaths:           plan.removeExtraPaths,
+		RecordDotEnvChange:         plan.envChanged || plan.hooksChanged || plan.isolateChanged,
+		RecordDotPathChange:        plan.extraPathsChanged,
+		WriteDescriptor:            true,
+		WriteDescriptorBeforeFiles: true,
+		SkipHooks:                  !plan.hooksChanged,
 	})
 	rec.Changes = append(rec.Changes, syncChanges...)
 	if syncErr != nil {
-		rollbackArtifacts()
+		snap.Restore(loc.entry.host)
 		return true, rec, syncErr
 	}
 
@@ -632,7 +665,7 @@ func (m *RunnerManager) reconcileUpExistingConfig(matched RunnerView, target Git
 		}
 		if err != nil {
 			if !bootedOut {
-				rollbackArtifacts()
+				snap.Restore(loc.entry.host)
 			}
 			return true, rec, err
 		}

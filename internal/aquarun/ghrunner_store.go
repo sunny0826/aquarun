@@ -266,6 +266,24 @@ type RunnerRecord struct {
 	CreatedAt           string            `json:"created_at"`
 }
 
+func (r RunnerRecord) EffectiveLabel() string {
+	if label := strings.TrimSpace(r.Label); label != "" {
+		return label
+	}
+	return RunnerLabelForID(r.ID)
+}
+
+func (r RunnerRecord) Clone() RunnerRecord {
+	out := r
+	out.Env = cloneStringMap(r.Env)
+	if len(r.ExtraPaths) > 0 {
+		out.ExtraPaths = append([]string(nil), r.ExtraPaths...)
+	} else {
+		out.ExtraPaths = nil
+	}
+	return out
+}
+
 func WriteRunnerRecord(host RunnerHost, home string, rec RunnerRecord) error {
 	if err := ValidateRunnerID(rec.ID); err != nil {
 		return err
