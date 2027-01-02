@@ -246,8 +246,9 @@ func extractBinaryFromTarGz(archiveBytes []byte, targetName string) ([]byte, err
 }
 
 var (
-	upgradeReloadWatchdogFn = defaultUpgradeReloadWatchdog
-	upgradeRefreshAgentFn   = defaultUpgradeRefreshAgent
+	upgradeReloadWatchdogFn     = defaultUpgradeReloadWatchdog
+	upgradeRefreshRunnerHooksFn = defaultUpgradeRefreshRunnerHooks
+	upgradeRefreshAgentFn       = defaultUpgradeRefreshAgent
 )
 
 func defaultUpgradeReloadWatchdog(out io.Writer) {
@@ -289,6 +290,98 @@ func defaultUpgradeRefreshAgent(exe string, out io.Writer) {
 	fmt.Fprintln(out, "[aquarun] Refreshed installed AI agent skill & rules")
 }
 
+func defaultUpgradeRefreshRunnerHooks(exe string, out io.Writer) {
+	cfgPath := DefaultConfigPath()
+	mgr := &RunnerManager{
+		ConfigPath: cfgPath,
+		Config:     LoadConfig(cfgPath),
+		Actor:      "upgrade",
+		AquarunBin: exe,
+	}
+	if wdHost, ok := mgr.watchdogHost(); ok && wdHost != nil {
+		if wdHome, hErr := wdHost.HomeDir(); hErr == nil {
+			if raw, readErr := wdHost.ReadFile(WatchdogPlistPath(wdHome)); readErr == nil {
+				needsRepair := len(InspectWatchdogBinaryHealth(wdHost, wdHome)) > 0
+				if !needsRepair {
+					if parsed, parseErr := parsePlistXML(raw); parseErr == nil {
+						if dict, ok := parsed.(map[string]any); ok {
+							if args, ok := dict["ProgramArguments"].([]any); ok && len(args) > 0 {
+								if bin, ok := args[0].(string); ok && filepath.Clean(strings.TrimSpace(bin)) == filepath.Clean(WatchdogStagedBinaryPath(wdHome)) {
+									needsRepair = true
+								}
+							}
+						}
+					}
+				}
+				if needsRepair {
+					ws := mgr.InspectWatchdogStatus()
+					if repaired, err := mgr.repairWatchdogPlistBinary(wdHost, wdHome, ws, false); err == nil && repaired {
+						fmt.Fprintf(out, "[aquarun] Refreshed %s plist binary to %s\n", WatchdogLabel, exe)
+					}
+				}
+			}
+		}
+	}
+	refreshed := mgr.RefreshManagedRunnerHooks(out)
+	for _, id := range refreshed {
+		fmt.Fprintf(out, "[aquarun] Refreshed runner hooks for %s\n", id)
+	}
+}
+
+func (m *RunnerManager) RefreshManagedRunnerHooks(errOut io.Writer) []string {
+	views, _, err := m.scanRunners(false)
+	if err != nil || len(views) == 0 {
+		return nil
+	}
+	var refreshed []string
+	for _, v := range views {
+		if !v.DirExists {
+			continue
+		}
+		loc, _, locErr := m.locateRunnerOn(v.ID, v.Mode, v.User)
+		if locErr != nil || loc.record.NoJobHooks {
+			continue
+		}
+		_, _, configured := resolveConfiguredHookPaths(loc.entry.host, loc.home, loc.record)
+		if !configured {
+			continue
+		}
+		if _, busy := loc.entry.host.DetectBusyWorker(loc.record.Dir); busy {
+			if errOut != nil {
+				fmt.Fprintf(errOut, "[aquarun] WARN: skipped refreshing hooks for busy runner %s; run 'aquarun runner doctor --fix' after job finishes\n", v.ID)
+			}
+			continue
+		}
+		hookChanges, hookErr := syncRunnerHookScripts(
+			loc.entry.host,
+			loc.record.Dir,
+			m.AquarunBin,
+			v.ID,
+			normalizeRunnerSessionTypeValue(loc.record.SessionType),
+			loc.record.MinFreeDiskGB,
+		)
+		if hookErr != nil {
+			if errOut != nil {
+				fmt.Fprintf(errOut, "[aquarun] WARN: refresh runner hooks for %s failed (%v); run 'aquarun runner doctor --fix'\n", v.ID, hookErr)
+			}
+			continue
+		}
+		if len(hookChanges) > 0 {
+			rec := RunnerReceipt{Action: "hook_refresh", Actor: m.actor(), RunnerID: v.ID, Changes: hookChanges}
+			m.appendEvent(&rec, RunnerEvent{
+				Action:   "hook_refresh",
+				RunnerID: v.ID,
+				Mode:     loc.entry.mode,
+				User:     loc.entry.host.User(),
+				Status:   "ok",
+				Message:  fmt.Sprintf("Refreshed runner hooks for %s", v.ID),
+			})
+			refreshed = append(refreshed, v.ID)
+		}
+	}
+	return refreshed
+}
+
 func postUpgradeReload(exe string, noReload bool, out io.Writer) {
 	if noReload {
 		return
@@ -297,6 +390,7 @@ func postUpgradeReload(exe string, noReload bool, out io.Writer) {
 		out = os.Stdout
 	}
 	upgradeReloadWatchdogFn(out)
+	upgradeRefreshRunnerHooksFn(exe, out)
 	upgradeRefreshAgentFn(exe, out)
 }
 

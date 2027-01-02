@@ -296,6 +296,7 @@ func newFakeManager(t *testing.T, hosts map[string]*fakeRunnerHost, gh *GitHubCl
 		ConfigPath: cfgPath,
 		Config:     DefaultConfig(),
 		Actor:      "tester",
+		AquarunBin: "/usr/local/bin/aquarun",
 		GitHub:     gh,
 		EventsPath: filepath.Join(t.TempDir(), "runner-events.jsonl"),
 		CacheDir:   t.TempDir(),

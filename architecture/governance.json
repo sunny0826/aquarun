@@ -98,6 +98,11 @@
       "enforced_by": "TestGovernanceGitHubClientUsesRetryHelper"
     },
     {
+      "id": "GOV-010",
+      "name": "runner_hooks_and_watchdog_route_through_safe_binary_sync",
+      "enforced_by": "TestGovernanceRunnerHooksMustRouteThroughSafeSync"
+    },
+    {
       "id": "ARCH-001",
       "name": "topology_bidirectional_verification",
       "enforced_by": "TestTopologyBidirectionalVerification"
@@ -216,6 +221,11 @@
       "id": "CTR-020",
       "name": "runner_config_truth_drift_tmpdir_rollback_and_github_retry",
       "enforced_by": "TestShiftLeftRunnerConfigTruthDriftTmpdirRollbackAndRetry"
+    },
+    {
+      "id": "CTR-021",
+      "name": "runner_hook_binary_integrity_no_ephemeral_paths_and_shiftleft_doctor",
+      "enforced_by": "TestShiftLeftRunnerHookBinaryIntegrity"
     }
   ]
 }

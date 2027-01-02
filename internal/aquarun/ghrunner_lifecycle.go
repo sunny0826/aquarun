@@ -609,6 +609,15 @@ func (m *RunnerManager) inspectRunner(entry runnerHostEntry, record RunnerRecord
 		view.DiskBytes = entry.host.DirSizeBytes(filepath.Join(record.Dir, "_work"))
 	}
 	view.EnvKeys = sortedEnvKeys(record.Env)
+	hookFatal := false
+	if view.DirExists && !record.NoJobHooks {
+		for _, item := range InspectRunnerHookIssues(entry.host, home, record) {
+			if item.Fatal {
+				hookFatal = true
+				break
+			}
+		}
+	}
 	if view.DirExists && view.PlistExists {
 		if drift := InspectRunnerConfigDrift(entry.host, home, record); len(drift) > 0 {
 			view.ConfigDrift = drift
@@ -620,6 +629,8 @@ func (m *RunnerManager) inspectRunner(entry runnerHostEntry, record RunnerRecord
 
 	switch {
 	case !view.DirExists:
+		view.State = RunnerStateDegraded
+	case hookFatal && !busy:
 		view.State = RunnerStateDegraded
 	case launchStatus.Running():
 		if busy {
@@ -1101,14 +1112,11 @@ func (m *RunnerManager) Add(opts AddOptions) (RunnerReceipt, error) {
 		changes = append(changes, RunnerChange{Kind: "dir", Action: "create", Target: RunnerIsolatedRootDir(dir), Summary: "Created isolated tmp/cache directories (0700)"})
 	}
 	if !opts.NoJobHooks {
-		hookBin, binErr := resolveHookBinary(host, dir, m.AquarunBin)
-		if binErr != nil {
-			return abort(fmt.Errorf("resolve hook binary: %w", binErr))
+		hookChanges, hookErr := syncRunnerHookScripts(host, dir, m.AquarunBin, id, sessionType, minFreeGB)
+		if hookErr != nil {
+			return abort(fmt.Errorf("sync runner hook scripts: %w", hookErr))
 		}
-		if hookErr := EnsureRunnerHookScripts(host, hookBin, id, dir, sessionType, minFreeGB); hookErr != nil {
-			return abort(fmt.Errorf("write runner hook scripts: %w", hookErr))
-		}
-		changes = append(changes, RunnerChange{Kind: "hook", Action: "write", Target: RunnerHooksDir(dir), Summary: "Wrote Pre/Post-Job hygiene hook scripts (0755)"})
+		changes = append(changes, hookChanges...)
 	}
 	persistedEnv := captureAmbientPassthroughEnv(opts.Env)
 	for _, rawKey := range opts.UnsetEnv {
@@ -1766,10 +1774,14 @@ func (m *RunnerManager) restartRunnerOn(id, mode, user string, waitSec int, forc
 	qos := normalizeRunnerQoSValue(loc.record.QoS)
 	bootstrap := sessionType == RunnerSessionBackground || loc.aquaReady
 	if dryRun {
-		planned := []RunnerChange{
-			{Kind: "file", Action: "write", Target: filepath.Join(loc.record.Dir, ".env"), Summary: "Would sync .env from runner descriptor (0600)"},
-			{Kind: "plist", Action: "write", Target: plistPath, Summary: fmt.Sprintf("Would re-render LaunchAgent plist (%s, %s)", sessionType, runnerPlistQoSSummary(qos))},
+		planned := []RunnerChange{}
+		if !loc.record.NoJobHooks && len(InspectRunnerHookIssues(loc.entry.host, loc.home, loc.record)) > 0 {
+			planned = append(planned, RunnerChange{Kind: "hook", Action: "write", Target: RunnerHooksDir(loc.record.Dir), Summary: "Would repair/sync Pre/Post-Job hygiene hook scripts"})
 		}
+		planned = append(planned,
+			RunnerChange{Kind: "file", Action: "write", Target: filepath.Join(loc.record.Dir, ".env"), Summary: "Would sync .env from runner descriptor (0600)"},
+			RunnerChange{Kind: "plist", Action: "write", Target: plistPath, Summary: fmt.Sprintf("Would re-render LaunchAgent plist (%s, %s)", sessionType, runnerPlistQoSSummary(qos))},
+		)
 		if status.Loaded || status.Running() {
 			planned = append(planned, RunnerChange{Kind: "launchd", Action: "stop", Target: label, Summary: "Would bootout LaunchAgent"})
 		}
@@ -1793,9 +1805,12 @@ func (m *RunnerManager) restartRunnerOn(id, mode, user string, waitSec int, forc
 		}
 	}
 	if !loc.record.NoJobHooks {
-		if hookBin, binErr := resolveHookBinary(loc.entry.host, loc.record.Dir, m.AquarunBin); binErr == nil {
-			_ = EnsureRunnerHookScripts(loc.entry.host, hookBin, id, loc.record.Dir, sessionType, loc.record.MinFreeDiskGB)
+		hookChanges, hookErr := syncRunnerHookScripts(loc.entry.host, loc.record.Dir, m.AquarunBin, id, sessionType, loc.record.MinFreeDiskGB)
+		if hookErr != nil {
+			rec.Changes = changes
+			return m.failWithEvent(rec, fmt.Errorf("sync runner hook scripts: %w", hookErr), 1)
 		}
+		changes = append(changes, hookChanges...)
 	}
 	migratedProxy, migrateErr := migrateLegacyPlistPassthroughEnv(loc.entry.host, loc.home, &loc.record, nil)
 	if migrateErr != nil {

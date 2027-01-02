@@ -967,14 +967,11 @@ func (m *RunnerManager) adoptOne(entry runnerHostEntry, opts AdoptOptions, dir s
 		changes = append(changes, RunnerChange{Kind: "dir", Action: "create", Target: RunnerIsolatedRootDir(dir), Summary: "Created isolated tmp/cache directories (0700)"})
 	}
 	if !opts.NoJobHooks {
-		hookBin, binErr := resolveHookBinary(host, dir, m.AquarunBin)
-		if binErr != nil {
-			return abort(fmt.Errorf("resolve hook binary: %w", binErr))
+		hookChanges, hookErr := syncRunnerHookScripts(host, dir, m.AquarunBin, id, sessionType, minFreeGB)
+		if hookErr != nil {
+			return abort(fmt.Errorf("sync runner hook scripts: %w", hookErr))
 		}
-		if hookErr := EnsureRunnerHookScripts(host, hookBin, id, dir, sessionType, minFreeGB); hookErr != nil {
-			return abort(fmt.Errorf("write runner hook scripts: %w", hookErr))
-		}
-		changes = append(changes, RunnerChange{Kind: "hook", Action: "write", Target: RunnerHooksDir(dir), Summary: "Wrote Pre/Post-Job hygiene hook scripts (0755)"})
+		changes = append(changes, hookChanges...)
 	}
 
 	for _, plan := range plans {

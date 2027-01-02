@@ -432,6 +432,10 @@ func InspectRunnerConfigDrift(host RunnerHost, home string, rec RunnerRecord) []
 		}
 	}
 
+	for _, hookIssue := range InspectRunnerHookHealth(host, home, rec) {
+		addDrift(hookIssue)
+	}
+
 	sort.Strings(drift)
 	return dedupeWarnings(drift)
 }

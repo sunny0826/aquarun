@@ -738,24 +738,28 @@ func TestWatchdogRestartAndUpgradeReload(t *testing.T) {
 	}
 
 	prevReload := upgradeReloadWatchdogFn
+	prevHooks := upgradeRefreshRunnerHooksFn
 	prevAgent := upgradeRefreshAgentFn
 	defer func() {
 		upgradeReloadWatchdogFn = prevReload
+		upgradeRefreshRunnerHooksFn = prevHooks
 		upgradeRefreshAgentFn = prevAgent
 	}()
 	reloaded := 0
+	refreshedHooks := 0
 	refreshed := 0
 	upgradeReloadWatchdogFn = func(io.Writer) { reloaded++ }
+	upgradeRefreshRunnerHooksFn = func(string, io.Writer) { refreshedHooks++ }
 	upgradeRefreshAgentFn = func(string, io.Writer) { refreshed++ }
 
 	var buf bytes.Buffer
 	postUpgradeReload("/usr/local/bin/aquarun", true, &buf)
-	if reloaded != 0 || refreshed != 0 {
-		t.Fatalf("expected --no-reload to skip hooks, got reloaded=%d refreshed=%d", reloaded, refreshed)
+	if reloaded != 0 || refreshedHooks != 0 || refreshed != 0 {
+		t.Fatalf("expected --no-reload to skip hooks, got reloaded=%d hooks=%d refreshed=%d", reloaded, refreshedHooks, refreshed)
 	}
 	postUpgradeReload("/usr/local/bin/aquarun", false, &buf)
-	if reloaded != 1 || refreshed != 1 {
-		t.Fatalf("expected postUpgradeReload to reload watchdog and refresh agent, got reloaded=%d refreshed=%d", reloaded, refreshed)
+	if reloaded != 1 || refreshedHooks != 1 || refreshed != 1 {
+		t.Fatalf("expected postUpgradeReload to reload watchdog, refresh runner hooks, and refresh agent, got reloaded=%d hooks=%d refreshed=%d", reloaded, refreshedHooks, refreshed)
 	}
 }
 

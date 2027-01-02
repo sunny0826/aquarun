@@ -296,7 +296,8 @@
       "security_controls": [
         "ProcessType=Interactive",
         "SuccessfulExit=false",
-        "unified-config-sync"
+        "unified-config-sync",
+        "persistent-hook-binary"
       ]
     },
     {
@@ -312,7 +313,8 @@
         "SuccessfulExit=false",
         "isolated-_aquarun-dirs",
         "tmpdir_len<=48",
-        "unified-config-sync"
+        "unified-config-sync",
+        "persistent-hook-binary"
       ]
     },
     {
@@ -323,7 +325,8 @@
       "bind_scope": "local_ipc",
       "security_controls": [
         "LimitLoadToSessionType=Aqua",
-        "caffeinate-idle-only"
+        "caffeinate-idle-only",
+        "persistent-watchdog-binary"
       ]
     },
     {
