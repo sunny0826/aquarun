@@ -52,16 +52,9 @@ func (m *RunnerManager) WatchdogStart(opts WatchdogOptions) (RunnerReceipt, erro
 	plistPath := WatchdogPlistPath(home)
 	logPath := WatchdogLogPath(home)
 
-	binPath := strings.TrimSpace(m.AquarunBin)
-	if binPath == "" {
-		if exe, exeErr := os.Executable(); exeErr == nil {
-			if resolved, evalErr := filepath.EvalSymlinks(exe); evalErr == nil && resolved != "" {
-				exe = resolved
-			}
-			binPath = exe
-		} else {
-			binPath = "aquarun"
-		}
+	binPath, binErr := resolveWatchdogBinary(host, home, m.AquarunBin)
+	if binErr != nil {
+		return failRunnerReceipt(rec, binErr, 1)
 	}
 
 	wdUser := strings.TrimSpace(m.FlagUser)

@@ -495,7 +495,7 @@ func (m *RunnerManager) reconcileUpExistingConfig(matched RunnerView, target Git
 	if !targetNoHooks {
 		startExists, _, _ := loc.entry.host.PathExists(RunnerStartHookScriptPath(loc.record.Dir))
 		completeExists, _, _ := loc.entry.host.PathExists(RunnerCompleteHookScriptPath(loc.record.Dir))
-		if !startExists || !completeExists {
+		if !startExists || !completeExists || len(InspectRunnerHookIssues(loc.entry.host, loc.home, loc.record)) > 0 {
 			missingHooks = true
 		}
 	}
@@ -577,8 +577,8 @@ func (m *RunnerManager) reconcileUpExistingConfig(matched RunnerView, target Git
 		if hooksChanged {
 			if diskPrevRecord.NoJobHooks {
 				RemoveRunnerHookScripts(loc.entry.host, diskPrevRecord.Dir)
-			} else if hookBin, binErr := resolveHookBinary(loc.entry.host, diskPrevRecord.Dir, m.AquarunBin); binErr == nil {
-				_ = EnsureRunnerHookScripts(loc.entry.host, hookBin, matched.ID, diskPrevRecord.Dir, normalizeRunnerSessionTypeValue(diskPrevRecord.SessionType), NormalizeHookMinFreeDiskGB(diskPrevRecord.MinFreeDiskGB))
+			} else {
+				_, _ = syncRunnerHookScripts(loc.entry.host, diskPrevRecord.Dir, m.AquarunBin, matched.ID, normalizeRunnerSessionTypeValue(diskPrevRecord.SessionType), NormalizeHookMinFreeDiskGB(diskPrevRecord.MinFreeDiskGB))
 			}
 		}
 		_ = WriteRunnerRecord(loc.entry.host, loc.home, diskPrevRecord)
@@ -599,14 +599,11 @@ func (m *RunnerManager) reconcileUpExistingConfig(matched RunnerView, target Git
 			RemoveRunnerHookScripts(loc.entry.host, loc.record.Dir)
 			rec.Changes = append(rec.Changes, RunnerChange{Kind: "hook", Action: "delete", Target: RunnerHooksDir(loc.record.Dir), Summary: "Disabled Pre/Post-Job hygiene hooks"})
 		} else {
-			hookBin, binErr := resolveHookBinary(loc.entry.host, loc.record.Dir, m.AquarunBin)
-			if binErr != nil {
-				return true, rec, binErr
-			}
-			if hookErr := EnsureRunnerHookScripts(loc.entry.host, hookBin, matched.ID, loc.record.Dir, targetSession, targetMinGB); hookErr != nil {
+			hookChanges, hookErr := syncRunnerHookScripts(loc.entry.host, loc.record.Dir, m.AquarunBin, matched.ID, targetSession, targetMinGB)
+			if hookErr != nil {
 				return true, rec, hookErr
 			}
-			rec.Changes = append(rec.Changes, RunnerChange{Kind: "hook", Action: "write", Target: RunnerHooksDir(loc.record.Dir), Summary: "Updated Pre/Post-Job hygiene hook scripts (0755)"})
+			rec.Changes = append(rec.Changes, hookChanges...)
 		}
 	}
 	if err := WriteRunnerRecord(loc.entry.host, loc.home, loc.record); err != nil {

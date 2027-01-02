@@ -191,3 +191,59 @@ func TestGovernanceGitHubClientUsesRetryHelper(t *testing.T) {
 		t.Fatalf("bare GitHub HTTP Do calls bypass transient retry guard:\n  %s", strings.Join(violations, "\n  "))
 	}
 }
+
+func TestGovernanceRunnerHooksMustRouteThroughSafeSync(t *testing.T) {
+	root := repoRoot(t)
+	dir := filepath.Join(root, "internal", "aquarun")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("read internal/aquarun: %v", err)
+	}
+	var violations []string
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		if name == "ghrunner_hooks.go" {
+			continue
+		}
+		path := filepath.Join(dir, name)
+		fset := token.NewFileSet()
+		file, err := parser.ParseFile(fset, path, nil, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", name, err)
+		}
+		isRunnerFile := strings.HasPrefix(name, "ghrunner_")
+		for _, decl := range file.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Body == nil {
+				continue
+			}
+			ast.Inspect(fn.Body, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				switch fun := call.Fun.(type) {
+				case *ast.Ident:
+					if fun.Name == "EnsureRunnerHookScripts" || fun.Name == "resolveHookBinary" {
+						pos := fset.Position(call.Pos())
+						violations = append(violations, filepath.ToSlash(filepath.Join("internal/aquarun", name))+":"+pos.String()+" func "+fn.Name.Name+" calls "+fun.Name+" directly; route through syncRunnerHookScripts in ghrunner_hooks.go")
+					}
+				case *ast.SelectorExpr:
+					if isRunnerFile {
+						if pkg, ok := fun.X.(*ast.Ident); ok && pkg.Name == "os" && fun.Sel.Name == "Executable" {
+							pos := fset.Position(call.Pos())
+							violations = append(violations, filepath.ToSlash(filepath.Join("internal/aquarun", name))+":"+pos.String()+" func "+fn.Name.Name+" calls os.Executable directly; route through ephemeral-safe binary resolution in ghrunner_hooks.go")
+						}
+					}
+				}
+				return true
+			})
+		}
+	}
+	if len(violations) > 0 {
+		t.Fatalf("runner hook or binary resolution bypasses ephemeral-safe sync:\n  %s", strings.Join(violations, "\n  "))
+	}
+}

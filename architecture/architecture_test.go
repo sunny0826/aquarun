@@ -830,6 +830,8 @@ func TestTopologyBidirectionalVerification(t *testing.T) {
 			mustContainFile(t, root, "internal/aquarun/ghrunner_plist.go", "SuccessfulExit", "<false/>")
 		case "unified-config-sync":
 			mustContainFile(t, root, "internal/aquarun/ghrunner_sync.go", "syncRunnerConfigArtifacts", "InspectRunnerConfigDrift")
+		case "persistent-hook-binary":
+			mustContainFile(t, root, "internal/aquarun/ghrunner_hooks.go", "IsEphemeralBinaryPath", "syncRunnerHookScripts", "InspectRunnerHookIssues")
 		default:
 			t.Fatalf("unmapped host launchd control %q", control)
 		}
@@ -846,6 +848,8 @@ func TestTopologyBidirectionalVerification(t *testing.T) {
 			mustContainFile(t, root, "internal/aquarun/ghrunner_isolate.go", "MaxRunnerIsolatedTmpDirLen = 48", "RunnerSocketSafeTmpDir")
 		case "unified-config-sync":
 			mustContainFile(t, root, "internal/aquarun/ghrunner_sync.go", "syncRunnerConfigArtifacts", "InspectRunnerConfigDrift")
+		case "persistent-hook-binary":
+			mustContainFile(t, root, "internal/aquarun/ghrunner_hooks.go", "IsEphemeralBinaryPath", "syncRunnerHookScripts", "InspectRunnerHookIssues")
 		default:
 			t.Fatalf("unmapped offscreen launchd control %q", control)
 		}
@@ -862,6 +866,9 @@ func TestTopologyBidirectionalVerification(t *testing.T) {
 			mustContainFile(t, root, "internal/aquarun/ghrunner_watchdog.go", "LimitLoadToSessionType", "<string>Aqua</string>")
 		case "caffeinate-idle-only":
 			mustContainFile(t, root, "internal/aquarun/ghrunner_watchdog.go", "BuildCaffeinateArgs", `"-i"`)
+		case "persistent-watchdog-binary":
+			mustContainFile(t, root, "internal/aquarun/ghrunner_hooks.go", "resolveWatchdogBinary", "InspectWatchdogBinaryHealth")
+			mustContainFile(t, root, "internal/aquarun/ghrunner_watchdog_lifecycle.go", "resolveWatchdogBinary")
 		default:
 			t.Fatalf("unmapped watchdog host control %q", control)
 		}

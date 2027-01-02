@@ -328,9 +328,12 @@ func (m *RunnerManager) updateRunnerOn(id, mode, user string, opts UpdateOptions
 	changes = append(changes, RunnerChange{Kind: "file", Action: "write", Target: versionPath, Summary: "Wrote .aquarun-version (" + targetVersion + ")"})
 
 	if !loc.record.NoJobHooks {
-		if hookBin, binErr := resolveHookBinary(loc.entry.host, loc.record.Dir, m.AquarunBin); binErr == nil {
-			_ = EnsureRunnerHookScripts(loc.entry.host, hookBin, id, loc.record.Dir, sessionType, loc.record.MinFreeDiskGB)
+		hookChanges, hookErr := syncRunnerHookScripts(loc.entry.host, loc.record.Dir, m.AquarunBin, id, sessionType, loc.record.MinFreeDiskGB)
+		if hookErr != nil {
+			rec.Changes = changes
+			return m.failWithEvent(rec, fmt.Errorf("sync runner hook scripts: %w", hookErr), 1)
 		}
+		changes = append(changes, hookChanges...)
 	}
 	migratedProxy, migrateErr := migrateLegacyPlistPassthroughEnv(loc.entry.host, loc.home, &loc.record, nil)
 	if migrateErr != nil {
@@ -863,12 +866,22 @@ func (m *RunnerManager) Doctor(_ ...DoctorOptions) (RunnerDoctorReport, error) {
 
 	hostEntries, _, hostErr := m.collectHosts()
 	hostByMode := map[string]RunnerHost{}
+	hostByTarget := map[string]RunnerHost{}
 	if hostErr == nil {
 		for _, entry := range hostEntries {
 			hostByMode[entry.mode] = entry.host
+			hostByTarget[entry.mode+"\x00"+entry.host.User()] = entry.host
 		}
 	}
+	resolveDoctorHost := func(v RunnerView) (RunnerHost, bool) {
+		if h, ok := hostByTarget[v.Mode+"\x00"+v.User]; ok {
+			return h, true
+		}
+		h, ok := hostByMode[v.Mode]
+		return h, ok
+	}
 	views, _, scanErr := m.scanRunners(false)
+	var hookProblems []string
 	switch {
 	case scanErr != nil:
 		add("Managed runners", "FAIL", "scan managed runners: "+firstLine(scanErr.Error()), "aquarun runner list")
@@ -880,7 +893,7 @@ func (m *RunnerManager) Doctor(_ ...DoctorOptions) (RunnerDoctorReport, error) {
 			var reasons []string
 			if !v.DirExists {
 				reasons = append(reasons, "directory missing")
-			} else if host, ok := hostByMode[v.Mode]; !ok {
+			} else if host, ok := resolveDoctorHost(v); !ok {
 				reasons = append(reasons, "host unavailable")
 			} else {
 				runnerFile := filepath.Join(v.Dir, ".runner")
@@ -897,6 +910,16 @@ func (m *RunnerManager) Doctor(_ ...DoctorOptions) (RunnerDoctorReport, error) {
 				} else if !runnerPathExecutable(host, runsvc) {
 					reasons = append(reasons, "runsvc.sh not executable")
 				}
+				if home, homeErr := host.HomeDir(); homeErr == nil {
+					rec, recErr := ReadRunnerRecord(host, home, v.ID)
+					if recErr != nil {
+						rec = RunnerRecord{ID: v.ID, Dir: v.Dir, Mode: v.Mode, User: v.User, SessionType: v.SessionType}
+					}
+					for _, issue := range InspectRunnerHookIssues(host, home, rec) {
+						reasons = append(reasons, issue.Reason)
+						hookProblems = append(hookProblems, fmt.Sprintf("%s: %s", v.ID, issue.Reason))
+					}
+				}
 			}
 			if !v.PlistExists {
 				reasons = append(reasons, "plist missing")
@@ -909,7 +932,11 @@ func (m *RunnerManager) Doctor(_ ...DoctorOptions) (RunnerDoctorReport, error) {
 			}
 		}
 		if len(problems) > 0 {
-			add("Managed runners", "FAIL", strings.Join(problems, "; "), "aquarun runner status <id> && aquarun runner restart --id <id>")
+			fixCmd := "aquarun runner status <id> && aquarun runner restart --id <id>"
+			if len(hookProblems) > 0 {
+				fixCmd = "aquarun runner doctor --fix (or aquarun runner restart --id <id>)"
+			}
+			add("Managed runners", "FAIL", strings.Join(problems, "; "), fixCmd)
 		} else {
 			add("Managed runners", "PASS", fmt.Sprintf("%d managed runner(s) healthy", len(views)), "")
 		}
@@ -1004,7 +1031,11 @@ func (m *RunnerManager) Doctor(_ ...DoctorOptions) (RunnerDoctorReport, error) {
 				hooksEnabled++
 			}
 		}
-		add("Runner QoS & hooks", "PASS", fmt.Sprintf("qos=[%s], job_hooks=%d/%d enabled", strings.Join(qosSummary, ", "), hooksEnabled, len(views)), "")
+		if len(hookProblems) > 0 {
+			add("Runner QoS & hooks", "FAIL", strings.Join(hookProblems, "; "), "aquarun runner doctor --fix")
+		} else {
+			add("Runner QoS & hooks", "PASS", fmt.Sprintf("qos=[%s], job_hooks=%d/%d enabled", strings.Join(qosSummary, ", "), hooksEnabled, len(views)), "")
+		}
 
 		var drifted []string
 		firstDriftID := ""
@@ -1035,7 +1066,15 @@ func (m *RunnerManager) Doctor(_ ...DoctorOptions) (RunnerDoctorReport, error) {
 		}
 	}
 	if ws := m.InspectWatchdogStatus(); ws != nil && (ws.Installed || ws.Running || hasOffscreenAqua) {
+		var wdBinIssues []string
+		if wdHost, ok := m.watchdogHost(); ok && wdHost != nil {
+			if wdHome, hErr := wdHost.HomeDir(); hErr == nil {
+				wdBinIssues = InspectWatchdogBinaryHealth(wdHost, wdHome)
+			}
+		}
 		switch {
+		case len(wdBinIssues) > 0:
+			add("Aqua watchdog", "FAIL", strings.Join(wdBinIssues, "; "), "aquarun runner watchdog start")
 		case pausedCount > 0:
 			add("Aqua watchdog", "WARN", fmt.Sprintf("running=%t keep_awake_active=%t paused_screen_locked=%d (%s)", ws.Running, ws.KeepAwakeActive, pausedCount, runnerDash(ws.LastTransitionReason)), "aquarun connect --wait 0")
 		case ws.Running && strings.TrimSpace(ws.BinaryVersion) != "" && Version != "dev" && ws.BinaryVersion != Version:
@@ -1118,7 +1157,19 @@ func (m *RunnerManager) DoctorFix() (RunnerDoctorReport, error) {
 	}
 
 	if ws := fixMgr.InspectWatchdogStatus(); ws != nil && (ws.Installed || ws.Running || hasOffscreenAqua) {
+		wdBinBad := false
+		if wdHost, ok := fixMgr.watchdogHost(); ok && wdHost != nil {
+			if wdHome, hErr := wdHost.HomeDir(); hErr == nil && len(InspectWatchdogBinaryHealth(wdHost, wdHome)) > 0 {
+				wdBinBad = true
+			}
+		}
 		switch {
+		case wdBinBad:
+			keepAwake := hasOffscreenAqua || ws.KeepAwakeEnabled
+			aquaWD := ws.AquaWatchdogEnabled || hasOffscreenAqua
+			if rec, err := fixMgr.WatchdogStart(WatchdogOptions{KeepAwake: &keepAwake, AquaWatchdog: &aquaWD}); err == nil && rec.OK {
+				fixed = append(fixed, fmt.Sprintf("Repaired %s plist binary", WatchdogLabel))
+			}
 		case !ws.Running:
 			keepAwake := hasOffscreenAqua || ws.KeepAwakeEnabled
 			aquaWD := true
@@ -1129,6 +1180,42 @@ func (m *RunnerManager) DoctorFix() (RunnerDoctorReport, error) {
 			if rec, err := fixMgr.WatchdogRestart(false); err == nil && rec.OK {
 				fixed = append(fixed, fmt.Sprintf("Reloaded outdated %s (%s -> %s)", WatchdogLabel, ws.BinaryVersion, Version))
 			}
+		}
+	}
+
+	for _, v := range views {
+		if !v.DirExists {
+			continue
+		}
+		loc, _, locErr := fixMgr.locateRunnerOn(v.ID, v.Mode, v.User)
+		if locErr != nil || loc.record.NoJobHooks {
+			continue
+		}
+		if len(InspectRunnerHookIssues(loc.entry.host, loc.home, loc.record)) == 0 {
+			continue
+		}
+		if _, busy := loc.entry.host.DetectBusyWorker(loc.record.Dir); busy {
+			continue
+		}
+		hookChanges, hookErr := syncRunnerHookScripts(
+			loc.entry.host,
+			loc.record.Dir,
+			fixMgr.AquarunBin,
+			v.ID,
+			normalizeRunnerSessionTypeValue(loc.record.SessionType),
+			loc.record.MinFreeDiskGB,
+		)
+		if hookErr == nil && len(hookChanges) > 0 {
+			repairRec := RunnerReceipt{Action: "hook_repair", Actor: fixMgr.actor(), RunnerID: v.ID, Changes: hookChanges}
+			fixMgr.appendEvent(&repairRec, RunnerEvent{
+				Action:   "hook_repair",
+				RunnerID: v.ID,
+				Mode:     loc.entry.mode,
+				User:     loc.entry.host.User(),
+				Status:   "ok",
+				Message:  fmt.Sprintf("Repaired runner hooks for %s", v.ID),
+			})
+			fixed = append(fixed, fmt.Sprintf("Repaired runner hooks for %s (%s/%s)", v.ID, v.Mode, v.User))
 		}
 	}
 
