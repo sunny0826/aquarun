@@ -2,6 +2,7 @@ package aquarun
 
 import (
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -228,7 +229,9 @@ func TestShiftLeftWatchdogStateMachineMatrix(t *testing.T) {
 			createDir:   true,
 			createPlist: true,
 		})
-		delete(h.dirs, RunnerInstallDir(home, "broken"))
+		if err := h.RemoveAll(RunnerInstallDir(home, "broken")); err != nil {
+			t.Fatal(err)
+		}
 		h.aquaReady = false
 		h.aquaDetail = "locked"
 
@@ -610,6 +613,73 @@ func TestShiftLeftWatchdogRPCBudget(t *testing.T) {
 			t.Fatalf("expected cached paused_screen_locked state on skipped batch tick, got %+v", got)
 		}
 	})
+}
+
+func TestShiftLeftWatchdogBatchShellFramingIsolation(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("PATH", home+":/bin:/usr/bin")
+
+	scripts := map[string]string{
+		"ssh":       "for last do :; done\nexec /bin/sh -c \"$last\"",
+		"ioreg":     `echo '<plist><dict><key>IOConsoleUsers</key><array><dict><key>kCGSSessionUserIDKey</key><integer>502</integer><key>kCGSessionLoginDoneKey</key><true/></dict></array></dict></plist>'`,
+		"launchctl": `case "$2" in gui/502) exit "$GUI_STATUS";; *) echo 'state = running'; echo 'pid = 77';; esac`,
+		"ps":        `if [ "$(uname -s)" = "Darwin" ]; then /bin/ps "$@" | /usr/bin/awk -v p="$PPID" '$1==p'; else /bin/ps -eo pid=,args= | /usr/bin/awk -v p="$PPID" '$1==p'; fi`,
+	}
+	for name, body := range scripts {
+		if err := os.WriteFile(filepath.Join(home, name), []byte("#!/bin/sh\n"+body+"\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	h := &sshRunnerHost{user: "e2e", home: home, uid: 502}
+	local := &localRunnerHost{home: home, user: "e2e", uid: 502}
+	installDir := RunnerInstallDir(home, "demo")
+	if err := os.MkdirAll(installDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	plistPath := RunnerPlistPath(home, "demo")
+	if err := os.MkdirAll(filepath.Dir(plistPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(plistPath, []byte("<plist/>"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteRunnerRecord(local, home, RunnerRecord{
+		ID:          "demo",
+		Dir:         installDir,
+		Mode:        RunnerModeOffscreen,
+		User:        "e2e",
+		SessionType: RunnerSessionAqua,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, exitCode := range []string{"0", "1"} {
+		t.Setenv("GUI_STATUS", exitCode)
+		ready, _, items, _, err := h.BatchWatchdogScan(home, false)
+		if err != nil {
+			t.Fatalf("BatchWatchdogScan gui=%s failed: %v", exitCode, err)
+		}
+		if ready != (exitCode == "0") || len(items) != 1 {
+			t.Fatalf("gui=%s got ready=%t items=%d", exitCode, ready, len(items))
+		}
+		if !items[0].DirChecked || !items[0].DirExists || !items[0].PlistChecked || !items[0].PlistExists || items[0].Launchd.PID != 77 {
+			t.Fatalf("expected healthy dir/plist flags and PID=77, got %+v", items[0])
+		}
+	}
+
+	if err := os.RemoveAll(installDir); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GUI_STATUS", "0")
+	_, _, degradedItems, _, err := h.BatchWatchdogScan(home, false)
+	if err != nil || len(degradedItems) != 1 {
+		t.Fatalf("BatchWatchdogScan after dir removal failed: err=%v items=%d", err, len(degradedItems))
+	}
+	if !degradedItems[0].DirChecked || degradedItems[0].DirExists {
+		t.Fatalf("expected DirExists=false after dir removal, got %+v", degradedItems[0])
+	}
 }
 
 type batchProbeFakeHost struct {

@@ -138,16 +138,6 @@ func TestAddRunnerIsolationDefaultAndOptOut(t *testing.T) {
 	}
 }
 
-func TestParseRunnerUpNoIsolateDirsFlag(t *testing.T) {
-	opts, _, err := parseRunnerUpArgs([]string{"acme/demo", "--no-isolate-dirs", "--wait-online", "0"}, "/tmp/nonexistent-config.json")
-	if err != nil {
-		t.Fatalf("parseRunnerUpArgs: %v", err)
-	}
-	if !opts.NoIsolateDirs {
-		t.Fatalf("expected NoIsolateDirs=true, got %+v", opts)
-	}
-}
-
 func TestAdoptRunnerIsolationPreservesExistingEnv(t *testing.T) {
 	home := "/Users/xd"
 	host := newFakeHost(RunnerModeHost, "xd", 501, home)

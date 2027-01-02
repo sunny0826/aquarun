@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -179,6 +182,149 @@ func TestShiftLeftLaunchdRebootstrapRaceAndAudit(t *testing.T) {
 	})
 }
 
+func TestShiftLeftLaunchdSlowDrainMustConfirmRealBootstrap(t *testing.T) {
+	drainHome := t.TempDir()
+	h := newFakeHost(RunnerModeOffscreen, "e2e", 502, drainHome)
+	local := newFakeHost(RunnerModeHost, "owner", 501, t.TempDir())
+	draining := false
+	attempts := 0
+	h.bootoutFn = func(label, path string) error {
+		draining = true
+		return nil
+	}
+	h.bootstrapFn = func(path string) error {
+		attempts++
+		if draining {
+			return errors.New("exit status 37")
+		}
+		return h.defaultLaunchctlBootstrap(path)
+	}
+	m, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeOffscreen: h, RunnerModeHost: local}, nil)
+	m.FlagMode = RunnerModeOffscreen
+	m.FlagUser = "e2e"
+	m.WatchdogHost = local
+
+	seedFakeRunner(t, h, drainHome, RunnerRecord{
+		ID:          "demo",
+		Dir:         RunnerInstallDir(drainHome, "demo"),
+		Mode:        RunnerModeOffscreen,
+		User:        "e2e",
+		SessionType: RunnerSessionAqua,
+		NoJobHooks:  true,
+	}, seedRunnerOptions{
+		createDir:   true,
+		createPlist: true,
+		launchd:     &LaunchdStatus{Loaded: true, PID: 33, State: "running"},
+	})
+
+	sleeps := 0
+	m.Sleep = func(time.Duration) {
+		sleeps++
+		if sleeps >= 2 && draining {
+			draining = false
+			delete(h.launchd, RunnerLabelForID("demo"))
+		}
+	}
+
+	rec, err := m.Restart("demo", false, 0, false, false)
+	if err != nil || !rec.OK {
+		t.Fatalf("Restart should wait for drain and bootstrap cleanly: err=%v rec=%+v", err, rec)
+	}
+	if len(h.bootstrapped) != 1 || attempts == 0 {
+		t.Fatalf("Restart must confirm an actual bootstrap after drain: bootstraps=%d attempts=%d sleeps=%d", len(h.bootstrapped), attempts, sleeps)
+	}
+}
+
+func TestShiftLeftUpPartialFailurePreservesAuditChanges(t *testing.T) {
+	partHome := t.TempDir()
+	h := newFakeHost(RunnerModeOffscreen, "e2e", 502, partHome)
+	local := newFakeHost(RunnerModeHost, "owner", 501, t.TempDir())
+	m, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeOffscreen: h, RunnerModeHost: local}, nil)
+	m.FlagMode = RunnerModeOffscreen
+	m.FlagUser = "e2e"
+	m.WatchdogHost = local
+	m.Sleep = func(time.Duration) {}
+
+	seedFakeRunner(t, h, partHome, RunnerRecord{
+		ID:          "demo",
+		Dir:         RunnerInstallDir(partHome, "demo"),
+		Mode:        RunnerModeOffscreen,
+		User:        "e2e",
+		SessionType: RunnerSessionAqua,
+		NoJobHooks:  true,
+	}, seedRunnerOptions{
+		createDir:   true,
+		createPlist: true,
+		launchd:     &LaunchdStatus{Loaded: true, PID: 33, State: "running"},
+		dotRunner:   opsDotRunner("1", "demo", "https://github.com/sunny0826/aquarun"),
+	})
+	h.writeErrs[RunnerPlistPath(partHome, "demo")] = os.ErrPermission
+
+	_, err := m.Up(UpOptions{ID: "demo", URL: "sunny0826/aquarun", QoS: RunnerQoSUtility, NoConnect: true})
+	if !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("expected plist write permission error, got %v", err)
+	}
+	events, _ := ReadRunnerEvents(m.EventsPath, 0)
+	for _, ev := range events {
+		if ev.Action == "up" && ev.Status == "failed" {
+			for _, ch := range ev.Changes {
+				if ch.Kind == "descriptor" {
+					return
+				}
+			}
+			t.Fatalf("failed up audit event dropped applied descriptor change: %+v", ev.Changes)
+		}
+	}
+	t.Fatalf("missing failed up audit event: %+v", events)
+}
+
+func TestShiftLeftStopFailsClosedWhenDescriptorWriteDenied(t *testing.T) {
+	stopHome := t.TempDir()
+	h := newFakeHost(RunnerModeHost, "owner", 501, stopHome)
+	m, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeHost: h}, nil)
+	m.FlagMode = RunnerModeHost
+	m.WatchdogHost = h
+	m.WatchdogStatePath = WatchdogStatePath(stopHome)
+	m.Sleep = func(time.Duration) {}
+
+	seedFakeRunner(t, h, stopHome, RunnerRecord{
+		ID:          "demo",
+		Dir:         RunnerInstallDir(stopHome, "demo"),
+		Mode:        RunnerModeHost,
+		User:        "owner",
+		SessionType: RunnerSessionAqua,
+		NoJobHooks:  true,
+	}, seedRunnerOptions{
+		createDir:   true,
+		createPlist: true,
+		launchd:     &LaunchdStatus{Loaded: true, PID: 33, State: "running"},
+	})
+	h.writeErrs[RunnerDescriptorPath(stopHome, "demo")] = os.ErrPermission
+
+	rec, err := m.Stop("demo", false, 0, false, false)
+	if err == nil || rec.OK {
+		t.Fatalf("Stop must fail closed when manual_stopped persistence fails: err=%v rec=%+v", err, rec)
+	}
+	if len(rec.Changes) == 0 || rec.Changes[0].Kind != "launchd" {
+		t.Fatalf("failed Stop receipt must retain applied launchd stop change: %+v", rec.Changes)
+	}
+	events, _ := ReadRunnerEvents(m.EventsPath, 0)
+	foundFailed := false
+	for _, ev := range events {
+		if ev.Action == "stop" && ev.Status == "failed" && len(ev.Changes) > 0 {
+			foundFailed = true
+		}
+	}
+	if !foundFailed {
+		t.Fatalf("expected failed stop audit event with applied changes, got %+v", events)
+	}
+
+	alreadyRec, alreadyErr := m.Stop("demo", false, 0, false, false)
+	if alreadyErr == nil || alreadyRec.OK {
+		t.Fatalf("already-stopped Stop must also fail closed when descriptor write fails: err=%v rec=%+v", alreadyErr, alreadyRec)
+	}
+}
+
 func TestShiftLeftOffscreenScreensaverHygiene(t *testing.T) {
 	offHome := "/Users/e2e"
 	hostHome := "/Users/xd"
@@ -240,6 +386,38 @@ func TestShiftLeftOffscreenScreensaverHygiene(t *testing.T) {
 	}
 }
 
+func TestShiftLeftConnectAppliesScreensaverHygieneWhenAlreadyUnlocked(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("darwin-only connect flow")
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("PATH", home)
+	uid, err := LookupUserID("daemon")
+	if err != nil {
+		t.Skipf("lookup daemon uid: %v", err)
+	}
+	scripts := map[string]string{
+		"ssh":   "for last do :; done\nprintf '%s' \"$last\" > \"$HOME/ssh_cmd\"",
+		"ioreg": `echo '<plist><dict><key>IOConsoleUsers</key><array><dict><key>kCGSSessionUserIDKey</key><integer>` + strconv.Itoa(uid) + `</integer><key>kCGSessionLoginDoneKey</key><true/></dict></array></dict></plist>'`,
+	}
+	for name, body := range scripts {
+		if err := os.WriteFile(filepath.Join(home, name), []byte("#!/bin/sh\n"+body+"\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if code := runConnectWithOutput([]string{"--user", "daemon", "--wait", "0"}, io.Discard); code != 0 {
+		t.Fatalf("runConnectWithOutput returned %d", code)
+	}
+	rawCmd, err := os.ReadFile(filepath.Join(home, "ssh_cmd"))
+	if err != nil {
+		t.Fatalf("already-connected path did not invoke ssh to disable offscreen screensaver: %v", err)
+	}
+	if string(rawCmd) != screensaverWriteCmd {
+		t.Fatalf("unexpected screensaver command: got %q want %q", string(rawCmd), screensaverWriteCmd)
+	}
+}
+
 func TestShiftLeftObservabilityAndHygiene(t *testing.T) {
 	t.Run("status_summary_includes_offscreen_watchdog_runners", func(t *testing.T) {
 		home := t.TempDir()
@@ -277,8 +455,9 @@ func TestShiftLeftObservabilityAndHygiene(t *testing.T) {
 		}
 	})
 
-	t.Run("status_summary_ignores_stopped_or_stale_watchdog_snapshot", func(t *testing.T) {
+	t.Run("status_ignores_stopped_or_stale_watchdog_snapshot", func(t *testing.T) {
 		home := t.TempDir()
+		host := newFakeHost(RunnerModeHost, CurrentUsername(), os.Getuid(), home)
 		if err := WriteWatchdogState(WatchdogStatePath(home), WatchdogState{
 			PID:                 0,
 			UpdatedAt:           time.Now().UTC().Format(time.RFC3339),
@@ -295,8 +474,7 @@ func TestShiftLeftObservabilityAndHygiene(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		summary, ok := quickLocalRunnerStatus(home)
-		if ok || summary.RunningIdle != 0 {
+		if summary, ok := quickLocalRunnerStatusOn(host, home); ok || summary.RunningIdle != 0 {
 			t.Fatalf("stopped watchdog snapshot must be ignored: ok=%t summary=%+v", ok, summary)
 		}
 
@@ -316,8 +494,7 @@ func TestShiftLeftObservabilityAndHygiene(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		summary2, ok2 := quickLocalRunnerStatus(home)
-		if ok2 || summary2.RunningIdle != 0 {
+		if summary2, ok2 := quickLocalRunnerStatusOn(host, home); ok2 || summary2.RunningIdle != 0 {
 			t.Fatalf("stale watchdog snapshot must be ignored: ok=%t summary=%+v", ok2, summary2)
 		}
 	})

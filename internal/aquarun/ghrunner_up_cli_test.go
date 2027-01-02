@@ -339,11 +339,27 @@ func TestRunnerUpCLIParsing(t *testing.T) {
 		t.Fatal("expected resolved URL")
 	}
 
+	opts, _, err = parseRunnerUpArgs([]string{
+		"acme/demo", "--qos", "utility", "--no-isolate-dirs", "--no-job-hooks", "--min-free-disk-gb", "40",
+		"--keep-awake", "--aqua-watchdog", "--notify-cmd", "echo locked", "--wait-online", "0",
+	}, cfgPath)
+	if err != nil {
+		t.Fatalf("parseRunnerUpArgs v0.4/isolation flags failed: %v", err)
+	}
+	if opts.QoS != "utility" || !opts.NoIsolateDirs || !opts.NoJobHooks || !opts.JobHooksExplicit || opts.MinFreeDiskGB != 40 || opts.NotifyCmd != "echo locked" {
+		t.Fatalf("unexpected parsed v0.4/isolation opts: %+v", opts)
+	}
+	if opts.KeepAwake == nil || !*opts.KeepAwake || opts.AquaWatchdog == nil || !*opts.AquaWatchdog {
+		t.Fatalf("expected tri-bool flags true, got keep=%v wd=%v", opts.KeepAwake, opts.AquaWatchdog)
+	}
+
 	for _, argv := range [][]string{
 		{"--url", "https://github.com/acme/demo", "acme/other"},
 		{"acme/demo", "acme/other"},
 		{"acme/demo", "--wait-online", "-1"},
 		{"acme/demo", "--env", "NOEQUALS"},
+		{"acme/demo", "--qos", "bogus"},
+		{"acme/demo", "--keep-awake", "--no-keep-awake"},
 		{"acme/demo", "--no-such-flag"},
 	} {
 		if _, _, err := parseRunnerUpArgs(argv, cfgPath); err == nil {

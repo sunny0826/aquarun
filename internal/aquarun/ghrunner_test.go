@@ -819,6 +819,74 @@ func TestResolveRunnerTokenPriorityAndAutoMint(t *testing.T) {
 	}
 }
 
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestGitHubClientDoesNotLeakDotComTokenToEnterpriseHost(t *testing.T) {
+	t.Setenv("GITHUB_TOKEN", "ghp_dotcom_secret_token")
+	t.Setenv("GH_TOKEN", "ghp_dotcom_secret_token_2")
+	t.Setenv("GH_ENTERPRISE_TOKEN", "")
+	t.Setenv("GITHUB_ENTERPRISE_TOKEN", "")
+	t.Setenv("PATH", t.TempDir())
+
+	gh := &GitHubClient{
+		HTTPClient: &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if auth := r.Header.Get("Authorization"); strings.Contains(auth, "dotcom_secret") {
+					t.Errorf("github.com token leaked to %s: %s", r.URL.Host, auth)
+				}
+				return nil, errors.New("no network")
+			}),
+		},
+	}
+	target, err := ParseGitHubRunnerURL("https://ghe.example.org/acme/demo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := gh.ListRemoteRunners(target, TokenOptions{}); err == nil {
+		t.Fatal("expected error without enterprise credentials")
+	}
+	if _, _, err := gh.ResolveRunnerToken(target, "registration", TokenOptions{}); err == nil {
+		t.Fatal("expected error without enterprise credentials")
+	}
+	if probe := gh.ProbeAuthReadiness(target); probe.Ready {
+		t.Fatalf("enterprise probe must not report ready using github.com GITHUB_TOKEN: %+v", probe)
+	}
+
+	t.Setenv("GH_ENTERPRISE_TOKEN", "ghe_enterprise_only")
+	if probe := gh.ProbeAuthReadiness(target); !probe.Ready || probe.Source != "env:GH_ENTERPRISE_TOKEN" {
+		t.Fatalf("expected enterprise token source, got %+v", probe)
+	}
+	dotCom, _ := ParseGitHubRunnerURL("https://github.com/acme/demo")
+	if probe := gh.ProbeAuthReadiness(dotCom); !probe.Ready || probe.Source != "env:GITHUB_TOKEN" {
+		t.Fatalf("expected github.com token source, got %+v", probe)
+	}
+}
+
+func TestMergeRunnerDotPathPreservesExistingAndSystemDirs(t *testing.T) {
+	got := MergeRunnerDotPath("/custom/existing/bin:/usr/bin:/bin\n", "/Users/e2e", []string{"~/flutter/bin", "/opt/tools"})
+	parts := filepath.SplitList(got)
+	wantOrder := []string{"/Users/e2e/flutter/bin", "/opt/tools", "/custom/existing/bin", "/usr/bin", "/bin"}
+	lastIdx := -1
+	for _, w := range wantOrder {
+		idx := -1
+		for i, p := range parts {
+			if p == w {
+				idx = i
+				break
+			}
+		}
+		if idx == -1 {
+			t.Fatalf("expected %q in merged .path %q", w, got)
+		}
+		if idx < lastIdx {
+			t.Fatalf("expected %q after index %d in %v", w, lastIdx, parts)
+		}
+		lastIdx = idx
+	}
+}
+
 func TestMergeDotEnv(t *testing.T) {
 	existing := "# comment\nFOO=old\nBAR=keep\nFOO=dup\n"
 	additions := map[string]string{

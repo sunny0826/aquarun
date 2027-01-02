@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -859,5 +860,85 @@ func TestUpdateFailsFastBeforeBootoutWhenIsolatedDirCreationFails(t *testing.T) 
 	}
 	if !base.launchd[RunnerLabelForID("iso-fail")].Running() {
 		t.Fatalf("Update stopped runner despite pre-bootout isolated dir failure: %+v", base.launchd[RunnerLabelForID("iso-fail")])
+	}
+}
+
+func TestExplicitModeNeverFallsBackToOtherHost(t *testing.T) {
+	hostHome := "/Users/alice"
+	host := newFakeHost(RunnerModeHost, "alice", 501, hostHome)
+	dir := RunnerInstallDir(hostHome, "shared-id")
+	seedFakeRunner(t, host, hostHome, RunnerRecord{ID: "shared-id", Dir: dir, Mode: RunnerModeHost}, seedRunnerOptions{
+		createDir: true, createPlist: true,
+	})
+	workFile := filepath.Join(dir, "_work", "keep.txt")
+	host.files[workFile] = []byte("important")
+	host.dirs[filepath.Join(dir, "_work")] = true
+
+	mgr, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeHost: host}, nil)
+	mgr.FlagMode = RunnerModeOffscreen
+	mgr.HostFactory = func(mode string) (RunnerHost, error) {
+		if mode == RunnerModeOffscreen {
+			return nil, errors.New("offscreen user unreachable")
+		}
+		return host, nil
+	}
+
+	if rec, err := mgr.Clean(CleanOptions{ID: "shared-id", Work: true}); err == nil || rec.OK {
+		t.Fatalf("explicit offscreen clean must fail when offscreen host is unreachable: rec=%+v err=%v", rec, err)
+	}
+	if !host.hasFile(workFile) {
+		t.Fatal("host _work directory was deleted despite explicit --mode offscreen")
+	}
+	if rec, err := mgr.Remove("shared-id", RemoveOptions{Force: true}); err == nil || rec.OK {
+		t.Fatalf("explicit offscreen remove must fail when offscreen host is unreachable: rec=%+v err=%v", rec, err)
+	}
+	if !host.hasFile(RunnerDescriptorPath(hostHome, "shared-id")) {
+		t.Fatal("host runner descriptor was deleted despite explicit --mode offscreen")
+	}
+}
+
+func TestUpdateAndRemoveRecheckBusyAfterNetworkCall(t *testing.T) {
+	home := "/Users/alice"
+	host := newFakeHost(RunnerModeHost, "alice", 501, home)
+	dir := RunnerInstallDir(home, "race-app")
+	seedFakeRunner(t, host, home, RunnerRecord{ID: "race-app", Dir: dir, Mode: RunnerModeHost}, seedRunnerOptions{
+		createDir:   true,
+		createPlist: true,
+		dotRunner:   opsDotRunner("11", "race-agent", "https://github.com/acme/demo"),
+		launchd:     &LaunchdStatus{Loaded: true, PID: 300, State: "running"},
+	})
+	host.files[filepath.Join(dir, "config.sh")] = []byte("#!/bin/sh\n")
+	gh, _ := newReleaseGitHubForOps(t, makeRunnerTarGz(t))
+	baseRT := gh.HTTPClient.Transport
+	gh.HTTPClient.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if strings.HasPrefix(r.URL.Path, "/download/") {
+			host.busy[dir] = 999
+		}
+		return baseRT.RoundTrip(r)
+	})
+	mgr, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeHost: host}, gh)
+	rec, err := mgr.Update(UpdateOptions{ID: "race-app"})
+	if !errors.Is(err, ErrRunnerBusy) || rec.ExitCode != 3 || len(host.bootouts) != 0 {
+		t.Fatalf("update must abort with busy rc=3 before bootout: err=%v rc=%d bootouts=%v", err, rec.ExitCode, host.bootouts)
+	}
+
+	delete(host.busy, dir)
+	ghRemove := &GitHubClient{
+		GHTokenFn: func(string) (string, error) { return "gh_test", nil },
+		HTTPClient: &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				host.busy[dir] = 1001
+				return &http.Response{
+					StatusCode: http.StatusCreated,
+					Body:       io.NopCloser(strings.NewReader(`{"token":"rm-tok-race"}`)),
+					Header:     make(http.Header),
+				}, nil
+			}),
+		},
+	}
+	mgr.GitHub = ghRemove
+	rmRec, rmErr := mgr.Remove("race-app", RemoveOptions{})
+	if !errors.Is(rmErr, ErrRunnerBusy) || rmRec.ExitCode != 3 || len(host.bootouts) != 0 {
+		t.Fatalf("remove must abort with busy rc=3 before bootout: err=%v rc=%d bootouts=%v", rmErr, rmRec.ExitCode, host.bootouts)
 	}
 }

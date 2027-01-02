@@ -207,24 +207,42 @@ func TestSSHRunContextKeepsHealthySocketAndRunsCommandOnce(t *testing.T) {
 	}
 }
 
-func TestSSHControlArgsSecurityAndBounds(t *testing.T) {
-	shortHome := filepath.Join("/tmp", fmt.Sprintf("aqcm-%d", os.Getpid()))
-	t.Cleanup(func() { _ = os.RemoveAll(shortHome) })
-	args := sshControlArgsForHome(shortHome, "e2e", "/keys/id_e2e_local")
-	if len(args) != 6 || args[1] != "ControlMaster=auto" || args[3] != "ControlPersist=60" {
-		t.Fatalf("unexpected control args: %v", args)
+func sshControlOptionValue(args []string, key string) (string, bool) {
+	prefix := key + "="
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == "-o" && strings.HasPrefix(args[i+1], prefix) {
+			return strings.TrimPrefix(args[i+1], prefix), true
+		}
 	}
-	sock := strings.TrimPrefix(args[5], "ControlPath=")
-	if len(sock) >= 96 || !strings.HasPrefix(sock, filepath.Join(shortHome, ".cache", "aquarun", "ssh")+string(os.PathSeparator)) {
+	return "", false
+}
+
+func TestSSHControlArgsSecurityAndBounds(t *testing.T) {
+	shortHome := shortTempHome(t)
+	args := sshControlArgsForHome(shortHome, "e2e", "/keys/id_e2e_local")
+	if master, ok := sshControlOptionValue(args, "ControlMaster"); !ok || master != "auto" {
+		t.Fatalf("expected ControlMaster=auto in %v", args)
+	}
+	if persist, ok := sshControlOptionValue(args, "ControlPersist"); !ok || persist != "60" {
+		t.Fatalf("expected ControlPersist=60 in %v", args)
+	}
+	sock, ok := sshControlOptionValue(args, "ControlPath")
+	if !ok || len(sock) >= 96 || !strings.HasPrefix(sock, filepath.Join(shortHome, ".cache", "aquarun", "ssh")+string(os.PathSeparator)) {
 		t.Fatalf("unexpected control socket path %q (len=%d)", sock, len(sock))
 	}
 	info, err := os.Stat(filepath.Dir(sock))
 	if err != nil || info.Mode().Perm() != 0o700 {
 		t.Fatalf("control socket dir must be 0700: err=%v perm=%o", err, info.Mode().Perm())
 	}
-	other := sshControlArgsForHome(shortHome, "e2e", "/keys/other_key")
-	if len(other) == 6 && other[5] == args[5] {
-		t.Fatalf("distinct SSH keys must not share ControlPath: %v vs %v", args, other)
+	otherKeyArgs := sshControlArgsForHome(shortHome, "e2e", "/keys/other_key")
+	otherKeySock, _ := sshControlOptionValue(otherKeyArgs, "ControlPath")
+	if otherKeySock == "" || otherKeySock == sock {
+		t.Fatalf("distinct SSH keys must not share ControlPath: %q vs %q", sock, otherKeySock)
+	}
+	otherUserArgs := sshControlArgsForHome(shortHome, "e2e2", "/keys/id_e2e_local")
+	otherUserSock, _ := sshControlOptionValue(otherUserArgs, "ControlPath")
+	if otherUserSock == "" || otherUserSock == sock {
+		t.Fatalf("distinct users must not share ControlPath: %q vs %q", sock, otherUserSock)
 	}
 	longHome := "/" + strings.Repeat("a", 90)
 	if got := sshControlArgsForHome(longHome, "e2e", "/keys/id_e2e_local"); got != nil {
