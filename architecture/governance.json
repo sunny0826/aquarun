@@ -103,6 +103,11 @@
       "enforced_by": "TestGovernanceRunnerHooksMustRouteThroughSafeSync"
     },
     {
+      "id": "GOV-011",
+      "name": "internal_agent_skills_boundary",
+      "enforced_by": "TestGovernanceInternalSkillsBoundary"
+    },
+    {
       "id": "ARCH-001",
       "name": "topology_bidirectional_verification",
       "enforced_by": "TestTopologyBidirectionalVerification"
