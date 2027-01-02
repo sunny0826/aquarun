@@ -277,11 +277,13 @@ func TestContractSyncBackAdmissionJitterAndRFBCanary(t *testing.T) {
 			t.Fatal("cryptoRandUnitFloat must produce non-constant samples")
 		}
 
-		now := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+		baseNow := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+		currentNow := baseNow
 		seq := []float64{0.0, 1.0}
 		idx := 0
+		dials := map[string]int{}
 		mgr := NewRFBKeepaliveManager(nil)
-		mgr.NowFn = func() time.Time { return now }
+		mgr.NowFn = func() time.Time { return currentNow }
 		mgr.HasKeychainFn = func(string) bool { return true }
 		mgr.ReadKeychainFn = func(string) (string, error) { return "secret", nil }
 		mgr.IsLockedFn = func(string) bool { return true }
@@ -290,15 +292,39 @@ func TestContractSyncBackAdmissionJitterAndRFBCanary(t *testing.T) {
 			idx++
 			return u
 		}
-		mgr.ConnectFn = func(context.Context, RFBClientOptions) (RFBKeepaliveSession, bool, error) {
+		mgr.ConnectFn = func(_ context.Context, opts RFBClientOptions) (RFBKeepaliveSession, bool, error) {
+			dials[opts.User]++
 			return nil, false, errors.New("transient dial error")
 		}
 
-		_ = mgr.EnsureUsers(context.Background(), []string{"offscreen_a", "offscreen_b"})
-		tA := mgr.entries["offscreen_a"].nextAttemptAt
-		tB := mgr.entries["offscreen_b"].nextAttemptAt
-		if !tA.Equal(now.Add(24*time.Second)) || !tB.Equal(now.Add(36*time.Second)) {
-			t.Fatalf("expected staggered jitter backoff 24s and 36s, got %v and %v", tA.Sub(now), tB.Sub(now))
+		users := []string{"offscreen_a", "offscreen_b"}
+		st0 := mgr.EnsureUsers(context.Background(), users)
+		if dials["offscreen_a"] != 1 || dials["offscreen_b"] != 1 || st0["offscreen_a"].State != HeadlessStateError || st0["offscreen_b"].State != HeadlessStateError {
+			t.Fatalf("expected initial dial errors for both users: dials=%v statuses=%+v", dials, st0)
+		}
+
+		currentNow = baseNow.Add(23 * time.Second)
+		st23 := mgr.EnsureUsers(context.Background(), users)
+		if dials["offscreen_a"] != 1 || dials["offscreen_b"] != 1 || st23["offscreen_a"].State != HeadlessStateBackoff || st23["offscreen_b"].State != HeadlessStateBackoff {
+			t.Fatalf("expected both users in backoff at +23s: dials=%v statuses=%+v", dials, st23)
+		}
+
+		currentNow = baseNow.Add(24 * time.Second)
+		st24 := mgr.EnsureUsers(context.Background(), users)
+		if dials["offscreen_a"] != 2 || dials["offscreen_b"] != 1 || st24["offscreen_a"].State != HeadlessStateError || st24["offscreen_b"].State != HeadlessStateBackoff {
+			t.Fatalf("expected offscreen_a retry at +24s and offscreen_b still in backoff: dials=%v statuses=%+v", dials, st24)
+		}
+
+		currentNow = baseNow.Add(35 * time.Second)
+		st35 := mgr.EnsureUsers(context.Background(), users)
+		if dials["offscreen_b"] != 1 || st35["offscreen_b"].State != HeadlessStateBackoff {
+			t.Fatalf("expected offscreen_b still in backoff at +35s: dials=%v statuses=%+v", dials, st35)
+		}
+
+		currentNow = baseNow.Add(36 * time.Second)
+		st36 := mgr.EnsureUsers(context.Background(), users)
+		if dials["offscreen_b"] != 2 || st36["offscreen_b"].State != HeadlessStateError {
+			t.Fatalf("expected offscreen_b retry at +36s: dials=%v statuses=%+v", dials, st36)
 		}
 	})
 
@@ -342,8 +368,8 @@ func TestContractSyncBackAdmissionJitterAndRFBCanary(t *testing.T) {
 				}(conn)
 			}
 		}()
-		if _, err := ProbeRFBProtocolCanary(context.Background(), driftedLn.Addr().String()); err == nil || !strings.Contains(err.Error(), "security type 30") {
-			t.Fatalf("expected missing type 30 error, got %v", err)
+		if _, err := ProbeRFBProtocolCanary(context.Background(), driftedLn.Addr().String()); !errors.Is(err, ErrRFBCanarySecurityType) {
+			t.Fatalf("expected ErrRFBCanarySecurityType, got %v", err)
 		}
 		if chk := CheckRFBProtocolCanary(driftedLn.Addr().String()); chk.Status != "WARN" {
 			t.Fatalf("expected WARN for drifted RFB server, got %+v", chk)
@@ -375,8 +401,8 @@ func TestContractSyncBackAdmissionJitterAndRFBCanary(t *testing.T) {
 				}(conn)
 			}
 		}()
-		if _, err := ProbeRFBProtocolCanary(context.Background(), badDHLn.Addr().String()); err == nil || !strings.Contains(err.Error(), "DH key length") {
-			t.Fatalf("expected invalid DH key length error, got %v", err)
+		if _, err := ProbeRFBProtocolCanary(context.Background(), badDHLn.Addr().String()); !errors.Is(err, ErrRFBCanaryDHParams) {
+			t.Fatalf("expected ErrRFBCanaryDHParams for invalid DH key length, got %v", err)
 		}
 	})
 }

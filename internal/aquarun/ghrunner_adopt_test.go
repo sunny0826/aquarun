@@ -319,9 +319,9 @@ func TestAdoptFullInPlaceMigration(t *testing.T) {
 	if string(host.files[runsvcDst]) != string(host.files[filepath.Join(dir, "bin", "runsvc.sh")]) {
 		t.Fatal("runsvc.sh content does not match bin/runsvc.sh")
 	}
-	envContent := string(host.files[filepath.Join(dir, ".env")])
-	if !strings.Contains(envContent, "EXISTING=keep") || !strings.Contains(envContent, "NEW_VAR=1") {
-		t.Fatalf("existing .env was not preserved/merged: %q", envContent)
+	dotEnv := ParseDotEnv(string(host.files[filepath.Join(dir, ".env")]))
+	if dotEnv["EXISTING"] != "keep" || dotEnv["NEW_VAR"] != "1" {
+		t.Fatalf("existing .env was not preserved/merged: %+v", dotEnv)
 	}
 	if !host.hasFile(filepath.Join(dir, ".path")) {
 		t.Fatal("expected .path to be written")
@@ -330,8 +330,8 @@ func TestAdoptFullInPlaceMigration(t *testing.T) {
 	if !host.hasFile(newPlistPath) || !host.hasFile(RunnerDescriptorPath(home, "my-app")) {
 		t.Fatal("new plist/descriptor missing")
 	}
-	if !strings.Contains(string(host.files[newPlistPath]), "NEW_VAR") {
-		t.Fatal("new plist missing merged env")
+	if plistEnv := parsePlistEnvMapForTest(t, host.files[newPlistPath]); plistEnv["NEW_VAR"] != "1" {
+		t.Fatalf("new plist missing merged env: %+v", plistEnv)
 	}
 	if len(host.bootstrapped) != 1 || host.bootstrapped[0] != newPlistPath {
 		t.Fatalf("expected bootstrap of new plist, got %+v", host.bootstrapped)
@@ -1017,8 +1017,15 @@ func TestListDiscoverAndPlanSurfaceLegacyRunners(t *testing.T) {
 		t.Fatalf("unexpected suggested adopt command:\ngot:  %q\nwant: %q", item.SuggestedAdoptCommand, wantLegacyCmd)
 	}
 	rawJSON, err := json.Marshal(listed)
-	if err != nil || !strings.Contains(string(rawJSON), `"discovered"`) {
-		t.Fatalf("list --discover JSON must include discovered field: err=%v json=%s", err, rawJSON)
+	if err != nil {
+		t.Fatalf("marshal list --discover JSON: %v", err)
+	}
+	var listedObj map[string]any
+	if err := json.Unmarshal(rawJSON, &listedObj); err != nil {
+		t.Fatalf("unmarshal list --discover JSON: %v", err)
+	}
+	if disc, ok := listedObj["discovered"].([]any); !ok || len(disc) != 1 {
+		t.Fatalf("list --discover JSON missing discovered array: %s", rawJSON)
 	}
 
 	plan, err := mgr.Plan(PlanOptions{})

@@ -134,27 +134,28 @@ func TestGovernanceUpReconcileCoversMutableConfigFields(t *testing.T) {
 		t.Fatalf("parse ghrunner_up.go: %v", err)
 	}
 	upFields := map[string]bool{}
-	for _, decl := range upFile.Decls {
-		gen, ok := decl.(*ast.GenDecl)
-		if !ok || gen.Tok != token.TYPE {
-			continue
+	ast.Inspect(upFile, func(n ast.Node) bool {
+		ts, ok := n.(*ast.TypeSpec)
+		if !ok || ts.Name.Name != "UpOptions" {
+			return true
 		}
-		for _, spec := range gen.Specs {
-			ts, ok := spec.(*ast.TypeSpec)
-			if !ok || ts.Name.Name != "UpOptions" {
-				continue
-			}
-			st, ok := ts.Type.(*ast.StructType)
-			if !ok {
-				continue
-			}
-			for _, field := range st.Fields.List {
-				for _, name := range field.Names {
-					upFields[name.Name] = true
+		st, ok := ts.Type.(*ast.StructType)
+		if !ok {
+			return false
+		}
+		for _, field := range st.Fields.List {
+			if len(field.Names) == 0 {
+				if id, ok := field.Type.(*ast.Ident); ok {
+					upFields[id.Name] = true
 				}
+				continue
+			}
+			for _, name := range field.Names {
+				upFields[name.Name] = true
 			}
 		}
-	}
+		return false
+	})
 	if len(upFields) == 0 {
 		t.Fatal("UpOptions struct not found in internal/aquarun/ghrunner_up.go")
 	}
@@ -201,10 +202,12 @@ func TestGovernanceUpReconcileCoversMutableConfigFields(t *testing.T) {
 		t.Fatal("reconcileUpExistingConfig not found in internal/aquarun/ghrunner_up_support.go")
 	}
 	optsParamName := ""
-	for _, param := range targetFn.Type.Params.List {
-		if id, ok := param.Type.(*ast.Ident); ok && id.Name == "UpOptions" && len(param.Names) > 0 {
-			optsParamName = param.Names[0].Name
-			break
+	if targetFn.Type != nil && targetFn.Type.Params != nil {
+		for _, param := range targetFn.Type.Params.List {
+			if id, ok := param.Type.(*ast.Ident); ok && id.Name == "UpOptions" && len(param.Names) > 0 {
+				optsParamName = param.Names[0].Name
+				break
+			}
 		}
 	}
 	if optsParamName == "" {
@@ -238,27 +241,43 @@ func TestGovernanceUpReconcileCoversMutableConfigFields(t *testing.T) {
 
 func TestGovernanceGitHubClientUsesRetryHelper(t *testing.T) {
 	root := repoRoot(t)
-	rel := "internal/aquarun/ghrunner_github.go"
-	path := filepath.Join(root, "internal", "aquarun", "ghrunner_github.go")
-	fset := token.NewFileSet()
-	file, err := parser.ParseFile(fset, path, nil, 0)
+	dir := filepath.Join(root, "internal", "aquarun")
+	entries, err := os.ReadDir(dir)
 	if err != nil {
-		t.Fatalf("parse ghrunner_github.go: %v", err)
+		t.Fatalf("read internal/aquarun: %v", err)
 	}
 	var violations []string
-	walkFileCalls(file, func(enclosing string, call *ast.CallExpr) {
-		if enclosing == "doWithRetry" {
-			return
+	checked := 0
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasPrefix(name, "ghrunner_github") || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
 		}
-		sel, ok := call.Fun.(*ast.SelectorExpr)
-		if !ok {
-			return
+		checked++
+		rel := filepath.ToSlash(filepath.Join("internal/aquarun", name))
+		path := filepath.Join(dir, name)
+		fset := token.NewFileSet()
+		file, err := parser.ParseFile(fset, path, nil, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", name, err)
 		}
-		switch sel.Sel.Name {
-		case "Do", "Get", "Post", "Head", "PostForm":
-			violations = append(violations, formatGatePos(rel, fset, call.Pos())+" func "+enclosing+" invokes HTTP "+sel.Sel.Name+" directly without doWithRetry")
-		}
-	})
+		walkFileCalls(file, func(enclosing string, call *ast.CallExpr) {
+			if enclosing == "doWithRetry" {
+				return
+			}
+			sel, ok := call.Fun.(*ast.SelectorExpr)
+			if !ok {
+				return
+			}
+			switch sel.Sel.Name {
+			case "Do", "Get", "Post", "Head", "PostForm":
+				violations = append(violations, formatGatePos(rel, fset, call.Pos())+" func "+enclosing+" invokes HTTP "+sel.Sel.Name+" directly without doWithRetry")
+			}
+		})
+	}
+	if checked == 0 {
+		t.Fatal("expected at least one ghrunner_github*.go production file")
+	}
 	if len(violations) > 0 {
 		t.Fatalf("bare GitHub HTTP calls bypass transient retry guard:\n  %s", strings.Join(violations, "\n  "))
 	}

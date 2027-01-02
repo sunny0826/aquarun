@@ -303,7 +303,7 @@ func (m *RunnerManager) repairWatchdogPlistBinary(host RunnerHost, home string, 
 			LogPath:      WatchdogLogPath(home),
 		}
 	}
-	binPath, stagedChanged, binErr := resolveWatchdogBinary(host, home, m.AquarunBin, false)
+	binPath, stagedChanged, binErr := resolveWatchdogBinary(host, home, m.resolveAquarunBin(), false)
 	if binErr != nil {
 		return false, binErr
 	}
@@ -366,7 +366,7 @@ func (m *RunnerManager) WatchdogStart(opts WatchdogOptions) (RunnerReceipt, erro
 	plistPath := WatchdogPlistPath(home)
 	logPath := WatchdogLogPath(home)
 
-	binPath, stagedChanged, binErr := resolveWatchdogBinary(host, home, m.AquarunBin, opts.DryRun)
+	binPath, stagedChanged, binErr := resolveWatchdogBinary(host, home, m.resolveAquarunBin(), opts.DryRun)
 	if binErr != nil {
 		return failRunnerReceipt(rec, binErr, 1)
 	}

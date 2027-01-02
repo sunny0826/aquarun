@@ -201,8 +201,12 @@ func contractRunnerUIUnauthenticatedRequests(t *testing.T) {
 	for _, tc := range cases {
 		resp, raw := uiRequest(t, srv, tc.method, tc.path, tc.body, tc.hdrs)
 		uiExpectStatus(t, resp, raw, http.StatusUnauthorized)
-		if !strings.Contains(string(raw), `"ok":false`) {
-			t.Fatalf("expected JSON error body, got %s", string(raw))
+		var errBody struct {
+			OK bool `json:"ok"`
+		}
+		uiDecode(t, raw, &errBody)
+		if errBody.OK {
+			t.Fatalf("expected JSON error body with ok=false, got %s", string(raw))
 		}
 	}
 	if len(host.bootstrapped) != 0 {
@@ -226,18 +230,16 @@ func contractRunnerUITokenExchangeCookie(t *testing.T) {
 	if loc := resp.Header.Get("Location"); loc != "/" {
 		t.Fatalf("token entry must redirect to / without token, got %q", loc)
 	}
-	cookies := resp.Header.Values("Set-Cookie")
-	if len(cookies) == 0 {
-		t.Fatal("expected Set-Cookie on token exchange")
+	cookies := resp.Cookies()
+	if len(cookies) != 1 {
+		t.Fatalf("expected 1 Set-Cookie on token exchange, got %d", len(cookies))
 	}
 	cookie := cookies[0]
-	for _, want := range []string{"aquarun_ui_session=" + srv.SessionToken, "Path=/", "HttpOnly", "SameSite=Strict"} {
-		if !strings.Contains(cookie, want) {
-			t.Fatalf("Set-Cookie %q missing %q", cookie, want)
-		}
+	if cookie.Name != "aquarun_ui_session" || cookie.Value != srv.SessionToken || cookie.Path != "/" || !cookie.HttpOnly || cookie.SameSite != http.SameSiteStrictMode {
+		t.Fatalf("unexpected session cookie: %+v", cookie)
 	}
-	if strings.Contains(cookie, "Secure") {
-		t.Fatalf("loopback cookie should remain usable over http: %q", cookie)
+	if cookie.Secure {
+		t.Fatalf("loopback cookie should remain usable over http: %+v", cookie)
 	}
 
 	badResp, badRaw := uiRequest(t, srv, http.MethodGet, "/?token=deadbeef", nil, nil)

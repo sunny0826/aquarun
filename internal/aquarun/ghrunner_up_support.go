@@ -3,6 +3,7 @@ package aquarun
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 )
@@ -477,7 +478,7 @@ func planUpConfigReconcile(host RunnerHost, home string, cur RunnerRecord, ov up
 	extraPathsChanged := false
 	if wantExtraPathsExplicit {
 		merged := mergeExtraPaths(nextExtraPaths, cleanExtraPaths(ov.ExtraPaths))
-		if !equalStringSlices(merged, nextExtraPaths) {
+		if !slices.Equal(merged, nextExtraPaths) {
 			nextExtraPaths = merged
 			extraPathsChanged = true
 		}
@@ -486,7 +487,7 @@ func planUpConfigReconcile(host RunnerHost, home string, cur RunnerRecord, ov up
 	if wantUnsetExtraPathsExplicit {
 		removeExtraPathList = cleanExtraPaths(ov.UnsetExtraPaths)
 		filtered := removeExtraPaths(nextExtraPaths, removeExtraPathList)
-		if !equalStringSlices(filtered, nextExtraPaths) {
+		if !slices.Equal(filtered, nextExtraPaths) {
 			nextExtraPaths = filtered
 			extraPathsChanged = true
 		}
@@ -641,7 +642,7 @@ func (m *RunnerManager) reconcileUpExistingConfig(matched RunnerView, target Git
 	loc.record = nextRecord
 
 	syncChanges, syncErr := reconcileRunnerManagedState(loc.entry.host, loc.home, &loc.record, runnerManagedSyncOptions{
-		AquarunBin:                 m.AquarunBin,
+		AquarunBin:                 m.resolveAquarunBin(),
 		RemoveEnvKeys:              plan.removeEnvKeys,
 		RemoveExtraPaths:           plan.removeExtraPaths,
 		RecordDotEnvChange:         plan.envChanged || plan.hooksChanged || plan.isolateChanged,

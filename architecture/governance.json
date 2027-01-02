@@ -10,6 +10,7 @@
     "0": "success",
     "1": "runtime_or_check_failure",
     "2": "usage_or_precondition_error",
+    "3": "runner_busy",
     "75": "offscreen_unavailable_refuse_hijack",
     "124": "execution_or_lock_timeout",
     "130": "signal_interrupted"

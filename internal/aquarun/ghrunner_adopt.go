@@ -971,7 +971,7 @@ func (m *RunnerManager) adoptOne(entry runnerHostEntry, opts AdoptOptions, dir s
 		changes = append(changes, RunnerChange{Kind: "dir", Action: "create", Target: RunnerIsolatedRootDir(dir), Summary: "Created isolated tmp/cache directories (0700)"})
 	}
 	if !opts.NoJobHooks {
-		hookChanges, hookErr := syncRunnerHookScripts(host, dir, m.AquarunBin, id, sessionType, minFreeGB)
+		hookChanges, hookErr := syncRunnerHookScripts(host, dir, m.resolveAquarunBin(), id, sessionType, minFreeGB)
 		if hookErr != nil {
 			return abort(fmt.Errorf("sync runner hook scripts: %w", hookErr))
 		}
@@ -1091,7 +1091,7 @@ func (m *RunnerManager) adoptOne(entry runnerHostEntry, opts AdoptOptions, dir s
 		CreatedAt:           m.now().UTC().Format(time.RFC3339),
 	}
 	syncChanges, syncErr := reconcileRunnerManagedState(host, home, &record, runnerManagedSyncOptions{
-		AquarunBin:          m.AquarunBin,
+		AquarunBin:          m.resolveAquarunBin(),
 		SkipIsolated:        true,
 		SkipHooks:           true,
 		RemoveEnvKeys:       opts.UnsetEnv,

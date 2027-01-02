@@ -136,23 +136,77 @@ func extractActionRunScript(t *testing.T) string {
 	if err != nil {
 		t.Fatalf("read action.yml: %v", err)
 	}
-	marker := "      run: |\n"
-	idx := strings.Index(string(raw), marker)
-	if idx < 0 {
-		t.Fatal("could not find run block in action.yml")
-	}
-	block := string(raw)[idx+len(marker):]
-	var lines []string
-	for _, line := range strings.Split(block, "\n") {
-		if after, ok := strings.CutPrefix(line, "        "); ok {
-			lines = append(lines, after)
-		} else if strings.TrimSpace(line) == "" {
-			lines = append(lines, "")
-		} else {
-			break
+	lines := strings.Split(string(raw), "\n")
+	inExecStep := false
+	runIndent := -1
+	blockIndent := -1
+	var out []string
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		indent := len(line) - len(strings.TrimLeft(line, " "))
+		if runIndent >= 0 {
+			if trimmed == "" {
+				out = append(out, "")
+				continue
+			}
+			if indent <= runIndent {
+				break
+			}
+			if blockIndent < 0 {
+				blockIndent = indent
+			}
+			if len(line) >= blockIndent {
+				out = append(out, line[blockIndent:])
+			} else {
+				out = append(out, trimmed)
+			}
+			continue
+		}
+		if trimmed == "- id: exec" {
+			inExecStep = true
+			continue
+		}
+		if inExecStep && trimmed == "run: |" {
+			runIndent = indent
 		}
 	}
-	return strings.Join(lines, "\n")
+	if len(out) == 0 {
+		t.Fatal("could not find id: exec run: | block in action.yml")
+	}
+	return strings.Join(out, "\n")
+}
+
+func parseActionInputKeys(t *testing.T) map[string]bool {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join("..", "..", "action.yml"))
+	if err != nil {
+		t.Fatalf("read action.yml: %v", err)
+	}
+	keys := map[string]bool{}
+	inInputs := false
+	keyIndent := -1
+	for _, line := range strings.Split(string(raw), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		indent := len(line) - len(strings.TrimLeft(line, " "))
+		if indent == 0 {
+			inInputs = trimmed == "inputs:"
+			keyIndent = -1
+			continue
+		}
+		if !inInputs {
+			continue
+		}
+		if keyIndent < 0 {
+			keyIndent = indent
+		}
+		if indent == keyIndent && strings.HasSuffix(trimmed, ":") {
+			keys[strings.TrimSuffix(trimmed, ":")] = true
+		}
+	}
+	return keys
 }
 
 func TestActionYmlForegroundExtraPathsOrderAndTilde(t *testing.T) {
@@ -203,13 +257,10 @@ func TestActionYmlForegroundExtraPathsOrderAndTilde(t *testing.T) {
 
 func TestActionYmlAutoInstallOptions(t *testing.T) {
 	script := extractActionRunScript(t)
-	rawAction, err := os.ReadFile(filepath.Join("..", "..", "action.yml"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, inputKey := range []string{"auto-install:", "aquarun-version:"} {
-		if !strings.Contains(string(rawAction), inputKey) {
-			t.Fatalf("expected action.yml to declare input %q", inputKey)
+	inputs := parseActionInputKeys(t)
+	for _, inputKey := range []string{"auto-install", "aquarun-version"} {
+		if !inputs[inputKey] {
+			t.Fatalf("expected action.yml inputs section to declare %q, got %v", inputKey, inputs)
 		}
 	}
 

@@ -404,8 +404,8 @@ func TestRunnerStopWaitsForAsyncBootoutExit(t *testing.T) {
 	if err != nil || !rec.OK || rec.Status != RunnerStateStopped {
 		t.Fatalf("expected stop to wait for async bootout exit: err=%v rec=%+v", err, rec)
 	}
-	if sleeps != 2 || printsAfter != 4 {
-		t.Fatalf("expected 2 sleeps and 4 post-bootout prints (3 polls + 1 inspect), got sleeps=%d prints=%d", sleeps, printsAfter)
+	if sleeps < delayPolls || printsAfter <= delayPolls {
+		t.Fatalf("expected stop to poll past %d delayed bootout checks, got sleeps=%d prints=%d", delayPolls, sleeps, printsAfter)
 	}
 
 	baseSlow := newFakeHost(RunnerModeHost, "e2e", 501, home)

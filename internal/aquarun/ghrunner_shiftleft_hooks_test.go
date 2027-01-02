@@ -13,14 +13,7 @@ import (
 
 func parseWatchdogPlistBinaryForTest(t *testing.T, plistBytes []byte) string {
 	t.Helper()
-	parsed, err := parsePlistXML(plistBytes)
-	if err != nil {
-		t.Fatalf("parse watchdog plist: %v\n%s", err, string(plistBytes))
-	}
-	dict, ok := parsed.(map[string]any)
-	if !ok {
-		t.Fatalf("watchdog plist root is %T", parsed)
-	}
+	dict := parsePlistDictForTest(t, plistBytes)
 	args, ok := dict["ProgramArguments"].([]any)
 	if !ok || len(args) == 0 {
 		t.Fatalf("watchdog plist missing ProgramArguments: %+v", dict)
@@ -353,9 +346,6 @@ func TestShiftLeftRunnerHookBinaryIntegrity(t *testing.T) {
 
 	t.Run("self_executable_ephemeral_without_configured_bin_stages_cleanly", func(t *testing.T) {
 		tmpBin := createEphemeralVerifyBinary(t, "aquarun-verify-selfexe")
-		prevSelf := selfExecutableFn
-		selfExecutableFn = func() (string, error) { return tmpBin, nil }
-		defer func() { selfExecutableFn = prevSelf }()
 
 		home := "/Users/e2e"
 		host := newFakeHost(RunnerModeOffscreen, "e2e", 502, home)
@@ -377,11 +367,12 @@ func TestShiftLeftRunnerHookBinaryIntegrity(t *testing.T) {
 		mgr.FlagMode = RunnerModeOffscreen
 		mgr.FlagUser = "e2e"
 		mgr.AquarunBin = ""
+		mgr.SelfExecutableFn = func() (string, error) { return tmpBin, nil }
 		mgr.Sleep = func(time.Duration) {}
 
 		rec, err := mgr.Restart("self-test", false, 0, false, false)
 		if err != nil || !rec.OK {
-			t.Fatalf("Restart with empty AquarunBin and ephemeral selfExecutableFn failed: err=%v rec=%+v", err, rec)
+			t.Fatalf("Restart with empty AquarunBin and ephemeral SelfExecutableFn failed: err=%v rec=%+v", err, rec)
 		}
 		staged := RunnerStagedBinaryPath(dir)
 		if !host.hasFile(staged) {
@@ -679,24 +670,24 @@ func TestShiftLeftRunnerHookBinaryIntegrity(t *testing.T) {
 			t.Fatalf("initial WatchdogStart failed: err=%v rec=%+v", err, rec)
 		}
 		readArgs := func() []any {
-			parsed, err := parsePlistXML(host.files[WatchdogPlistPath(home)])
-			if err != nil {
-				t.Fatalf("parse watchdog plist: %v", err)
-			}
-			return parsed.(map[string]any)["ProgramArguments"].([]any)
+			return parsePlistDictForTest(t, host.files[WatchdogPlistPath(home)])["ProgramArguments"].([]any)
 		}
 		before := readArgs()
 		if before[0] != WatchdogStagedBinaryPath(home) {
 			t.Fatalf("expected staged binary in initial plist, got %v", before)
 		}
+		if err := host.Remove(WatchdogStagedBinaryPath(home)); err != nil {
+			t.Fatalf("remove staged watchdog binary: %v", err)
+		}
 
-		repairMgr, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeHost: host}, nil)
+		gh := &GitHubClient{GHTokenFn: func(string) (string, error) { return "gh-token", nil }}
+		repairMgr, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeHost: host}, gh)
 		repairMgr.WatchdogHost = host
 		repairMgr.AquarunBin = "/usr/local/bin/aquarun"
 		repairMgr.Sleep = func(time.Duration) {}
-		repaired, err := repairMgr.repairWatchdogPlistBinary(host, home, repairMgr.InspectWatchdogStatus(), false)
-		if err != nil || !repaired {
-			t.Fatalf("repairWatchdogPlistBinary failed: repaired=%t err=%v", repaired, err)
+		report, err := repairMgr.DoctorFix()
+		if err != nil || !report.OK {
+			t.Fatalf("DoctorFix watchdog binary repair failed: err=%v report=%+v", err, report)
 		}
 		after := readArgs()
 		if after[0] != "/usr/local/bin/aquarun" || !reflect.DeepEqual(before[1:], after[1:]) {

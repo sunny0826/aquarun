@@ -16,6 +16,12 @@ const (
 	expectedAppleRFBBanner  = "RFB 003.889"
 )
 
+var (
+	ErrRFBCanaryBanner       = errors.New("unexpected RFB canary banner")
+	ErrRFBCanarySecurityType = errors.New("RFB security type 30 not offered")
+	ErrRFBCanaryDHParams     = errors.New("invalid RFB canary DH parameters")
+)
+
 type RFBCanaryResult struct {
 	Banner          string
 	SecurityTypes   []byte
@@ -89,7 +95,7 @@ func dialAppleRFBDHChallenge(ctx context.Context, addr string, dialTimeout, hand
 	}
 	bannerText := strings.TrimRight(string(banner[:]), "\r\n")
 	if bannerText != expectedAppleRFBBanner {
-		return fail(RFBCanaryResult{}, fmt.Errorf("unexpected RFB banner %q (want %q)", bannerText, expectedAppleRFBBanner))
+		return fail(RFBCanaryResult{}, fmt.Errorf("%w %q (want %q)", ErrRFBCanaryBanner, bannerText, expectedAppleRFBBanner))
 	}
 	if _, err := conn.Write([]byte("RFB 003.889\n")); err != nil {
 		return fail(RFBCanaryResult{}, fmt.Errorf("write RFB version: %w", err))
@@ -117,7 +123,7 @@ func dialAppleRFBDHChallenge(ctx context.Context, addr string, dialTimeout, hand
 		}
 	}
 	if !res.SupportsAppleDH {
-		return fail(res, fmt.Errorf("RFB security type 30 not offered (%v)", secTypes))
+		return fail(res, fmt.Errorf("%w (%v)", ErrRFBCanarySecurityType, secTypes))
 	}
 
 	if _, err := conn.Write([]byte{rfbSecurityTypeAppleDH}); err != nil {
@@ -128,14 +134,14 @@ func dialAppleRFBDHChallenge(ctx context.Context, addr string, dialTimeout, hand
 		return fail(res, fmt.Errorf("read RFB DH generator: %w", err))
 	}
 	if gen < 2 {
-		return fail(res, fmt.Errorf("invalid RFB DH generator %d", gen))
+		return fail(res, fmt.Errorf("%w: generator %d", ErrRFBCanaryDHParams, gen))
 	}
 	keyLen, err := rfbReadU16(conn)
 	if err != nil {
 		return fail(res, fmt.Errorf("read RFB DH key length: %w", err))
 	}
 	if keyLen < 64 || keyLen > 1024 {
-		return fail(res, fmt.Errorf("unsupported RFB DH key length %d", keyLen))
+		return fail(res, fmt.Errorf("%w: key length %d", ErrRFBCanaryDHParams, keyLen))
 	}
 	dhPayload := make([]byte, int(keyLen)*2)
 	if _, err := io.ReadFull(conn, dhPayload); err != nil {
@@ -145,11 +151,11 @@ func dialAppleRFBDHChallenge(ctx context.Context, addr string, dialTimeout, hand
 	serverPub := new(big.Int).SetBytes(dhPayload[keyLen:])
 	maxPriv := new(big.Int).Sub(prime, big.NewInt(3))
 	if maxPriv.Sign() <= 0 {
-		return fail(res, errors.New("invalid RFB DH prime"))
+		return fail(res, fmt.Errorf("%w: prime", ErrRFBCanaryDHParams))
 	}
 	maxPub := new(big.Int).Sub(prime, big.NewInt(1))
 	if serverPub.Cmp(big.NewInt(1)) <= 0 || serverPub.Cmp(maxPub) >= 0 {
-		return fail(res, errors.New("invalid RFB DH server public key"))
+		return fail(res, fmt.Errorf("%w: server public key", ErrRFBCanaryDHParams))
 	}
 	res.DHGenerator = gen
 	res.DHKeyBytes = keyLen

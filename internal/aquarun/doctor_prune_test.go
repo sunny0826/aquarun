@@ -202,31 +202,55 @@ func TestPruneStaleRemoteBinariesZshEmptyRunsAndEmptyBin(t *testing.T) {
 
 func TestEnsureRemoteBinaryPrunesOnHitAndUpload(t *testing.T) {
 	sharedRoot := t.TempDir()
-	var hitCmds []string
-	_, err := ensureRemoteBinary("e2e", "/tmp/k", sharedRoot, func(user, sshKey, remoteCmd string, stdin []byte) ([]byte, error) {
-		hitCmds = append(hitCmds, remoteCmd)
-		return []byte("READY\n"), nil
-	})
-	if err != nil {
-		t.Fatalf("ensureRemoteBinary hit failed: %v", err)
+	binDir := filepath.Join(sharedRoot, "bin")
+	runsDir := filepath.Join(sharedRoot, "runs")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
 	}
-	if len(hitCmds) != 1 || !strings.Contains(hitCmds[0], "echo READY") || !strings.Contains(hitCmds[0], "grep -Fq") {
-		t.Fatalf("expected single check+prune command on hit, got %v", hitCmds)
+	if err := os.MkdirAll(runsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	staleHit := filepath.Join(binDir, "aquarun-aabbccddeeff")
+	if err := os.WriteFile(staleHit, []byte("stale"), 0o755); err != nil {
+		t.Fatal(err)
 	}
 
-	var missCmds []string
-	_, err = ensureRemoteBinary("e2e", "/tmp/k", sharedRoot, func(user, sshKey, remoteCmd string, stdin []byte) ([]byte, error) {
-		missCmds = append(missCmds, remoteCmd)
-		if len(missCmds) == 1 {
-			return nil, errors.New("missing")
-		}
-		return nil, nil
+	hitCalls := 0
+	binPath, err := ensureRemoteBinary("e2e", "/tmp/k", sharedRoot, func(user, sshKey, remoteCmd string, stdin []byte) ([]byte, error) {
+		hitCalls++
+		cmd := exec.Command("/bin/sh", "-c", remoteCmd)
+		cmd.Stdin = bytes.NewReader(stdin)
+		return cmd.CombinedOutput()
 	})
 	if err != nil {
 		t.Fatalf("ensureRemoteBinary upload failed: %v", err)
 	}
-	if len(missCmds) != 2 || !strings.Contains(missCmds[1], "mv ") || !strings.Contains(missCmds[1], "grep -Fq") {
-		t.Fatalf("expected upload+prune command on miss, got %v", missCmds)
+	if hitCalls != 2 {
+		t.Fatalf("expected miss check + upload command, got %d calls", hitCalls)
+	}
+	if _, statErr := os.Stat(binPath); statErr != nil {
+		t.Fatalf("uploaded binary missing at %s: %v", binPath, statErr)
+	}
+	if _, statErr := os.Stat(staleHit); !os.IsNotExist(statErr) {
+		t.Fatalf("stale binary must be pruned on upload, stat err=%v", statErr)
+	}
+
+	staleOnHit := filepath.Join(binDir, "aquarun-112233445566")
+	if err := os.WriteFile(staleOnHit, []byte("stale2"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cacheHitCalls := 0
+	gotHitPath, err := ensureRemoteBinary("e2e", "/tmp/k", sharedRoot, func(user, sshKey, remoteCmd string, stdin []byte) ([]byte, error) {
+		cacheHitCalls++
+		cmd := exec.Command("/bin/sh", "-c", remoteCmd)
+		cmd.Stdin = bytes.NewReader(stdin)
+		return cmd.CombinedOutput()
+	})
+	if err != nil || gotHitPath != binPath || cacheHitCalls != 1 {
+		t.Fatalf("expected single-RPC cache hit returning %s, got path=%s calls=%d err=%v", binPath, gotHitPath, cacheHitCalls, err)
+	}
+	if _, statErr := os.Stat(staleOnHit); !os.IsNotExist(statErr) {
+		t.Fatalf("stale binary must be pruned on cache hit, stat err=%v", statErr)
 	}
 }
 

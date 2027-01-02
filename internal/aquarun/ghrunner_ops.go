@@ -339,7 +339,7 @@ func (m *RunnerManager) updateRunnerOn(id, mode, user string, opts UpdateOptions
 	changes = append(changes, RunnerChange{Kind: "file", Action: "write", Target: versionPath, Summary: "Wrote .aquarun-version (" + targetVersion + ")"})
 
 	syncChanges, syncErr := reconcileRunnerManagedState(loc.entry.host, loc.home, &loc.record, runnerManagedSyncOptions{
-		AquarunBin:                 m.AquarunBin,
+		AquarunBin:                 m.resolveAquarunBin(),
 		MigrateLegacyPassthrough:   true,
 		SkipIsolated:               true,
 		WriteDescriptorBeforeFiles: true,
@@ -1374,7 +1374,7 @@ func (m *RunnerManager) doctorFix(skipHeadlessUnlock bool) (RunnerDoctorReport, 
 				hookErr = snapErr
 			} else {
 				hookChanges, hookErr = reconcileRunnerManagedState(loc.entry.host, loc.home, &loc.record, runnerManagedSyncOptions{
-					AquarunBin:                 fixMgr.AquarunBin,
+					AquarunBin:                 fixMgr.resolveAquarunBin(),
 					MigrateLegacyPassthrough:   true,
 					RecordDotEnvChange:         true,
 					WriteDescriptorBeforeFiles: true,
@@ -1408,7 +1408,7 @@ func (m *RunnerManager) doctorFix(skipHeadlessUnlock bool) (RunnerDoctorReport, 
 			hookChanges, hookErr = syncRunnerHookScripts(
 				loc.entry.host,
 				loc.record.Dir,
-				fixMgr.AquarunBin,
+				fixMgr.resolveAquarunBin(),
 				v.ID,
 				normalizeRunnerSessionTypeValue(loc.record.SessionType),
 				loc.record.MinFreeDiskGB,

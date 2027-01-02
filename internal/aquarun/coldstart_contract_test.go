@@ -266,8 +266,16 @@ func TestContractColdStartAgentOnboarding(t *testing.T) {
 			_, outDoc := contractCaptureOutput(t, func() int {
 				return RunDoctorWithOptions("aquarun_missing_doc_user", filepath.Join(t.TempDir(), "id_doc"), DefaultSharedRoot, true)
 			})
-			if !strings.Contains(outDoc, "aquarun init --non-interactive --json --user aquarun_missing_doc_user") {
-				t.Fatalf("doctor JSON missing non-interactive init fix:\n%s", outDoc)
+			var doc struct {
+				OK     bool          `json:"ok"`
+				Checks []DoctorCheck `json:"checks"`
+			}
+			if err := json.Unmarshal([]byte(outDoc), &doc); err != nil {
+				t.Fatalf("decode doctor JSON: %v\n%s", err, outDoc)
+			}
+			userChk := findDoctorCheck(doc.Checks, "Offscreen user")
+			if userChk == nil || !strings.Contains(userChk.Fix, "aquarun init --non-interactive --json --user aquarun_missing_doc_user") {
+				t.Fatalf("doctor JSON Offscreen user check missing non-interactive init fix: %+v", doc.Checks)
 			}
 		}
 	})

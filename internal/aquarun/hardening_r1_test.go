@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"io"
 	"math/big"
 	"net"
@@ -395,8 +396,8 @@ func TestHardeningR1Regressions(t *testing.T) {
 		addr008 := serve(func(c net.Conn) {
 			_, _ = c.Write([]byte("RFB 003.008\n"))
 		})
-		if _, err := ProbeRFBProtocolCanary(context.Background(), addr008); err == nil || !strings.Contains(err.Error(), "RFB 003.889") {
-			t.Fatalf("RFB 003.008 must be rejected, got %v", err)
+		if _, err := ProbeRFBProtocolCanary(context.Background(), addr008); !errors.Is(err, ErrRFBCanaryBanner) {
+			t.Fatalf("RFB 003.008 must fail with ErrRFBCanaryBanner, got %v", err)
 		}
 
 		addrZeroDH := serve(func(c net.Conn) {
@@ -412,8 +413,8 @@ func TestHardeningR1Regressions(t *testing.T) {
 			_, _ = c.Write(hdr[:])
 			_, _ = c.Write(make([]byte, 128))
 		})
-		if _, err := ProbeRFBProtocolCanary(context.Background(), addrZeroDH); err == nil || !strings.Contains(err.Error(), "prime") {
-			t.Fatalf("all-zero DH challenge must be rejected, got %v", err)
+		if _, err := ProbeRFBProtocolCanary(context.Background(), addrZeroDH); !errors.Is(err, ErrRFBCanaryDHParams) {
+			t.Fatalf("all-zero DH challenge must fail with ErrRFBCanaryDHParams, got %v", err)
 		}
 
 		addrBadGen := serve(func(c net.Conn) {
@@ -428,8 +429,8 @@ func TestHardeningR1Regressions(t *testing.T) {
 			binary.BigEndian.PutUint16(hdr[2:4], 64)
 			_, _ = c.Write(hdr[:])
 		})
-		if _, err := ProbeRFBProtocolCanary(context.Background(), addrBadGen); err == nil || !strings.Contains(err.Error(), "generator") {
-			t.Fatalf("generator=1 must be rejected, got %v", err)
+		if _, err := ProbeRFBProtocolCanary(context.Background(), addrBadGen); !errors.Is(err, ErrRFBCanaryDHParams) {
+			t.Fatalf("generator=1 must fail with ErrRFBCanaryDHParams, got %v", err)
 		}
 
 		addrBadPub := serve(func(c net.Conn) {
@@ -451,8 +452,8 @@ func TestHardeningR1Regressions(t *testing.T) {
 			_, _ = c.Write(primeBytes)
 			_, _ = c.Write(pubBytes)
 		})
-		if _, err := ProbeRFBProtocolCanary(context.Background(), addrBadPub); err == nil || !strings.Contains(err.Error(), "server public key") {
-			t.Fatalf("zero DH server public key must be rejected, got %v", err)
+		if _, err := ProbeRFBProtocolCanary(context.Background(), addrBadPub); !errors.Is(err, ErrRFBCanaryDHParams) {
+			t.Fatalf("zero DH server public key must fail with ErrRFBCanaryDHParams, got %v", err)
 		}
 	})
 }

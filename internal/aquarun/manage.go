@@ -521,7 +521,7 @@ func (m *RunnerManager) RefreshManagedRunnerHooks(errOut io.Writer) []string {
 		hookChanges, hookErr := syncRunnerHookScripts(
 			loc.entry.host,
 			loc.record.Dir,
-			m.AquarunBin,
+			m.resolveAquarunBin(),
 			v.ID,
 			normalizeRunnerSessionTypeValue(loc.record.SessionType),
 			loc.record.MinFreeDiskGB,

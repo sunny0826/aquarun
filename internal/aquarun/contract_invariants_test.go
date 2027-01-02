@@ -86,75 +86,89 @@ func contractCaptureOutput(t *testing.T, fn func() int) (int, string) {
 	return rc, out
 }
 
-func contractAssertPrivilegedFlagIsolation(t *testing.T) {
+func contractAssertPrivilegedPrecedesConfigLoad(t *testing.T) {
 	t.Helper()
 	fset := token.NewFileSet()
 	file, err := parser.ParseFile(fset, "setup.go", nil, 0)
 	if err != nil {
 		t.Fatalf("parse setup.go: %v", err)
 	}
-	found := false
-	ast.Inspect(file, func(n ast.Node) bool {
-		ifStmt, ok := n.(*ast.IfStmt)
+	var parseFn, runInitFn *ast.FuncDecl
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Recv != nil || fn.Body == nil {
+			continue
+		}
+		switch fn.Name.Name {
+		case "parseInitArgs":
+			parseFn = fn
+		case "RunInit":
+			runInitFn = fn
+		}
+	}
+	if parseFn == nil {
+		t.Fatal("parseInitArgs not found in setup.go")
+	}
+	if runInitFn == nil {
+		t.Fatal("RunInit not found in setup.go")
+	}
+	ast.Inspect(parseFn.Body, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
 		if !ok {
 			return true
 		}
-		star, ok := ifStmt.Cond.(*ast.StarExpr)
-		if !ok {
-			return true
-		}
-		ident, ok := star.X.(*ast.Ident)
-		if !ok || ident.Name != "flagPrivileged" {
-			return true
-		}
-		found = true
-		var lit *ast.CompositeLit
-		ast.Inspect(ifStmt.Body, func(n ast.Node) bool {
-			cl, ok := n.(*ast.CompositeLit)
-			if !ok {
-				return true
+		switch fun := call.Fun.(type) {
+		case *ast.Ident:
+			if fun.Name == "LoadConfig" || fun.Name == "envOr" {
+				t.Fatalf("parseInitArgs must never call %s", fun.Name)
 			}
-			if id, ok := cl.Type.(*ast.Ident); ok && id.Name == "privilegedInitOptions" {
-				lit = cl
-				return false
+		case *ast.SelectorExpr:
+			if pkg, ok := fun.X.(*ast.Ident); ok && pkg.Name == "os" && (fun.Sel.Name == "Getenv" || fun.Sel.Name == "LookupEnv") {
+				t.Fatalf("parseInitArgs must never call os.%s", fun.Sel.Name)
 			}
-			return true
-		})
-		if lit == nil {
-			t.Fatal("privileged branch must construct privilegedInitOptions")
 		}
-		if len(lit.Elts) != 4 {
-			t.Fatalf("privilegedInitOptions must declare exactly 4 fields, got %d", len(lit.Elts))
-		}
-		wantKeys := map[string]bool{"User": true, "SSHPubKey": true, "SkipXCUITest": true, "SkipPower": true}
-		allowedIdents := map[string]bool{
-			"strings": true, "TrimSpace": true, "ExpandHome": true,
-			"flagUser": true, "flagSSHPubKey": true, "flagSkipXCUI": true, "flagSkipPower": true,
-		}
-		for _, elt := range lit.Elts {
-			kv, ok := elt.(*ast.KeyValueExpr)
-			if !ok {
-				t.Fatalf("unexpected privilegedInitOptions element %T", elt)
-			}
-			key, ok := kv.Key.(*ast.Ident)
-			if !ok || !wantKeys[key.Name] {
-				t.Fatalf("unexpected privilegedInitOptions field %v", kv.Key)
-			}
-			ast.Inspect(kv.Value, func(n ast.Node) bool {
-				id, ok := n.(*ast.Ident)
-				if !ok {
-					return true
-				}
-				if !allowedIdents[id.Name] {
-					t.Fatalf("privileged field %s must only reference explicit CLI flags, found %q", key.Name, id.Name)
-				}
-				return true
-			})
-		}
-		return false
+		return true
 	})
-	if !found {
-		t.Fatal("privileged branch not found in RunInit")
+
+	var privPos, configPos, envPos token.Pos
+	ast.Inspect(runInitFn.Body, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		switch fun := call.Fun.(type) {
+		case *ast.Ident:
+			switch fun.Name {
+			case "RunPrivilegedInit", "runPrivilegedInitFn":
+				if privPos == token.NoPos {
+					privPos = call.Pos()
+				}
+			case "LoadConfig":
+				if configPos == token.NoPos {
+					configPos = call.Pos()
+				}
+			case "envOr":
+				if envPos == token.NoPos {
+					envPos = call.Pos()
+				}
+			}
+		case *ast.SelectorExpr:
+			if pkg, ok := fun.X.(*ast.Ident); ok && pkg.Name == "os" && (fun.Sel.Name == "Getenv" || fun.Sel.Name == "LookupEnv") {
+				if envPos == token.NoPos {
+					envPos = call.Pos()
+				}
+			}
+		}
+		return true
+	})
+	if privPos == token.NoPos {
+		t.Fatal("RunInit must dispatch to RunPrivilegedInit")
+	}
+	if configPos != token.NoPos && privPos > configPos {
+		t.Fatal("RunInit must dispatch privileged init before calling LoadConfig")
+	}
+	if envPos != token.NoPos && privPos > envPos {
+		t.Fatal("RunInit must dispatch privileged init before reading environment variables")
 	}
 }
 
@@ -210,6 +224,48 @@ func TestContractPrivilegedInitIgnoresConfigAndEnv(t *testing.T) {
 		}
 	}
 
+	origGOOS := initGOOS
+	origPriv := runPrivilegedInitFn
+	t.Cleanup(func() {
+		initGOOS = origGOOS
+		runPrivilegedInitFn = origPriv
+	})
+	initGOOS = func() string { return "darwin" }
+
+	var dispatched []privilegedInitOptions
+	runPrivilegedInitFn = func(opts privilegedInitOptions) int {
+		dispatched = append(dispatched, opts)
+		return 0
+	}
+
+	if rcEmpty := RunInit([]string{"--privileged", "--config", cfgPath}); rcEmpty != 0 {
+		t.Fatalf("RunInit(--privileged) dispatch returned %d, want 0", rcEmpty)
+	}
+	if len(dispatched) != 1 || dispatched[0] != (privilegedInitOptions{}) {
+		t.Fatalf("RunInit(--privileged) leaked env/config defaults into dispatched options: %+v", dispatched)
+	}
+
+	explicitPub := filepath.Join(dir, "explicit.pub")
+	if rcExp := RunInit([]string{
+		"--privileged",
+		"--config", cfgPath,
+		"--user", " explicit_e2e ",
+		"--ssh-pubkey", explicitPub,
+		"--skip-xcuitest",
+		"--skip-power",
+	}); rcExp != 0 {
+		t.Fatalf("RunInit(--privileged explicit flags) dispatch returned %d, want 0", rcExp)
+	}
+	wantExplicit := privilegedInitOptions{
+		User:         "explicit_e2e",
+		SSHPubKey:    explicitPub,
+		SkipXCUITest: true,
+		SkipPower:    true,
+	}
+	if len(dispatched) != 2 || dispatched[1] != wantExplicit {
+		t.Fatalf("dispatched explicit privileged options=%+v want %+v", dispatched, wantExplicit)
+	}
+
 	rcDirect, outDirect := contractCaptureOutput(t, func() int {
 		return RunPrivilegedInit(privilegedInitOptions{})
 	})
@@ -217,7 +273,7 @@ func TestContractPrivilegedInitIgnoresConfigAndEnv(t *testing.T) {
 		t.Fatalf("privileged init without explicit --user must return exit 2, got %d (%s)", rcDirect, outDirect)
 	}
 
-	contractAssertPrivilegedFlagIsolation(t)
+	contractAssertPrivilegedPrecedesConfigLoad(t)
 }
 
 func contractInode(t *testing.T, path string) uint64 {
@@ -287,8 +343,14 @@ func TestContractGUILockIgnoresTmpdirAndRetainsInode(t *testing.T) {
 	if meta.PID != os.Getpid() || meta.User != "e2e" || meta.UID != 501 || meta.AcquiredAt == "" {
 		t.Fatalf("unexpected lock meta: %+v", meta)
 	}
-	if strings.Contains(string(raw), "command") || strings.Contains(string(raw), "args") {
-		t.Fatalf("lock meta must not record command arguments: %s", raw)
+	var rawObj map[string]any
+	if err := json.Unmarshal(raw, &rawObj); err != nil {
+		t.Fatalf("parse lock meta map: %v", err)
+	}
+	for _, forbidden := range []string{"command", "args"} {
+		if _, exists := rawObj[forbidden]; exists {
+			t.Fatalf("lock meta must not record %q: %s", forbidden, raw)
+		}
 	}
 
 	var status bytes.Buffer
@@ -978,7 +1040,7 @@ func TestContractRunnerPlistDefaults(t *testing.T) {
 	}
 	pathValue, _ := env["PATH"].(string)
 	for _, want := range []string{"/opt/homebrew/bin", "/usr/bin", "/bin"} {
-		if !strings.Contains(pathValue, want) {
+		if !slices.Contains(filepath.SplitList(pathValue), want) {
 			t.Fatalf("PATH %q missing %q", pathValue, want)
 		}
 	}
@@ -1049,11 +1111,11 @@ func TestContractRunnerPlistDefaults(t *testing.T) {
 	if strings.Contains(rawCustom, "\x00") {
 		t.Fatal("plist must not contain NUL bytes")
 	}
-	if got := BuildRunnerLaunchAgentPlist(RunnerPlistSpec{ID: "x", RunnerDir: runnerDir, SessionType: "Aqua"}); !strings.Contains(string(got), "<string>Aqua</string>") {
-		t.Fatal("explicit Aqua session type not preserved")
+	if got := parsePlistDictForTest(t, BuildRunnerLaunchAgentPlist(RunnerPlistSpec{ID: "x", RunnerDir: runnerDir, SessionType: "Aqua"})); got["LimitLoadToSessionType"] != RunnerSessionAqua {
+		t.Fatalf("explicit Aqua session type not preserved: %v", got["LimitLoadToSessionType"])
 	}
-	if got := BuildRunnerLaunchAgentPlist(RunnerPlistSpec{ID: "x", RunnerDir: runnerDir, SessionType: "weird"}); !strings.Contains(string(got), "<string>Aqua</string>") {
-		t.Fatal("unknown session type must normalize to Aqua")
+	if got := parsePlistDictForTest(t, BuildRunnerLaunchAgentPlist(RunnerPlistSpec{ID: "x", RunnerDir: runnerDir, SessionType: "weird"})); got["LimitLoadToSessionType"] != RunnerSessionAqua {
+		t.Fatalf("unknown session type must normalize to Aqua: %v", got["LimitLoadToSessionType"])
 	}
 
 	notLoaded := ParseLaunchctlPrint("Could not find service \"local.aquarun.runner.demo\" in domain")

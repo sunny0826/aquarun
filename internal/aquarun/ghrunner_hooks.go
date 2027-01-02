@@ -10,8 +10,6 @@ import (
 	"time"
 )
 
-var selfExecutableFn = os.Executable
-
 const (
 	DefaultHookMinFreeDiskGB = 30
 
@@ -192,11 +190,28 @@ func stageBinaryToHost(host RunnerHost, srcPath, dstPath string) (bool, error) {
 	return true, nil
 }
 
+func (m *RunnerManager) resolveAquarunBin() string {
+	if m == nil {
+		return ""
+	}
+	if exe := strings.TrimSpace(m.AquarunBin); exe != "" {
+		return exe
+	}
+	if m.SelfExecutableFn != nil {
+		exe, err := m.SelfExecutableFn()
+		if err != nil {
+			return "aquarun"
+		}
+		return strings.TrimSpace(exe)
+	}
+	return ""
+}
+
 func resolveCandidateBinary(configuredBin string) string {
 	exe := strings.TrimSpace(configuredBin)
 	if exe == "" {
 		var err error
-		exe, err = selfExecutableFn()
+		exe, err = os.Executable()
 		if err != nil {
 			return "aquarun"
 		}

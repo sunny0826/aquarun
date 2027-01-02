@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -34,7 +35,7 @@ func (h *printFailHost) LaunchctlPrint(label string) (LaunchdStatus, error) {
 	return h.fakeRunnerHost.LaunchctlPrint(label)
 }
 
-func parsePlistEnvMapForTest(t *testing.T, plistBytes []byte) map[string]string {
+func parsePlistDictForTest(t *testing.T, plistBytes []byte) map[string]any {
 	t.Helper()
 	parsed, err := parsePlistXML(plistBytes)
 	if err != nil {
@@ -44,6 +45,12 @@ func parsePlistEnvMapForTest(t *testing.T, plistBytes []byte) map[string]string 
 	if !ok {
 		t.Fatalf("plist root is %T", parsed)
 	}
+	return dict
+}
+
+func parsePlistEnvMapForTest(t *testing.T, plistBytes []byte) map[string]string {
+	t.Helper()
+	dict := parsePlistDictForTest(t, plistBytes)
 	rawEnv, ok := dict["EnvironmentVariables"].(map[string]any)
 	if !ok {
 		t.Fatalf("plist missing EnvironmentVariables: %+v", dict)
@@ -55,6 +62,30 @@ func parsePlistEnvMapForTest(t *testing.T, plistBytes []byte) map[string]string 
 		}
 	}
 	return out
+}
+
+func splitShellCommandForTest(t *testing.T, cmd string) []string {
+	t.Helper()
+	var tokens []string
+	rest := strings.TrimSpace(cmd)
+	for rest != "" {
+		tok, next, ok := extractNextShellToken(rest)
+		if !ok {
+			t.Fatalf("failed to tokenize shell command %q at %q", cmd, rest)
+		}
+		tokens = append(tokens, tok)
+		rest = strings.TrimSpace(next)
+	}
+	return tokens
+}
+
+func hasFlagValuePair(tokens []string, flagName, wantValue string) bool {
+	for i := 0; i+1 < len(tokens); i++ {
+		if tokens[i] == flagName && tokens[i+1] == wantValue {
+			return true
+		}
+	}
+	return false
 }
 
 func TestShiftLeftRunnerConfigTruthDriftTmpdirRollbackAndRetry(t *testing.T) {
@@ -89,7 +120,9 @@ func TestShiftLeftRunnerConfigTruthDriftTmpdirRollbackAndRetry(t *testing.T) {
 		if err != nil || !addRec.OK {
 			t.Fatalf("Add failed: err=%v rec=%+v", err, addRec)
 		}
-		host.files[filepath.Join(dir, ".runner")] = opsDotRunner("7", "inferyard-64g-arm64", "https://github.com/evolocal/inferyard")
+		if err := host.WriteFile(filepath.Join(dir, ".runner"), opsDotRunner("7", "inferyard-64g-arm64", "https://github.com/evolocal/inferyard"), 0o644); err != nil {
+			t.Fatal(err)
+		}
 
 		upRec, err := mgr.Up(UpOptions{
 			URL:           "https://github.com/evolocal/inferyard",
@@ -113,19 +146,24 @@ func TestShiftLeftRunnerConfigTruthDriftTmpdirRollbackAndRetry(t *testing.T) {
 		if plistEnv["INFERYARD_HOST_LOCK_DIR"] != sharedLockDir {
 			t.Fatalf("plist env not updated: got %q want %q", plistEnv["INFERYARD_HOST_LOCK_DIR"], sharedLockDir)
 		}
-		if !strings.Contains(plistEnv["PATH"], "/Users/e2e/.local/share/mise/shims") {
+		if !slices.Contains(filepath.SplitList(plistEnv["PATH"]), "/Users/e2e/.local/share/mise/shims") {
 			t.Fatalf("plist PATH missing reconciled extra-path: %q", plistEnv["PATH"])
 		}
-		dotEnv := string(host.files[filepath.Join(dir, ".env")])
-		if !strings.Contains(dotEnv, "INFERYARD_HOST_LOCK_DIR="+sharedLockDir) {
-			t.Fatalf(".env not updated with new lock dir: %q", dotEnv)
+		dotEnv := ParseDotEnv(string(host.files[filepath.Join(dir, ".env")]))
+		if dotEnv["INFERYARD_HOST_LOCK_DIR"] != sharedLockDir {
+			t.Fatalf(".env not updated with new lock dir: %+v", dotEnv)
 		}
-		dotPath := string(host.files[filepath.Join(dir, ".path")])
-		if !strings.Contains(dotPath, "/Users/e2e/.local/share/mise/shims") {
-			t.Fatalf(".path missing reconciled extra-path: %q", dotPath)
+		dotPathEntries := filepath.SplitList(strings.TrimSpace(string(host.files[filepath.Join(dir, ".path")])))
+		if !slices.Contains(dotPathEntries, "/Users/e2e/.local/share/mise/shims") {
+			t.Fatalf(".path missing reconciled extra-path: %v", dotPathEntries)
 		}
-		if !strings.Contains(upRec.RollbackCommand, "--env INFERYARD_HOST_LOCK_DIR="+staleLockDir) {
-			t.Fatalf("Up config rollback command missing previous env value: %q", upRec.RollbackCommand)
+		rbTokens := splitShellCommandForTest(t, upRec.RollbackCommand)
+		if len(rbTokens) < 4 || rbTokens[0] != "aquarun" || rbTokens[1] != "runner" || rbTokens[2] != "up" {
+			t.Fatalf("unexpected Up rollback command: %q", upRec.RollbackCommand)
+		}
+		rbOpts, _, rbErr := parseRunnerUpArgs(rbTokens[3:], mgr.ConfigPath)
+		if rbErr != nil || rbOpts.Env["INFERYARD_HOST_LOCK_DIR"] != staleLockDir {
+			t.Fatalf("Up config rollback command missing previous env value: err=%v opts=%+v cmd=%q", rbErr, rbOpts, upRec.RollbackCommand)
 		}
 
 		unsetRec, err := mgr.Up(UpOptions{
@@ -200,12 +238,16 @@ func TestShiftLeftRunnerConfigTruthDriftTmpdirRollbackAndRetry(t *testing.T) {
 		if err != nil || !addRec.OK {
 			t.Fatalf("Add failed: err=%v rec=%+v", err, addRec)
 		}
-		host.files[filepath.Join(dir, ".runner")] = opsDotRunner("7", "inferyard-64g-arm64", "https://github.com/evolocal/inferyard")
+		if err := host.WriteFile(filepath.Join(dir, ".runner"), opsDotRunner("7", "inferyard-64g-arm64", "https://github.com/evolocal/inferyard"), 0o644); err != nil {
+			t.Fatal(err)
+		}
 
 		t.Setenv("HTTP_PROXY", "")
 
 		envPath := filepath.Join(dir, ".env")
-		host.files[envPath] = []byte(RemoveDotEnvKeys(string(host.files[envPath]), []string{"INFERYARD_HOST_LOCK_DIR"}))
+		if err := host.WriteFile(envPath, []byte(RemoveDotEnvKeys(string(host.files[envPath]), []string{"INFERYARD_HOST_LOCK_DIR"})), 0o600); err != nil {
+			t.Fatal(err)
+		}
 
 		report, err := mgr.Doctor()
 		if err != nil {
@@ -220,9 +262,9 @@ func TestShiftLeftRunnerConfigTruthDriftTmpdirRollbackAndRetry(t *testing.T) {
 		if err != nil || !restartRec.OK {
 			t.Fatalf("Restart failed: err=%v rec=%+v", err, restartRec)
 		}
-		afterDotEnv := string(host.files[envPath])
-		if !strings.Contains(afterDotEnv, "INFERYARD_HOST_LOCK_DIR="+staleLockDir) {
-			t.Fatalf("Restart must resync .env from canonical descriptor so .env and plist never diverge: %q", afterDotEnv)
+		afterDotEnv := ParseDotEnv(string(host.files[envPath]))
+		if afterDotEnv["INFERYARD_HOST_LOCK_DIR"] != staleLockDir {
+			t.Fatalf("Restart must resync .env from canonical descriptor so .env and plist never diverge: %+v", afterDotEnv)
 		}
 		afterPlistEnv := parsePlistEnvMapForTest(t, host.files[RunnerPlistPath(home, "inferyard-64g-arm64")])
 		if afterPlistEnv["HTTP_PROXY"] != "http://127.0.0.1:7897" {
@@ -328,16 +370,20 @@ func TestShiftLeftRunnerConfigTruthDriftTmpdirRollbackAndRetry(t *testing.T) {
 		if err != nil || !rec.OK {
 			t.Fatalf("Remove failed: err=%v rec=%+v", err, rec)
 		}
-		for _, want := range []string{
-			"--mode host",
-			"--dir /Users/xd/actions-runner-inferyard",
-			"--qos utility",
-			"--min-free-disk-gb 40",
-			"--extra-path /opt/homebrew/bin",
-			"--env HTTP_PROXY=http://127.0.0.1:7897",
+		rbTokens := splitShellCommandForTest(t, rec.RollbackCommand)
+		if len(rbTokens) < 4 || rbTokens[0] != "aquarun" || rbTokens[1] != "runner" || rbTokens[2] != "add" {
+			t.Fatalf("unexpected Remove RollbackCommand prefix: %q", rec.RollbackCommand)
+		}
+		for _, want := range [][2]string{
+			{"--mode", "host"},
+			{"--dir", "/Users/xd/actions-runner-inferyard"},
+			{"--qos", "utility"},
+			{"--min-free-disk-gb", "40"},
+			{"--extra-path", "/opt/homebrew/bin"},
+			{"--env", "HTTP_PROXY=http://127.0.0.1:7897"},
 		} {
-			if !strings.Contains(rec.RollbackCommand, want) {
-				t.Fatalf("Remove RollbackCommand dropped %q: %q", want, rec.RollbackCommand)
+			if !hasFlagValuePair(rbTokens[3:], want[0], want[1]) {
+				t.Fatalf("Remove RollbackCommand dropped %s %s: %q", want[0], want[1], rec.RollbackCommand)
 			}
 		}
 		if strings.Contains(rec.RollbackCommand, "ghp_1234567890abcdef1234567890abcdef") {
@@ -683,31 +729,33 @@ func TestShiftLeftRunnerConfigTruthDriftTmpdirRollbackAndRetry(t *testing.T) {
 			if err != nil || !rec.OK {
 				t.Fatalf("Up --extra-path failed: err=%v rec=%+v", err, rec)
 			}
-			args := strings.Fields(rec.RollbackCommand)
-			if len(args) < 4 || args[2] != "up" || !strings.Contains(rec.RollbackCommand, "--unset-extra-path /ci/tools") {
+			args := splitShellCommandForTest(t, rec.RollbackCommand)
+			if len(args) < 4 || args[0] != "aquarun" || args[1] != "runner" || args[2] != "up" {
 				t.Fatalf("unexpected extra-path rollback command: %q", rec.RollbackCommand)
 			}
 			opts, _, err := parseRunnerUpArgs(args[3:], m.ConfigPath)
-			if err != nil {
-				t.Fatalf("parse rollback args failed: %v", err)
+			if err != nil || !slices.Contains(opts.UnsetExtraPaths, "/ci/tools") {
+				t.Fatalf("parse rollback args failed or missing unset extra path: err=%v opts=%+v cmd=%q", err, opts, rec.RollbackCommand)
 			}
 			opts.WaitOnlineSec = 0
 			rb, err := m.Up(opts)
 			if err != nil || !rb.OK {
 				t.Fatalf("replay rollback failed: err=%v rec=%+v", err, rb)
 			}
-			if strings.Contains(string(h.files[d+"/.path"]), "/ci/tools") {
+			if slices.Contains(filepath.SplitList(strings.TrimSpace(string(h.files[d+"/.path"]))), "/ci/tools") {
 				t.Fatalf(".path still contains rolled-back extra path: %q", string(h.files[d+"/.path"]))
 			}
 			plistEnv := parsePlistEnvMapForTest(t, h.files[RunnerPlistPath(testHome, "demo")])
-			if strings.Contains(plistEnv["PATH"], "/ci/tools") {
+			if slices.Contains(filepath.SplitList(plistEnv["PATH"]), "/ci/tools") {
 				t.Fatalf("plist PATH still contains rolled-back extra path: %q", plistEnv["PATH"])
 			}
 		})
 
 		t.Run("transient_dotenv_read_error_fails_closed_without_clobbering", func(t *testing.T) {
 			m, h, d := newLive(t)
-			h.files[d+"/.env"] = []byte("JAVA_HOME=/tools/jdk\n")
+			if err := h.WriteFile(d+"/.env", []byte("JAVA_HOME=/tools/jdk\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
 			failPath := d + "/.env"
 			failed := false
 			h.readFileFn = func(path string) ([]byte, error) {
@@ -720,8 +768,8 @@ func TestShiftLeftRunnerConfigTruthDriftTmpdirRollbackAndRetry(t *testing.T) {
 			if rec, err := m.Restart("demo", false, 0, false, false); err == nil || rec.OK {
 				t.Fatalf("Restart must fail closed when existing .env cannot be read: err=%v rec=%+v", err, rec)
 			}
-			if !strings.Contains(string(h.files[d+"/.env"]), "JAVA_HOME=/tools/jdk") {
-				t.Fatalf("Restart clobbered .env after read error: %q", string(h.files[d+"/.env"]))
+			if dotEnv := ParseDotEnv(string(h.files[d+"/.env"])); dotEnv["JAVA_HOME"] != "/tools/jdk" {
+				t.Fatalf("Restart clobbered .env after read error: %+v", dotEnv)
 			}
 		})
 
@@ -805,7 +853,7 @@ func TestShiftLeftRunnerConfigTruthDriftTmpdirRollbackAndRetry(t *testing.T) {
 			if err != nil || !rmRec.OK {
 				t.Fatalf("Up --unset-extra-path failed: err=%v rec=%+v", err, rmRec)
 			}
-			args := strings.Fields(rmRec.RollbackCommand)
+			args := splitShellCommandForTest(t, rmRec.RollbackCommand)
 			opts, _, err := parseRunnerUpArgs(args[3:], m.ConfigPath)
 			if err != nil {
 				t.Fatalf("parse rollback args failed: %v (%q)", err, rmRec.RollbackCommand)
@@ -820,9 +868,9 @@ func TestShiftLeftRunnerConfigTruthDriftTmpdirRollbackAndRetry(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			plistPathVal := parsePlistEnvMapForTest(t, h.files[RunnerPlistPath(testHome, "demo")])["PATH"]
-			if afterDotPath != beforeDotPath || !strings.HasPrefix(plistPathVal, "/ci/shims:/ci/bin:") || !equalStringSlices(rec.ExtraPaths, []string{"/ci/shims", "/ci/bin"}) {
-				t.Fatalf("rollback failed to restore PATH precedence: before=%q after=%q record=%v plist=%q", beforeDotPath, afterDotPath, rec.ExtraPaths, plistPathVal)
+			plistPathParts := filepath.SplitList(parsePlistEnvMapForTest(t, h.files[RunnerPlistPath(testHome, "demo")])["PATH"])
+			if afterDotPath != beforeDotPath || len(plistPathParts) < 2 || !slices.Equal(plistPathParts[:2], []string{"/ci/shims", "/ci/bin"}) || !slices.Equal(rec.ExtraPaths, []string{"/ci/shims", "/ci/bin"}) {
+				t.Fatalf("rollback failed to restore PATH precedence: before=%q after=%q record=%v plist=%v", beforeDotPath, afterDotPath, rec.ExtraPaths, plistPathParts)
 			}
 		})
 	})
@@ -847,8 +895,7 @@ func TestShiftLeftRunnerConfigTruthDriftTmpdirRollbackAndRetry(t *testing.T) {
 		d := RunnerInstallDir("/Users/e2e", "locale-demo")
 		h.runFn = func(cmd string, stdin []byte) ([]byte, error) {
 			if strings.Contains(cmd, "config.sh") {
-				h.files[filepath.Join(d, ".env")] = []byte("LANG=C.UTF-8\n")
-				h.perms[filepath.Join(d, ".env")] = 0o600
+				_ = h.WriteFile(filepath.Join(d, ".env"), []byte("LANG=C.UTF-8\n"), 0o600)
 			}
 			return []byte("ok"), nil
 		}
@@ -860,7 +907,9 @@ func TestShiftLeftRunnerConfigTruthDriftTmpdirRollbackAndRetry(t *testing.T) {
 		if err != nil || !addRec.OK {
 			t.Fatalf("Add failed: err=%v rec=%+v", err, addRec)
 		}
-		h.files[filepath.Join(d, ".runner")] = opsDotRunner("9", "locale-demo", testURL)
+		if err := h.WriteFile(filepath.Join(d, ".runner"), opsDotRunner("9", "locale-demo", testURL), 0o644); err != nil {
+			t.Fatal(err)
+		}
 
 		dotEnv := ParseDotEnv(string(h.files[filepath.Join(d, ".env")]))
 		plistEnv := parsePlistEnvMapForTest(t, h.files[RunnerPlistPath("/Users/e2e", "locale-demo")])
@@ -884,7 +933,9 @@ func TestShiftLeftRunnerConfigTruthDriftTmpdirRollbackAndRetry(t *testing.T) {
 			t.Fatalf("expected zero drift after Add: %v", drift)
 		}
 
-		h.files[filepath.Join(d, ".env")] = []byte(MergeDotEnv(string(h.files[filepath.Join(d, ".env")]), map[string]string{"LANG": "C.UTF-8"}))
+		if err := h.WriteFile(filepath.Join(d, ".env"), []byte(MergeDotEnv(string(h.files[filepath.Join(d, ".env")]), map[string]string{"LANG": "C.UTF-8"})), 0o600); err != nil {
+			t.Fatal(err)
+		}
 		reportBefore, err := m.Doctor()
 		if err != nil {
 			t.Fatal(err)
@@ -963,7 +1014,9 @@ func TestShiftLeftRunnerConfigTruthDriftTmpdirRollbackAndRetry(t *testing.T) {
 			}
 		}
 
-		h.files[filepath.Join(d, ".env")] = []byte(MergeDotEnv(string(h.files[filepath.Join(d, ".env")]), map[string]string{"LANG": "C.UTF-8"}))
+		if err := h.WriteFile(filepath.Join(d, ".env"), []byte(MergeDotEnv(string(h.files[filepath.Join(d, ".env")]), map[string]string{"LANG": "C.UTF-8"})), 0o600); err != nil {
+			t.Fatal(err)
+		}
 		h.bootoutErr = errors.New("launchctl unavailable")
 		driftOpts := UpOptions{
 			URL:           testURL,
