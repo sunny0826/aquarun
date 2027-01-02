@@ -131,7 +131,7 @@ func TestRunnerUIEmbeddedHTMLContract(t *testing.T) {
 	}
 }
 
-func TestRunnerUILoopbackAndHostValidation(t *testing.T) {
+func contractRunnerUILoopbackAndHostValidation(t *testing.T) {
 	home := "/Users/xd"
 	host := newFakeHost(RunnerModeHost, "xd", 501, home)
 	mgr, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeHost: host}, nil)
@@ -178,7 +178,7 @@ func TestRunnerUILoopbackAndHostValidation(t *testing.T) {
 	uiExpectStatus(t, resp, raw, http.StatusOK)
 }
 
-func TestRunnerUIUnauthenticatedRequests(t *testing.T) {
+func contractRunnerUIUnauthenticatedRequests(t *testing.T) {
 	home := "/Users/xd"
 	host := newFakeHost(RunnerModeHost, "xd", 501, home)
 	uiSeedReadyRunner(t, host, home, "alpha")
@@ -210,7 +210,7 @@ func TestRunnerUIUnauthenticatedRequests(t *testing.T) {
 	}
 }
 
-func TestRunnerUITokenExchangeCookie(t *testing.T) {
+func contractRunnerUITokenExchangeCookie(t *testing.T) {
 	home := "/Users/xd"
 	host := newFakeHost(RunnerModeHost, "xd", 501, home)
 	mgr, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeHost: host}, nil)
@@ -270,7 +270,7 @@ func TestRunnerUITokenExchangeCookie(t *testing.T) {
 	uiExpectStatus(t, ovResp, ovBody, http.StatusOK)
 }
 
-func TestRunnerUIIndexHeadersAndCSRFInjection(t *testing.T) {
+func contractRunnerUIIndexHeadersAndCSRFInjection(t *testing.T) {
 	home := "/Users/xd"
 	host := newFakeHost(RunnerModeHost, "xd", 501, home)
 	mgr, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeHost: host}, nil)
@@ -316,7 +316,7 @@ func assertUISecurityHeaders(t *testing.T, resp *http.Response) {
 	}
 }
 
-func TestRunnerUIWriteProtection(t *testing.T) {
+func contractRunnerUIWriteProtection(t *testing.T) {
 	home := "/Users/xd"
 	host := newFakeHost(RunnerModeHost, "xd", 501, home)
 	uiSeedReadyRunner(t, host, home, "guard")

@@ -140,39 +140,6 @@ func findAction(actions []RunnerAction, idContains string) *RunnerAction {
 	return nil
 }
 
-func TestParseBusyWorkerPSPathBoundary(t *testing.T) {
-	cases := []struct {
-		name     string
-		ps       string
-		dir      string
-		wantPID  int
-		wantBusy bool
-	}{
-		{"sibling prefix ignored", "123 /Users/xd/runner-2/bin/Runner.Worker run\n", "/Users/xd/runner", 0, false},
-		{"sibling suffix ignored", "124 /Users/xd/runner2/bin/Runner.Worker run\n", "/Users/xd/runner", 0, false},
-		{"sibling dot ignored", "125 /Users/xd/runner.bak/bin/Runner.Worker run\n", "/Users/xd/runner", 0, false},
-		{"parent prefix ignored", "126 /opt/Users/xd/runner/bin/Runner.Worker run\n", "/Users/xd/runner", 0, false},
-		{"nested path matches", "234 /Users/xd/runner/bin/Runner.Worker run\n", "/Users/xd/runner", 234, true},
-		{"trailing slash matches", "235 /Users/xd/runner/bin/Runner.Worker\n", "/Users/xd/runner/", 235, true},
-		{"quoted path matches", `236 "/Users/xd/runner/bin/Runner.Worker" run`, "/Users/xd/runner", 236, true},
-		{"non-worker line ignored", "237 /Users/xd/runner/bin/Runner.Listener run\n", "/Users/xd/runner", 0, false},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			pid, busy := parseBusyWorkerPS(tc.ps, tc.dir)
-			if pid != tc.wantPID || busy != tc.wantBusy {
-				t.Fatalf("parseBusyWorkerPS()=(%d,%t), want (%d,%t)", pid, busy, tc.wantPID, tc.wantBusy)
-			}
-		})
-	}
-	if !commandReferencesRunnerDir("/bin/foo /Users/xd/runner --x", "/Users/xd/runner") {
-		t.Fatal("expected exact argument boundary to match")
-	}
-	if commandReferencesRunnerDir("/bin/foo /Users/xd/runner-2 --x", "/Users/xd/runner") {
-		t.Fatal("sibling prefix must not match")
-	}
-}
-
 func TestRunnerEventPersistsSanitizedChangesAndRollback(t *testing.T) {
 	home := "/Users/xd"
 	host := newFakeHost(RunnerModeHost, "xd", 501, home)

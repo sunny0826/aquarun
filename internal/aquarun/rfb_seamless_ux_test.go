@@ -970,17 +970,6 @@ func contractPrivilegedPowerHelperAndConnectKeychainFlags(t *testing.T) {
 }
 
 func contractHeadlessReviewRegressions(t *testing.T) {
-	t.Run("structured_plist_lock_parsing", func(t *testing.T) {
-		unlockedXML := []byte(`<plist version="1.0"><dict><key>IOConsoleUsers</key><array><dict><key>kCGSSessionUserIDKey</key><integer>502</integer><key>kCGSSessionUserNameKey</key><string>e2e</string><key>kCGSessionLoginDoneKey</key><true/><key>CGSSessionScreenIsLocked</key><false/></dict></array></dict></plist>`)
-		if locked, err := parseIoregUserLockState(unlockedXML, "e2e"); err != nil || locked {
-			t.Fatalf("locked=false with loginDone=true must not be classified as locked: locked=%t err=%v", locked, err)
-		}
-		lockedXML := []byte(`<plist version="1.0"><dict><key>IOConsoleUsers</key><array><dict><key>kCGSSessionUserIDKey</key><integer>502</integer><key>kCGSSessionUserNameKey</key><string>e2e</string><key>kCGSessionLoginDoneKey</key><true/><key>CGSSessionScreenIsLocked</key><true/></dict></array></dict></plist>`)
-		if locked, err := parseIoregUserLockState(lockedXML, "e2e"); err != nil || !locked {
-			t.Fatalf("locked=true must be classified as locked: locked=%t err=%v", locked, err)
-		}
-	})
-
 	t.Run("skip_typing_if_unlocked_after_click", func(t *testing.T) {
 		srv := startMockAppleRFBServer(t, "e2e", "Secret123!", true, true)
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)

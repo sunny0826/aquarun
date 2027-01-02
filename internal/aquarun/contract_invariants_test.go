@@ -10,7 +10,6 @@ import (
 	"go/parser"
 	"go/token"
 	"io"
-	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -299,7 +298,7 @@ func TestContractGUILockIgnoresTmpdirAndRetainsInode(t *testing.T) {
 	}); !errors.Is(err, ErrGUILockTimeout) || second != nil {
 		t.Fatalf("expected ErrGUILockTimeout, lock=%v err=%v", second, err)
 	}
-	if !strings.Contains(status.String(), "gui/501") || !strings.Contains(status.String(), "pid=") {
+	if !strings.Contains(status.String(), "user=e2e") || !strings.Contains(status.String(), "gui/501") || !strings.Contains(status.String(), "pid=") {
 		t.Fatalf("unexpected queue status %q", status.String())
 	}
 	if err := lock.Release(); err != nil {
@@ -449,96 +448,14 @@ func TestContractLoopbackOnlyBoundaries(t *testing.T) {
 		t.Fatalf("symlinked home must be refused, got %v", err)
 	}
 
-	uiHome := "/Users/xd"
-	host := newFakeHost(RunnerModeHost, "xd", 501, uiHome)
-	uiSeedReadyRunner(t, host, uiHome, "alpha")
-	mgr, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeHost: host}, nil)
-	srv := startTestUIServer(t, mgr, RunnerUIOptions{})
-	if !strings.HasPrefix(srv.Addr, "127.0.0.1:") {
-		t.Fatalf("runner UI must bind loopback only, got %q", srv.Addr)
-	}
-	if srv.URL != "http://"+srv.Addr {
-		t.Fatalf("runner UI URL=%q addr=%q", srv.URL, srv.Addr)
-	}
-	if len(srv.SessionToken) != 64 || len(srv.CSRFToken) != 64 || srv.SessionToken == srv.CSRFToken {
-		t.Fatalf("unexpected tokens: session=%d csrf=%d", len(srv.SessionToken), len(srv.CSRFToken))
-	}
+	t.Run("ui_loopback_and_host_validation", contractRunnerUILoopbackAndHostValidation)
+	t.Run("ui_unauthenticated_requests", contractRunnerUIUnauthenticatedRequests)
+	t.Run("ui_token_exchange_cookie", contractRunnerUITokenExchangeCookie)
+	t.Run("ui_index_headers_and_csrf_injection", contractRunnerUIIndexHeadersAndCSRFInjection)
+	t.Run("ui_write_protection", contractRunnerUIWriteProtection)
 
-	resp, rawBody := uiRequest(t, srv, http.MethodGet, "/", nil, uiAuthHeaders(srv))
-	uiExpectStatus(t, resp, rawBody, http.StatusOK)
-	for header, want := range map[string]string{
-		"Cache-Control":           "no-store",
-		"X-Content-Type-Options":  "nosniff",
-		"X-Frame-Options":         "DENY",
-		"Content-Security-Policy": "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'",
-	} {
-		if got := resp.Header.Get(header); got != want {
-			t.Fatalf("header %s=%q want %q", header, got, want)
-		}
-	}
-	if !strings.Contains(string(rawBody), srv.CSRFToken) {
-		t.Fatal("index page must embed the CSRF token")
-	}
-
-	for _, spoof := range []string{"evil.example", "localhost:" + strings.TrimPrefix(srv.Addr, "127.0.0.1:"), "10.0.0.1:8080"} {
-		req, err := http.NewRequest(http.MethodGet, srv.URL+"/", nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		req.Host = spoof
-		req.Header.Set("X-Aquarun-Token", srv.SessionToken)
-		res, err := uiNoRedirectClient().Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		body, _ := io.ReadAll(res.Body)
-		res.Body.Close()
-		uiExpectStatus(t, res, body, http.StatusForbidden)
-	}
-
-	for _, hdrs := range []map[string]string{nil, {"X-Aquarun-Token": "wrong"}, {"Cookie": "aquarun_ui_session=wrong"}} {
-		resp, rawBody = uiRequest(t, srv, http.MethodGet, "/api/overview", nil, hdrs)
-		uiExpectStatus(t, resp, rawBody, http.StatusUnauthorized)
-	}
-
-	resp, err = uiNoRedirectClient().Get(srv.TokenURL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	body, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
-	uiExpectStatus(t, resp, body, http.StatusFound)
-	cookie := resp.Header.Get("Set-Cookie")
-	for _, want := range []string{"aquarun_ui_session=" + srv.SessionToken, "Path=/", "HttpOnly", "SameSite=Strict"} {
-		if !strings.Contains(cookie, want) {
-			t.Fatalf("cookie %q missing %q", cookie, want)
-		}
-	}
-
-	startPath := "/api/runners/alpha/start"
-	badWrites := []map[string]string{
-		{"X-Aquarun-Token": srv.SessionToken, "Origin": srv.URL},
-		{"X-Aquarun-Token": srv.SessionToken, "Origin": srv.URL, "X-Aquarun-CSRF": "bogus"},
-		{"X-Aquarun-Token": srv.SessionToken, "Origin": "http://evil.example", "X-Aquarun-CSRF": srv.CSRFToken},
-	}
-	for _, hdrs := range badWrites {
-		resp, rawBody = uiRequest(t, srv, http.MethodPost, startPath, map[string]any{}, hdrs)
-		uiExpectStatus(t, resp, rawBody, http.StatusForbidden)
-	}
-	if len(host.bootstrapped) != 0 {
-		t.Fatal("rejected UI writes must not mutate host state")
-	}
-	resp, rawBody = uiRequest(t, srv, http.MethodPost, startPath, map[string]any{}, uiWriteHeaders(srv))
-	uiExpectStatus(t, resp, rawBody, http.StatusOK)
-	var rec RunnerReceipt
-	uiDecode(t, rawBody, &rec)
-	if !rec.OK || rec.Actor != "ui" {
-		t.Fatalf("unexpected UI receipt: %+v", rec)
-	}
-	noOrigin := map[string]string{"X-Aquarun-Token": srv.SessionToken, "X-Aquarun-CSRF": srv.CSRFToken}
-	resp, rawBody = uiRequest(t, srv, http.MethodPost, "/api/runners/alpha/stop", map[string]any{}, noOrigin)
-	uiExpectStatus(t, resp, rawBody, http.StatusOK)
-
+	uiHost := newFakeHost(RunnerModeHost, "xd", 501, "/Users/xd")
+	mgr, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeHost: uiHost}, nil)
 	if _, err := StartRunnerUIServer(RunnerUIOptions{Manager: nil}); err == nil {
 		t.Fatal("nil manager must be rejected")
 	}
@@ -866,14 +783,25 @@ func TestContractValidationBoundaries(t *testing.T) {
 			t.Fatalf("ValidateRunnerID(%q) must fail", id)
 		}
 	}
-	for _, raw := range []string{"My Repo!!", "  Foo/Bar  ", "", "...", "a..b", "---abc---", "Owner_1.test", strings.Repeat("A", 120)} {
+	for raw, want := range map[string]string{
+		"My Repo!!":    "my-repo",
+		"  Foo/Bar  ":  "foo-bar",
+		"":             "runner",
+		"...":          "runner",
+		"a..b":         "a.b",
+		"---abc---":    "abc",
+		"Owner_1.test": "owner_1.test",
+	} {
 		got := SanitizeRunnerID(raw)
+		if got != want {
+			t.Fatalf("SanitizeRunnerID(%q)=%q want %q", raw, got, want)
+		}
 		if err := ValidateRunnerID(got); err != nil {
 			t.Fatalf("SanitizeRunnerID(%q)=%q invalid: %v", raw, got, err)
 		}
 	}
-	if got := SanitizeRunnerID("My Repo!!"); got != "my-repo" {
-		t.Fatalf("SanitizeRunnerID=%q want my-repo", got)
+	if long := SanitizeRunnerID(strings.Repeat("A", 120)); len(long) > 49 || ValidateRunnerID(long) != nil {
+		t.Fatalf("long sanitized id invalid: %q", long)
 	}
 
 	repo, err := ParseGitHubRunnerURL("https://GitHub.com/Owner/Repo.git/")
@@ -892,17 +820,21 @@ func TestContractValidationBoundaries(t *testing.T) {
 	}
 	org, err := ParseGitHubRunnerURL("https://github.com/MyOrg")
 	if err != nil || org.Kind != "org" || org.Owner != "MyOrg" || org.DefaultID != "myorg" ||
-		org.RegistrationTokenEndpoint() != "https://api.github.com/orgs/MyOrg/actions/runners/registration-token" {
+		org.RegistrationTokenEndpoint() != "https://api.github.com/orgs/MyOrg/actions/runners/registration-token" ||
+		org.NewRunnerWebURL() != "https://github.com/MyOrg/settings/actions/runners/new" {
 		t.Fatalf("unexpected org target: %+v err=%v", org, err)
 	}
 	ent, err := ParseGitHubRunnerURL("https://github.com/enterprises/acme")
 	if err != nil || ent.Kind != "enterprise" || ent.Enterprise != "acme" || ent.DefaultID != "acme" ||
-		ent.RemoveTokenEndpoint() != "https://api.github.com/enterprises/acme/actions/runners/remove-token" {
+		ent.RegistrationTokenEndpoint() != "https://api.github.com/enterprises/acme/actions/runners/registration-token" ||
+		ent.RemoveTokenEndpoint() != "https://api.github.com/enterprises/acme/actions/runners/remove-token" ||
+		ent.NewRunnerWebURL() != "https://github.com/enterprises/acme/settings/actions/runners/new" {
 		t.Fatalf("unexpected enterprise target: %+v err=%v", ent, err)
 	}
 	ghes, err := ParseGitHubRunnerURL("https://ghe.example.com/acme/demo")
 	if err != nil || ghes.APIBase != "https://ghe.example.com/api/v3" || ghes.URL != "https://ghe.example.com/acme/demo" ||
-		ghes.RegistrationTokenEndpoint() != "https://ghe.example.com/api/v3/repos/acme/demo/actions/runners/registration-token" {
+		ghes.RegistrationTokenEndpoint() != "https://ghe.example.com/api/v3/repos/acme/demo/actions/runners/registration-token" ||
+		ghes.NewRunnerWebURL() != "https://ghe.example.com/acme/demo/settings/actions/runners/new" {
 		t.Fatalf("unexpected GHES target: %+v err=%v", ghes, err)
 	}
 	for _, raw := range []string{
@@ -968,13 +900,21 @@ func TestContractValidationBoundaries(t *testing.T) {
 	}
 	psOutput := strings.Join([]string{
 		"101 /Users/xd/runner-2/bin/Runner.Worker run",
+		"126 /opt/Users/xd/runner/bin/Runner.Worker run",
+		"237 /Users/xd/runner/bin/Runner.Listener run",
 		"202 /Users/xd/runner/bin/Runner.Worker run",
 	}, "\n")
 	if pid, busy := parseBusyWorkerPS(psOutput, dir); !busy || pid != 202 {
 		t.Fatalf("parseBusyWorkerPS=%d,%v want 202,true", pid, busy)
 	}
-	if pid, busy := parseBusyWorkerPS("101 /Users/xd/runner-2/bin/Runner.Worker", dir); busy || pid != 0 {
-		t.Fatalf("sibling runner must not be reported busy, got %d,%v", pid, busy)
+	if pid, busy := parseBusyWorkerPS("235 /Users/xd/runner/bin/Runner.Worker\n", dir+"/"); !busy || pid != 235 {
+		t.Fatalf("trailing slash dir match=%d,%v want 235,true", pid, busy)
+	}
+	if pid, busy := parseBusyWorkerPS(`236 "/Users/xd/runner/bin/Runner.Worker" run`, dir); !busy || pid != 236 {
+		t.Fatalf("quoted path match=%d,%v want 236,true", pid, busy)
+	}
+	if pid, busy := parseBusyWorkerPS("101 /Users/xd/runner-2/bin/Runner.Worker\n126 /opt/Users/xd/runner/bin/Runner.Worker run\n237 /Users/xd/runner/bin/Runner.Listener run", dir); busy || pid != 0 {
+		t.Fatalf("sibling/parent/listener must not be reported busy, got %d,%v", pid, busy)
 	}
 }
 
@@ -1042,6 +982,7 @@ func TestContractRunnerPlistDefaults(t *testing.T) {
 		t.Fatalf("default plist must not inject isolation env keys: %v", env)
 	}
 
+	t.Setenv("HTTP_PROXY", "http://proxy.local:8080")
 	custom := BuildRunnerLaunchAgentPlist(RunnerPlistSpec{
 		ID:               "demo",
 		Label:            "custom.label.demo",
@@ -1079,8 +1020,14 @@ func TestContractRunnerPlistDefaults(t *testing.T) {
 		t.Fatalf("custom ProgramArguments=%v", customProg)
 	}
 	customEnv := customDict["EnvironmentVariables"].(map[string]any)
-	if customEnv["ZZZ"] != "last" || customEnv["AAA"] != "first" || customEnv["XML"] != "<x&y>" || customEnv["NUL"] != "ab" {
+	if customEnv["ZZZ"] != "last" || customEnv["AAA"] != "first" || customEnv["XML"] != "<x&y>" || customEnv["NUL"] != "ab" || customEnv["HTTP_PROXY"] != "http://proxy.local:8080" {
 		t.Fatalf("unexpected custom env: %v", customEnv)
+	}
+	customPath, _ := customEnv["PATH"].(string)
+	for _, want := range []string{"/opt/custom/bin", filepath.Join(home, "tools/bin")} {
+		if !slices.Contains(filepath.SplitList(customPath), want) {
+			t.Fatalf("custom PATH %q missing %q", customPath, want)
+		}
 	}
 	if _, exists := customEnv["BAD\nKEY"]; exists {
 		t.Fatal("invalid env key with newline must be skipped")
@@ -1113,8 +1060,12 @@ func TestContractRunnerPlistDefaults(t *testing.T) {
 	if !running.Loaded || !running.Running() || running.PID != 4242 || running.State != "running" || running.HasLastExit {
 		t.Fatalf("running status=%+v", running)
 	}
-	exited := ParseLaunchctlPrint("program = /bin/true\nlast exit code = 75\n")
-	if !exited.Loaded || !exited.HasLastExit || exited.LastExitCode != 75 {
-		t.Fatalf("exited status=%+v", exited)
+	exited := ParseLaunchctlPrint("gui/501/x = {\n\tstate = exited\n\tlast exit code = (never exited)\n}")
+	if !exited.Loaded || exited.PID != 0 || exited.State != "exited" || exited.HasLastExit || exited.Running() {
+		t.Fatalf("exited-never status=%+v", exited)
+	}
+	failed := ParseLaunchctlPrint("program = /bin/true\nlast exit code = 75\n")
+	if !failed.Loaded || !failed.HasLastExit || failed.LastExitCode != 75 || failed.Running() {
+		t.Fatalf("failed status=%+v", failed)
 	}
 }

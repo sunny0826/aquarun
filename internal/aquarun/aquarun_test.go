@@ -255,36 +255,6 @@ func TestBuildExecPathIncludesDetectedToolchainsAndExtraPaths(t *testing.T) {
 	}
 }
 
-func TestResolveAutoModeAllBranches(t *testing.T) {
-	okCheck := func() (int, []string, error) { return 502, nil, nil }
-	failCheck := func() (int, []string, error) { return 0, nil, errors.New("no active GUI session\ndetails") }
-
-	dLinux, _ := ResolveAutoMode("linux", true, okCheck, false)
-	if dLinux.Mode != "foreground" {
-		t.Fatalf("expected foreground on linux, got %+v", dLinux)
-	}
-
-	dUnconfigured, _ := ResolveAutoMode("darwin", false, failCheck, false)
-	if dUnconfigured.Mode != "foreground" {
-		t.Fatalf("expected foreground when unconfigured, got %+v", dUnconfigured)
-	}
-
-	dOffscreen, _ := ResolveAutoMode("darwin", true, okCheck, false)
-	if dOffscreen.Mode != "offscreen" || dOffscreen.UID != 502 {
-		t.Fatalf("expected offscreen uid=502, got %+v", dOffscreen)
-	}
-
-	dUnavailable, _ := ResolveAutoMode("darwin", true, failCheck, false)
-	if dUnavailable.Mode != "unavailable" || dUnavailable.Reason != "no active GUI session" {
-		t.Fatalf("expected unavailable, got %+v", dUnavailable)
-	}
-
-	dFallback, _ := ResolveAutoMode("darwin", true, failCheck, true)
-	if dFallback.Mode != "foreground" {
-		t.Fatalf("expected foreground when fallback enabled, got %+v", dFallback)
-	}
-}
-
 func TestInstallAgentIdempotentAndNoDuplicates(t *testing.T) {
 	home := t.TempDir()
 	for _, d := range []string{".gemini", ".codex", ".claude"} {

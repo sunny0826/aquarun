@@ -194,8 +194,15 @@ func TestParseIoregUserLockState(t *testing.T) {
 <dict><key>kCGSSessionUserNameKey</key><string>e2e</string><key>kCGSSessionUserIDKey</key><integer>502</integer><key>kCGSessionLoginDoneKey</key><true/><key>CGSSessionScreenIsLocked</key><true/></dict>
 </array></dict></plist>`)
 
+	unlockedExplicit := []byte(`<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>IOConsoleUsers</key><array>
+<dict><key>kCGSSessionUserNameKey</key><string>e2e</string><key>kCGSSessionUserIDKey</key><integer>502</integer><key>kCGSessionLoginDoneKey</key><true/><key>CGSSessionScreenIsLocked</key><false/></dict>
+</array></dict></plist>`)
 	if got, err := parseIoregUserLockState(unlocked, "e2e"); err != nil || got {
 		t.Fatalf("expected unlocked with omitted field, got locked=%t err=%v", got, err)
+	}
+	if got, err := parseIoregUserLockState(unlockedExplicit, "e2e"); err != nil || got {
+		t.Fatalf("expected unlocked with locked=false and loginDone=true, got locked=%t err=%v", got, err)
 	}
 	if got, err := parseIoregUserLockState(locked, "e2e"); err != nil || !got {
 		t.Fatalf("expected locked, got locked=%t err=%v", got, err)

@@ -17,84 +17,6 @@ import (
 	"time"
 )
 
-func TestGUILockPathSharedAndFallback(t *testing.T) {
-	root := t.TempDir()
-	want := filepath.Join(root, "locks", "gui-501.lock")
-	if got := GUILockPath(root, 501); got != want {
-		t.Fatalf("GUILockPath=%q want %q", got, want)
-	}
-	if !strings.HasPrefix(want, filepath.Join(root, "locks")) {
-		t.Fatal("shared lock path must live under sharedRoot/locks")
-	}
-
-	blocker := filepath.Join(t.TempDir(), "not-a-dir")
-	if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("TMPDIR", t.TempDir())
-	got := GUILockPath(blocker, 502)
-	wantFallback := filepath.Join("/tmp", "aquarun-gui-502.lock")
-	if got != wantFallback {
-		t.Fatalf("fallback GUILockPath=%q want %q", got, wantFallback)
-	}
-}
-
-func TestAcquireGUILockExclusiveMetaAndRelease(t *testing.T) {
-	root := t.TempDir()
-	opts := GUILockOptions{SharedRoot: root, User: "e2e", UID: 501}
-	lock, err := AcquireGUILock(context.Background(), opts)
-	if err != nil {
-		t.Fatalf("acquire lock1: %v", err)
-	}
-	path := lock.Path()
-	if path != filepath.Join(root, "locks", "gui-501.lock") {
-		t.Fatalf("unexpected lock path %q", path)
-	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var meta GUILockMeta
-	if err := json.Unmarshal(raw, &meta); err != nil {
-		t.Fatalf("parse meta: %v (%s)", err, raw)
-	}
-	if meta.PID != os.Getpid() || meta.User != "e2e" || meta.UID != 501 || meta.AcquiredAt == "" {
-		t.Fatalf("unexpected lock meta: %+v", meta)
-	}
-	if strings.Contains(string(raw), "\"command\"") {
-		t.Fatalf("lock meta must not retain command arguments: %s", raw)
-	}
-
-	var status bytes.Buffer
-	start := time.Now()
-	second, err := AcquireGUILock(context.Background(), GUILockOptions{
-		SharedRoot: root, User: "e2e", UID: 501,
-		Timeout: 120 * time.Millisecond, PollInterval: 15 * time.Millisecond, StatusWriter: &status,
-	})
-	if !errors.Is(err, ErrGUILockTimeout) || second != nil {
-		t.Fatalf("expected ErrGUILockTimeout, got lock=%v err=%v", second, err)
-	}
-	if time.Since(start) < 100*time.Millisecond {
-		t.Fatalf("timeout returned too early: %v", time.Since(start))
-	}
-	msg := status.String()
-	for _, want := range []string{"user=e2e", "gui/501", "pid="} {
-		if !strings.Contains(msg, want) {
-			t.Fatalf("queue status %q missing %q", msg, want)
-		}
-	}
-
-	if err := lock.Release(); err != nil {
-		t.Fatalf("release lock1: %v", err)
-	}
-	if err := lock.Release(); err != nil {
-		t.Fatalf("second release must be a no-op: %v", err)
-	}
-	if _, err := os.Stat(path); err != nil {
-		t.Fatalf("lock file must not be deleted on release: %v", err)
-	}
-}
-
 func TestAcquireGUILockWaitsThenAcquires(t *testing.T) {
 	root := t.TempDir()
 	first, err := AcquireGUILock(context.Background(), GUILockOptions{SharedRoot: root, User: "e2e", UID: 501})
@@ -133,27 +55,6 @@ func TestAcquireGUILockWaitsThenAcquires(t *testing.T) {
 	}
 	if err := got.lock.Release(); err != nil {
 		t.Fatal(err)
-	}
-}
-
-func TestAcquireGUILockCanceled(t *testing.T) {
-	root := t.TempDir()
-	first, err := AcquireGUILock(context.Background(), GUILockOptions{SharedRoot: root, User: "e2e", UID: 501})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer first.Release()
-	ctx, cancel := context.WithCancel(context.Background())
-	var status bytes.Buffer
-	go func() {
-		time.Sleep(30 * time.Millisecond)
-		cancel()
-	}()
-	second, err := AcquireGUILock(ctx, GUILockOptions{
-		SharedRoot: root, User: "e2e", UID: 501, PollInterval: 10 * time.Millisecond, StatusWriter: &status,
-	})
-	if !errors.Is(err, ErrGUILockCanceled) || second != nil {
-		t.Fatalf("expected ErrGUILockCanceled, got lock=%v err=%v", second, err)
 	}
 }
 
