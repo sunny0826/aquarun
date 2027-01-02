@@ -221,13 +221,25 @@ func TestParseConsoleSessionWrapsLockedSentinel(t *testing.T) {
 
 func TestPrepareOffscreenRunReleasesLockOnPreflightFailure(t *testing.T) {
 	sharedRoot := t.TempDir()
-	_, rc, err := prepareOffscreenRun("offscreen", 599, sharedRoot, 5, false, false, func(string) error {
-		return errOffscreenScreenLocked
+	_, rc, err := prepareOffscreenRun(offscreenPrepOptions{
+		User:       "offscreen",
+		UID:        599,
+		SharedRoot: sharedRoot,
+		Timeout:    5,
+		Preflight: func(string) error {
+			return errOffscreenScreenLocked
+		},
 	})
 	if !errors.Is(err, errOffscreenScreenLocked) || rc != 1 {
 		t.Fatalf("expected lock error rc=1, got rc=%d err=%v", rc, err)
 	}
-	prep, rc, err := prepareOffscreenRun("offscreen", 599, sharedRoot, 5, false, false, func(string) error { return nil })
+	prep, rc, err := prepareOffscreenRun(offscreenPrepOptions{
+		User:       "offscreen",
+		UID:        599,
+		SharedRoot: sharedRoot,
+		Timeout:    5,
+		Preflight:  func(string) error { return nil },
+	})
 	if err != nil || rc != 0 || prep == nil {
 		t.Fatalf("expected lock to be released after failed preflight, got rc=%d err=%v", rc, err)
 	}
@@ -236,9 +248,17 @@ func TestPrepareOffscreenRunReleasesLockOnPreflightFailure(t *testing.T) {
 
 func TestPrepareOffscreenRunSkipsLockAndPreflightWhenRequested(t *testing.T) {
 	preflightCalled := false
-	prep, rc, err := prepareOffscreenRun("offscreen", 599, t.TempDir(), 5, true, true, func(string) error {
-		preflightCalled = true
-		return errors.New("should not run")
+	prep, rc, err := prepareOffscreenRun(offscreenPrepOptions{
+		User:          "offscreen",
+		UID:           599,
+		SharedRoot:    t.TempDir(),
+		Timeout:       5,
+		SkipLock:      true,
+		SkipPreflight: true,
+		Preflight: func(string) error {
+			preflightCalled = true
+			return errors.New("should not run")
+		},
 	})
 	if err != nil || rc != 0 || prep == nil {
 		t.Fatalf("unexpected result rc=%d err=%v", rc, err)

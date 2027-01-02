@@ -198,7 +198,13 @@ func TestContractSyncBackAdmissionJitterAndRFBCanary(t *testing.T) {
 		readMemoryPressureFn = readLevel(MemoryPressureCritical)
 		defer func() { readMemoryPressureFn = prevRead }()
 		sharedRoot := t.TempDir()
-		_, prepRC, prepErr := prepareOffscreenRunWithAdmission("offscreen", 598, sharedRoot, 5, MemoryAdmissionCritical, false, false, nil)
+		_, prepRC, prepErr := prepareOffscreenRun(offscreenPrepOptions{
+			User:            "offscreen",
+			UID:             598,
+			SharedRoot:      sharedRoot,
+			Timeout:         5,
+			MemoryAdmission: MemoryAdmissionCritical,
+		})
 		if !errors.Is(prepErr, ErrMemoryPressureAdmission) || prepRC != 1 {
 			t.Fatalf("expected admission error rc=1, got rc=%d err=%v", prepRC, prepErr)
 		}

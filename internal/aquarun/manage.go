@@ -13,7 +13,9 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
@@ -21,6 +23,140 @@ import (
 )
 
 const repoSlug = "sunny0826/aquarun"
+
+var (
+	releaseTagPattern     = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$`)
+	upgradeHTTPGetBytesFn = httpGetBytes
+)
+
+func ValidateReleaseTag(tag string) error {
+	trimmed := strings.TrimSpace(tag)
+	if !releaseTagPattern.MatchString(trimmed) {
+		return fmt.Errorf("invalid release tag %q (expected semantic version tag like v0.1.0)", tag)
+	}
+	return nil
+}
+
+func cleanForbiddenHomes(targetUser string) []string {
+	var homes []string
+	addHome := func(raw string) {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || !filepath.IsAbs(trimmed) {
+			return
+		}
+		clean := filepath.Clean(trimmed)
+		homes = append(homes, clean)
+		if resolved, err := filepath.EvalSymlinks(clean); err == nil && resolved != "" && resolved != clean {
+			homes = append(homes, filepath.Clean(resolved))
+		}
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		addHome(home)
+	}
+	if target := strings.TrimSpace(targetUser); target != "" {
+		if u, err := user.Lookup(target); err == nil {
+			addHome(u.HomeDir)
+		}
+	}
+	return homes
+}
+
+func validateSharedRootForClean(raw string, forbiddenHomes ...string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return errors.New("shared root cannot be empty")
+	}
+	if strings.ContainsRune(trimmed, '\x00') {
+		return errors.New("shared root contains NUL byte")
+	}
+	if !filepath.IsAbs(trimmed) {
+		return fmt.Errorf("shared root %q must be an absolute path", raw)
+	}
+	clean := filepath.Clean(trimmed)
+	candidates := []string{clean}
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil && resolved != "" {
+		resolvedClean := filepath.Clean(resolved)
+		if resolvedClean != clean {
+			candidates = append(candidates, resolvedClean)
+		}
+	}
+	forbidden := make([]string, 0, len(forbiddenHomes)+1)
+	addForbidden := func(h string) {
+		t := strings.TrimSpace(h)
+		if t == "" || !filepath.IsAbs(t) {
+			return
+		}
+		c := filepath.Clean(t)
+		forbidden = append(forbidden, c)
+		if r, err := filepath.EvalSymlinks(c); err == nil && r != "" {
+			rc := filepath.Clean(r)
+			if rc != c {
+				forbidden = append(forbidden, rc)
+			}
+		}
+	}
+	if len(forbiddenHomes) == 0 {
+		if home, err := os.UserHomeDir(); err == nil {
+			addForbidden(home)
+		}
+	} else {
+		for _, h := range forbiddenHomes {
+			addForbidden(h)
+		}
+	}
+	for _, cand := range candidates {
+		if cand == "/" || filepath.Dir(cand) == "/" {
+			return fmt.Errorf("shared root %q cannot target root or top-level system directory", raw)
+		}
+		switch cand {
+		case "/Users/Shared", "/private/tmp", "/private/var", "/var/tmp", "/private/var/tmp", "/usr/local", "/opt/homebrew":
+			return fmt.Errorf("shared root %q cannot target system shared directory", raw)
+		}
+		for _, home := range forbidden {
+			if cand == home {
+				return fmt.Errorf("shared root %q cannot target home directory directly", raw)
+			}
+		}
+	}
+	return nil
+}
+
+func buildRemoteCleanResolveCmd(sharedRoot string) string {
+	script := fmt.Sprintf(
+		`home_raw="$HOME"; [ -n "$home_raw" ] || exit 2; `+
+			`home_real="$(cd -P -- "$home_raw" 2>/dev/null && pwd -P || printf '%%s' "$home_raw")"; `+
+			`root_raw=%s; `+
+			`if [ -e "$root_raw" ] || [ -L "$root_raw" ]; then `+
+			`if [ -d "$root_raw" ]; then root_real="$(cd -P -- "$root_raw" 2>/dev/null && pwd -P)" || exit 3; `+
+			`else echo NOTDIR=1; exit 0; fi; `+
+			`else root_real="$root_raw"; fi; `+
+			`printf 'HOME=%%s\nROOT=%%s\n' "$home_real" "$root_real"`,
+		ShellQuote(sharedRoot),
+	)
+	return "/bin/sh -c " + ShellQuote(script)
+}
+
+func parseRemoteCleanResolveOutput(raw string) (string, string, error) {
+	var home, root string
+	for _, line := range strings.Split(strings.TrimSpace(raw), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "NOTDIR=1" {
+			return "", "", errors.New("shared root is not a directory")
+		}
+		if v, ok := strings.CutPrefix(line, "HOME="); ok {
+			home = strings.TrimSpace(v)
+		} else if v, ok := strings.CutPrefix(line, "ROOT="); ok {
+			root = strings.TrimSpace(v)
+		}
+	}
+	if home == "" || !filepath.IsAbs(home) {
+		return "", "", errors.New("cannot determine target user home directory")
+	}
+	if root == "" || !filepath.IsAbs(root) {
+		return "", "", errors.New("cannot resolve remote shared root")
+	}
+	return filepath.Clean(home), filepath.Clean(root), nil
+}
 
 func isTTY(f *os.File) bool {
 	if os.Getenv("NO_COLOR") != "" || os.Getenv("TERM") == "dumb" {
@@ -71,10 +207,36 @@ func RunClean(argv []string) int {
 	}
 
 	user := strings.TrimSpace(*flagUser)
+	if err := ValidateUsername(user); err != nil {
+		fmt.Fprintf(os.Stderr, "[aquarun] ERROR: invalid user %q: %v\n", user, err)
+		return 2
+	}
 	sshKey := ExpandHome(*flagSSHKey)
 	sharedRoot := ExpandHome(*flagSharedRoot)
+	forbiddenHomes := cleanForbiddenHomes(user)
+	if err := validateSharedRootForClean(sharedRoot, forbiddenHomes...); err != nil {
+		fmt.Fprintf(os.Stderr, "[aquarun] ERROR: invalid --shared-root: %v\n", err)
+		return 2
+	}
+	sharedRoot = filepath.Clean(sharedRoot)
 
-	duCmd := fmt.Sprintf("for d in runs assets bin workspaces; do p=%s/\"$d\"; [ -e \"$p\" ] && du -sh \"$p\"; done", ShellQuote(sharedRoot))
+	resolveOut, resolveErr := sshRun(user, sshKey, buildRemoteCleanResolveCmd(sharedRoot), nil)
+	if resolveErr != nil {
+		fmt.Fprintf(os.Stderr, "[aquarun] ERROR: resolve target paths for %s via SSH: %v (%s)\n", user, resolveErr, strings.TrimSpace(string(resolveOut)))
+		return 1
+	}
+	remoteHome, resolvedRoot, parseErr := parseRemoteCleanResolveOutput(string(resolveOut))
+	if parseErr != nil {
+		fmt.Fprintf(os.Stderr, "[aquarun] ERROR: invalid --shared-root: %v\n", parseErr)
+		return 2
+	}
+	if err := validateSharedRootForClean(resolvedRoot, append(forbiddenHomes, remoteHome)...); err != nil {
+		fmt.Fprintf(os.Stderr, "[aquarun] ERROR: invalid --shared-root: %v\n", err)
+		return 2
+	}
+	sharedRoot = resolvedRoot
+
+	duCmd := fmt.Sprintf("for d in runs assets bin workspaces; do p=%s/\"$d\"; if [ -e \"$p\" ]; then du -sh \"$p\"; fi; done", ShellQuote(sharedRoot))
 	if out, err := sshRun(user, sshKey, duCmd, nil); err == nil {
 		trimmed := strings.TrimSpace(string(out))
 		if trimmed == "" {
@@ -138,6 +300,10 @@ func RunConfig(argv []string) int {
 			fmt.Fprintln(os.Stderr, "Usage: aquarun config add-user <username> [--ssh-key <path>]")
 			return 2
 		}
+		if err := ValidateUsername(args[1]); err != nil {
+			fmt.Fprintf(os.Stderr, "[aquarun] ERROR: invalid username %q: %v\n", args[1], err)
+			return 2
+		}
 		cfg, _ = AddOffscreenUser(cfg, args[1], *flagSSHKey)
 		if err := SaveConfig(*flagConfig, cfg); err != nil {
 			fmt.Fprintf(os.Stderr, "[aquarun] ERROR: save config: %v\n", err)
@@ -161,6 +327,12 @@ func RunConfig(argv []string) int {
 		if len(args) < 2 {
 			fmt.Fprintf(os.Stderr, "Usage: aquarun config %s <path> [path...]\n", action)
 			return 2
+		}
+		if action == "add-preserve" {
+			if _, err := sanitizeWorkspaceRelPaths(args[1:]); err != nil {
+				fmt.Fprintf(os.Stderr, "[aquarun] ERROR: invalid preserve path: %v\n", err)
+				return 2
+			}
 		}
 		cfg = ApplyConfigMutation(cfg, action, args[1:])
 		if err := SaveConfig(*flagConfig, cfg); err != nil {
@@ -414,8 +586,13 @@ func RunUpgrade(argv []string) int {
 	}
 
 	tag := strings.TrimSpace(*flagVersion)
-	if tag == "" {
-		raw, err := httpGetBytes(fmt.Sprintf("https://api.github.com/repos/%s/releases/latest", repoSlug))
+	if tag != "" {
+		if err := ValidateReleaseTag(tag); err != nil {
+			fmt.Fprintf(os.Stderr, "[aquarun] ERROR: %v\n", err)
+			return 2
+		}
+	} else {
+		raw, err := upgradeHTTPGetBytesFn(fmt.Sprintf("https://api.github.com/repos/%s/releases/latest", repoSlug))
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "[aquarun] ERROR: fetch latest release: %v\n", err)
 			return 1
@@ -427,7 +604,11 @@ func RunUpgrade(argv []string) int {
 			fmt.Fprintln(os.Stderr, "[aquarun] ERROR: invalid release response from GitHub")
 			return 1
 		}
-		tag = rel.TagName
+		tag = strings.TrimSpace(rel.TagName)
+		if err := ValidateReleaseTag(tag); err != nil {
+			fmt.Fprintf(os.Stderr, "[aquarun] ERROR: %v\n", err)
+			return 1
+		}
 	}
 
 	if *flagCheck {
@@ -448,12 +629,12 @@ func RunUpgrade(argv []string) int {
 	baseURL := fmt.Sprintf("https://github.com/%s/releases/download/%s", repoSlug, tag)
 
 	fmt.Printf("[aquarun] Downloading %s (%s)...\n", archiveName, tag)
-	archiveBytes, err := httpGetBytes(baseURL + "/" + archiveName)
+	archiveBytes, err := upgradeHTTPGetBytesFn(baseURL + "/" + archiveName)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[aquarun] ERROR: %v\n", err)
 		return 1
 	}
-	checksumsBytes, err := httpGetBytes(baseURL + "/checksums.txt")
+	checksumsBytes, err := upgradeHTTPGetBytesFn(baseURL + "/checksums.txt")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[aquarun] ERROR: fetch checksums.txt: %v\n", err)
 		return 1

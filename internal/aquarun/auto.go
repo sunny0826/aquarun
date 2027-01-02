@@ -13,6 +13,11 @@ import (
 
 const DefaultUnavailableExitCode = 75
 
+var (
+	checkOffscreenSessionFn = CheckOffscreenSession
+	prepareOffscreenRunFn   = prepareOffscreenRun
+)
+
 type AutoDecision struct {
 	Mode   string
 	UID    int
@@ -195,14 +200,24 @@ func RunAuto(argv []string) int {
 		fmt.Fprintf(os.Stderr, "[aquarun] ERROR: %v\n", memErr)
 		return 2
 	}
-	if _, err := sanitizeWorkspaceRelPaths(preserveFlags); err != nil {
-		fmt.Fprintf(os.Stderr, "[aquarun] ERROR: invalid --preserve-path: %v\n", err)
+	preservePaths, preserveErr := sanitizeWorkspaceRelPaths(append(append([]string{}, cfg.PreservePaths...), preserveFlags...))
+	if preserveErr != nil {
+		fmt.Fprintf(os.Stderr, "[aquarun] ERROR: invalid --preserve-path: %v\n", preserveErr)
 		return 2
 	}
-	if _, err := sanitizeWorkspaceRelPaths(syncBackFlags); err != nil {
-		fmt.Fprintf(os.Stderr, "[aquarun] ERROR: invalid --sync-back: %v\n", err)
+	syncBackPaths, syncBackErr := sanitizeWorkspaceRelPaths(syncBackFlags)
+	if syncBackErr != nil {
+		fmt.Fprintf(os.Stderr, "[aquarun] ERROR: invalid --sync-back: %v\n", syncBackErr)
 		return 2
 	}
+	stageAssets, assetErr := parseStageAssetFlags(assetFlags)
+	if assetErr != nil {
+		fmt.Fprintf(os.Stderr, "[aquarun] ERROR: %v\n", assetErr)
+		return 2
+	}
+	excludes := append(append([]string{}, cfg.Excludes...), excludeFlags...)
+	extraPaths := cleanExtraPaths(append(append([]string{}, cfg.ExtraPaths...), extraPathFlags...))
+	sharedRoot := ExpandHome(*flagSharedRoot)
 
 	envUser := strings.TrimSpace(os.Getenv("AQUARUN_USER"))
 	configured := HasExplicitConfig(cfgPath, envUser, *flagUser)
@@ -215,7 +230,7 @@ func RunAuto(argv []string) int {
 	decision, warnings := ResolveAutoMode(
 		runtime.GOOS,
 		configured,
-		func() (int, []string, error) { return CheckOffscreenSession(effectiveUser, sshKey) },
+		func() (int, []string, error) { return checkOffscreenSessionFn(effectiveUser, sshKey) },
 		*flagFallbackFG,
 	)
 	for _, w := range warnings {
@@ -226,25 +241,19 @@ func RunAuto(argv []string) int {
 			decision = AutoDecision{Mode: "unavailable", Reason: firstLine(err.Error())}
 		}
 	}
-	writeGitHubOutputMode(decision.Mode)
 
-	runFG := func(reason string, rewriteOutput bool) int {
-		if rewriteOutput {
-			writeGitHubOutputMode("foreground")
-		}
+	runFG := func(reason string) int {
+		writeGitHubOutputMode("foreground")
 		fgEnv := map[string]string{}
 		for _, item := range envFlags {
 			if k, v, ok := strings.Cut(item, "="); ok {
 				fgEnv[k] = v
 			}
 		}
-		for _, item := range assetFlags {
-			if k, rawPath, ok := strings.Cut(item, "="); ok && strings.TrimSpace(k) != "" {
-				fgEnv[k] = ExpandHome(rawPath)
-			}
+		for _, asset := range stageAssets {
+			fgEnv[asset.EnvName] = ExpandHome(asset.LocalPath)
 		}
 		if _, explicitPath := fgEnv["PATH"]; !explicitPath {
-			extraPaths := cleanExtraPaths(append(append([]string{}, cfg.ExtraPaths...), extraPathFlags...))
 			if len(extraPaths) > 0 {
 				fgEnv["PATH"] = BuildForegroundPath(os.Getenv("PATH"), extraPaths)
 			}
@@ -255,17 +264,25 @@ func RunAuto(argv []string) int {
 
 	switch decision.Mode {
 	case "foreground":
-		return runFG(decision.Reason, false)
+		return runFG(decision.Reason)
 	case "unavailable":
+		writeGitHubOutputMode("unavailable")
 		fmt.Fprintf(os.Stderr, "[aquarun] mode=unavailable (%s); refusing to hijack primary desktop (exit %d)\n", decision.Reason, *flagUnavailableExit)
 		return *flagUnavailableExit
 	default:
-		prep, prepRC, prepErr := prepareOffscreenRunWithAdmission(effectiveUser, decision.UID, ExpandHome(*flagSharedRoot), *flagTimeout, memoryAdmission, *flagNoGUILock, false, nil)
+		prep, prepRC, prepErr := prepareOffscreenRunFn(offscreenPrepOptions{
+			User:            effectiveUser,
+			UID:             decision.UID,
+			SharedRoot:      sharedRoot,
+			Timeout:         *flagTimeout,
+			MemoryAdmission: memoryAdmission,
+			SkipLock:        *flagNoGUILock,
+		})
 		if prepErr != nil || prepRC != 0 {
 			mode, rc, reason := autoPrepFailureOutcome(prepErr, prepRC, *flagFallbackFG, *flagUnavailableExit)
 			switch mode {
 			case "foreground":
-				return runFG(reason, true)
+				return runFG(reason)
 			case "unavailable":
 				writeGitHubOutputMode("unavailable")
 				fmt.Fprintf(os.Stderr, "[aquarun] mode=unavailable (%s); refusing to hijack primary desktop (exit %d)\n", reason, rc)
@@ -278,43 +295,24 @@ func RunAuto(argv []string) int {
 			}
 		}
 		defer prep.Release()
-		forward := []string{
-			"--config", cfgPath,
-			"--user", effectiveUser,
-			"--shared-root", ExpandHome(*flagSharedRoot),
-			"--timeout", fmt.Sprintf("%d", *flagTimeout),
-			"--memory-admission", memoryAdmission,
-		}
-		if sshKey != "" {
-			forward = append(forward, "--ssh-key", sshKey)
-		}
-		if *flagNoSync {
-			forward = append(forward, "--no-sync")
-		}
-		if *flagNoMise {
-			forward = append(forward, "--no-mise")
-		}
-		forward = append(forward, fmt.Sprintf("--no-gui-lock=%t", *flagNoGUILock))
-		for _, p := range preserveFlags {
-			forward = append(forward, "--preserve-path", p)
-		}
-		for _, sb := range syncBackFlags {
-			forward = append(forward, "--sync-back", sb)
-		}
-		for _, ex := range excludeFlags {
-			forward = append(forward, "--exclude", ex)
-		}
-		for _, ep := range extraPathFlags {
-			forward = append(forward, "--extra-path", ep)
-		}
-		for _, ev := range envFlags {
-			forward = append(forward, "--env", ev)
-		}
-		for _, as := range assetFlags {
-			forward = append(forward, "--stage-asset", as)
-		}
-		forward = append(forward, "--")
-		forward = append(forward, cmdArgs...)
-		return runCommand(forward, prep)
+		writeGitHubOutputMode("offscreen")
+		return executeOffscreenCommandFn(offscreenCommandSpec{
+			User:            effectiveUser,
+			UID:             decision.UID,
+			SSHKey:          sshKey,
+			SharedRoot:      sharedRoot,
+			Timeout:         *flagTimeout,
+			MemoryAdmission: memoryAdmission,
+			NoSync:          *flagNoSync,
+			NoMise:          *flagNoMise,
+			NoGUILock:       *flagNoGUILock,
+			PreservePaths:   preservePaths,
+			SyncBackPaths:   syncBackPaths,
+			Excludes:        excludes,
+			ExtraPaths:      extraPaths,
+			EnvFlags:        envFlags,
+			Assets:          stageAssets,
+			Command:         cmdArgs,
+		})
 	}
 }

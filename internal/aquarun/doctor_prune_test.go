@@ -231,12 +231,10 @@ func TestEnsureRemoteBinaryPrunesOnHitAndUpload(t *testing.T) {
 }
 
 func TestApplyPrivilegedXcodeFirstLaunch(t *testing.T) {
-	origCheck := checkXcodeFirstLaunchFn
-	origLicense := checkXcodeLicenseAcceptedFn
+	origProbe := probeXcodeFirstLaunchFn
 	origRun := privilegedXcodeRunFirstLaunchFn
 	t.Cleanup(func() {
-		checkXcodeFirstLaunchFn = origCheck
-		checkXcodeLicenseAcceptedFn = origLicense
+		probeXcodeFirstLaunchFn = origProbe
 		privilegedXcodeRunFirstLaunchFn = origRun
 	})
 
@@ -245,12 +243,9 @@ func TestApplyPrivilegedXcodeFirstLaunch(t *testing.T) {
 		runCalls++
 		return "", nil
 	}
-	checkXcodeLicenseAcceptedFn = func() bool {
-		return true
-	}
 
-	checkXcodeFirstLaunchFn = func() (DoctorCheck, bool) {
-		return DoctorCheck{}, false
+	probeXcodeFirstLaunchFn = func() xcodeFirstLaunchProbe {
+		return xcodeFirstLaunchProbe{Status: xcodeFirstLaunchNotApplicable}
 	}
 	var out, errBuf bytes.Buffer
 	applyPrivilegedXcodeFirstLaunch(&out, &errBuf)
@@ -258,8 +253,8 @@ func TestApplyPrivilegedXcodeFirstLaunch(t *testing.T) {
 		t.Fatalf("expected silent skip when Xcode.app absent: calls=%d out=%q err=%q", runCalls, out.String(), errBuf.String())
 	}
 
-	checkXcodeFirstLaunchFn = func() (DoctorCheck, bool) {
-		return DoctorCheck{Name: "Xcode first launch", Status: "PASS"}, true
+	probeXcodeFirstLaunchFn = func() xcodeFirstLaunchProbe {
+		return evaluateXcodeFirstLaunchProbe("/Applications/Xcode.app/Contents/Developer", nil, "", true)
 	}
 	out.Reset()
 	errBuf.Reset()
@@ -269,37 +264,54 @@ func TestApplyPrivilegedXcodeFirstLaunch(t *testing.T) {
 	}
 
 	exit69Err := exec.Command("/bin/sh", "-c", "exit 69").Run()
-	checkXcodeFirstLaunchFn = func() (DoctorCheck, bool) {
-		return evaluateXcodeFirstLaunchCheck("/Applications/Xcode.app/Contents/Developer", exit69Err, "You have not agreed to the Xcode license agreements.")
+	probeXcodeFirstLaunchFn = func() xcodeFirstLaunchProbe {
+		return evaluateXcodeFirstLaunchProbe("/Applications/Xcode.app/Contents/Developer", exit69Err, "You have not agreed to the Xcode license agreements.", true)
 	}
 	out.Reset()
 	errBuf.Reset()
 	applyPrivilegedXcodeFirstLaunch(&out, &errBuf)
 	if runCalls != 0 || !strings.Contains(errBuf.String(), "Xcode license not accepted") || !strings.Contains(errBuf.String(), "sudo xcodebuild -license") {
-		t.Fatalf("must never run -runFirstLaunch when check indicates license pending: calls=%d out=%q err=%q", runCalls, out.String(), errBuf.String())
+		t.Fatalf("must never run -runFirstLaunch when output indicates license pending: calls=%d out=%q err=%q", runCalls, out.String(), errBuf.String())
 	}
 
-	checkXcodeFirstLaunchFn = func() (DoctorCheck, bool) {
-		return DoctorCheck{Name: "Xcode first launch", Status: "WARN", Detail: "system components pending (needed for XCUITest)"}, true
-	}
-	checkXcodeLicenseAcceptedFn = func() bool {
-		return false
+	licenseChecks := 0
+	probeXcodeFirstLaunchFn = func() xcodeFirstLaunchProbe {
+		return probeXcodeFirstLaunchWith(
+			func() (string, error) { return "/Applications/Xcode.app/Contents/Developer", nil },
+			func() (string, error) { return "", exit69Err },
+			func() bool {
+				licenseChecks++
+				return false
+			},
+		)
 	}
 	out.Reset()
 	errBuf.Reset()
 	applyPrivilegedXcodeFirstLaunch(&out, &errBuf)
-	if runCalls != 0 || !strings.Contains(errBuf.String(), "Xcode license not accepted") {
-		t.Fatalf("must never run -runFirstLaunch when independent license check fails: calls=%d out=%q err=%q", runCalls, out.String(), errBuf.String())
+	if runCalls != 0 || licenseChecks != 1 || !strings.Contains(errBuf.String(), "Xcode license not accepted") {
+		t.Fatalf("must run license check once and refuse -runFirstLaunch when unaccepted: calls=%d licenseChecks=%d out=%q err=%q", runCalls, licenseChecks, out.String(), errBuf.String())
 	}
 
-	checkXcodeLicenseAcceptedFn = func() bool {
-		return true
+	licenseChecks = 0
+	probeXcodeFirstLaunchFn = func() xcodeFirstLaunchProbe {
+		return probeXcodeFirstLaunchWith(
+			func() (string, error) { return "/Applications/Xcode.app/Contents/Developer", nil },
+			func() (string, error) { return "", exit69Err },
+			func() bool {
+				licenseChecks++
+				return true
+			},
+		)
 	}
 	out.Reset()
 	errBuf.Reset()
 	applyPrivilegedXcodeFirstLaunch(&out, &errBuf)
-	if runCalls != 1 || !strings.Contains(out.String(), "Completed Xcode first-launch setup") || errBuf.Len() != 0 {
-		t.Fatalf("expected runFirstLaunch success when license accepted and components pending: calls=%d out=%q err=%q", runCalls, out.String(), errBuf.String())
+	if runCalls != 1 || licenseChecks != 1 || !strings.Contains(out.String(), "Completed Xcode first-launch setup") || errBuf.Len() != 0 {
+		t.Fatalf("expected exit 69 with accepted license to classify as components pending and run -runFirstLaunch once: calls=%d licenseChecks=%d out=%q err=%q", runCalls, licenseChecks, out.String(), errBuf.String())
+	}
+	chk, ok := defaultCheckXcodeFirstLaunch()
+	if !ok || chk.Status != "WARN" || !strings.Contains(chk.Detail, "exit 69") || chk.Fix != "sudo xcodebuild -runFirstLaunch" {
+		t.Fatalf("expected doctor check from same probe to match components pending, got ok=%t chk=%+v", ok, chk)
 	}
 
 	privilegedXcodeRunFirstLaunchFn = func() (string, error) {

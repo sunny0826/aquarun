@@ -127,6 +127,12 @@ func TestHardeningR1Regressions(t *testing.T) {
 		if _, _, err := ensureSafeLocalSyncBackDir(repo, "direct"); err == nil {
 			t.Fatal("symlink target dir must be rejected")
 		}
+		if _, _, err := ensureSafeLocalSyncBackDir(repo, "../escape"); err == nil {
+			t.Fatal("parent traversal must be rejected directly by ensureSafeLocalSyncBackDir")
+		}
+		if _, _, err := ensureSafeLocalSyncBackDir(repo, ".."); err == nil {
+			t.Fatal("dot-dot traversal must be rejected directly by ensureSafeLocalSyncBackDir")
+		}
 		if _, err := os.Lstat(filepath.Join(outside, "out")); !os.IsNotExist(err) {
 			t.Fatalf("outside directory must not be created, err=%v", err)
 		}
@@ -197,6 +203,94 @@ func TestHardeningR1Regressions(t *testing.T) {
 		}
 		if st.Mode()&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky) != 0 {
 			t.Fatalf("setuid/setgid must be stripped even after partial rsync failure, got mode=%v", st.Mode())
+		}
+	})
+
+	t.Run("rejects_remote_source_symlink_in_sync_back", func(t *testing.T) {
+		if _, err := exec.LookPath("rsync"); err != nil {
+			t.Skip("rsync not installed")
+		}
+		base := t.TempDir()
+		remoteRoot := filepath.Join(base, "remote")
+		outside := filepath.Join(base, "outside")
+		localRoot := filepath.Join(base, "local")
+		for _, dir := range []string{filepath.Join(remoteRoot, "good"), outside, localRoot} {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(outside, "secret.txt"), []byte("top-secret"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(remoteRoot, "good", "ok.txt"), []byte("ok"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, filepath.Join(remoteRoot, "direct_link")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, filepath.Join(remoteRoot, "ancestor")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(outside, "nested"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(outside, "nested", "secret2.txt"), []byte("top-secret-2"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(remoteRoot, "a*"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(remoteRoot, "a*", "literal.txt"), []byte("lit"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, filepath.Join(remoteRoot, "ab")); err != nil {
+			t.Fatal(err)
+		}
+
+		realRsync, err := exec.LookPath("rsync")
+		if err != nil {
+			t.Fatal(err)
+		}
+		remoteShell := "/bin/sh"
+		if _, err := os.Stat("/bin/zsh"); err == nil {
+			remoteShell = "/bin/zsh"
+		}
+		binDir := t.TempDir()
+		fakeSSH := filepath.Join(binDir, "ssh")
+		sshShim := "#!/bin/sh\n" +
+			"while [ $# -gt 0 ]; do\n" +
+			"  case \"$1\" in\n" +
+			"    -O) exit 1 ;;\n" +
+			"    *@127.0.0.1|127.0.0.1)\n" +
+			"      shift\n" +
+			"      exec " + remoteShell + " -c \"$*\"\n" +
+			"      ;;\n" +
+			"  esac\n" +
+			"  shift\n" +
+			"done\n" +
+			"exit 1\n"
+		if err := os.WriteFile(fakeSSH, []byte(sshShim), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", binDir+string(os.PathListSeparator)+filepath.Dir(realRsync)+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+		SyncBackWorkspacePaths(remoteRoot, localRoot, "e2e", "", []string{"direct_link", "ancestor/nested", "a*", "good"})
+
+		if _, err := os.Lstat(filepath.Join(localRoot, "direct_link", "secret.txt")); !os.IsNotExist(err) {
+			t.Fatalf("remote target symlink must not sync external file, err=%v", err)
+		}
+		if _, err := os.Lstat(filepath.Join(localRoot, "ancestor", "nested", "secret2.txt")); !os.IsNotExist(err) {
+			t.Fatalf("remote ancestor symlink must not sync external file, err=%v", err)
+		}
+		if _, err := os.Lstat(filepath.Join(localRoot, "a*", "secret.txt")); !os.IsNotExist(err) {
+			t.Fatalf("remote glob path must not expand to sibling symlink, err=%v", err)
+		}
+		if got := BuildSyncBackArgs(remoteRoot, localRoot, "a*", "e2e", ""); got != nil {
+			t.Fatalf("BuildSyncBackArgs must reject shell-active path, got %v", got)
+		}
+		got, err := os.ReadFile(filepath.Join(localRoot, "good", "ok.txt"))
+		if err != nil || string(got) != "ok" {
+			t.Fatalf("legitimate directory must still sync back, got=%q err=%v", string(got), err)
 		}
 	})
 
