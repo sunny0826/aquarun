@@ -1348,7 +1348,10 @@ func (m *RunnerManager) DoctorFix() (RunnerDoctorReport, error) {
 				} else {
 					label := loc.record.EffectiveLabel()
 					plistPath := RunnerPlistPath(loc.home, v.ID)
-					if st, _ := loc.entry.host.LaunchctlPrint(label); st.Loaded || st.Running() {
+					if st, printErr := loc.entry.host.LaunchctlPrint(label); printErr != nil {
+						snap.Restore(loc.entry.host)
+						hookErr = printErr
+					} else if st.Loaded || st.Running() {
 						shouldStart := normalizeRunnerSessionTypeValue(loc.record.SessionType) == RunnerSessionBackground || loc.aquaReady
 						bootedOut, started, reErr := rebootstrapLaunchAgent(loc.entry.host, label, plistPath, true, shouldStart, fixMgr.sleep)
 						if bootedOut {

@@ -17,6 +17,23 @@ import (
 	"time"
 )
 
+type printFailHost struct {
+	*fakeRunnerHost
+	failLabel string
+	failAfter int
+	calls     int
+}
+
+func (h *printFailHost) LaunchctlPrint(label string) (LaunchdStatus, error) {
+	if label == h.failLabel {
+		h.calls++
+		if h.calls > h.failAfter {
+			return LaunchdStatus{}, errors.New("launchctl print denied")
+		}
+	}
+	return h.fakeRunnerHost.LaunchctlPrint(label)
+}
+
 type transientReadFailHost struct {
 	*fakeRunnerHost
 	failPath string
@@ -1180,6 +1197,35 @@ func TestShiftLeftRunnerConfigTruthDriftTmpdirRollbackAndRetry(t *testing.T) {
 		}
 
 		h.bootoutErr = nil
+		printFault := &printFailHost{fakeRunnerHost: h, failLabel: RunnerLabelForID(rec.ID), failAfter: 1}
+		m.HostFactory = func(mode string) (RunnerHost, error) {
+			if mode != RunnerModeHost {
+				return nil, errors.New("unavailable")
+			}
+			return printFault, nil
+		}
+		printFailFix, err := m.DoctorFix()
+		if err != nil {
+			t.Fatalf("DoctorFix print-fail failed: %v", err)
+		}
+		for _, item := range printFailFix.Fixed {
+			if strings.Contains(item, "proxy-hook") {
+				t.Fatalf("DoctorFix must not report fixed when LaunchctlPrint fails: %v", printFailFix.Fixed)
+			}
+		}
+		printEvents, _ := ReadRunnerEvents(m.EventsPath, 0)
+		for _, ev := range printEvents {
+			if ev.Action == "hook_repair" && ev.RunnerID == "proxy-hook" && ev.Status == "ok" {
+				t.Fatalf("DoctorFix must not emit ok audit event when LaunchctlPrint fails: %+v", ev)
+			}
+		}
+		m.HostFactory = func(mode string) (RunnerHost, error) {
+			if mode != RunnerModeHost {
+				return nil, errors.New("unavailable")
+			}
+			return h, nil
+		}
+
 		okFix, err := m.DoctorFix()
 		if err != nil {
 			t.Fatalf("DoctorFix retry failed: %v", err)
