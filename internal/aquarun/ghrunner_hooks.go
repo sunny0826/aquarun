@@ -195,26 +195,23 @@ func stageBinaryToHost(host RunnerHost, srcPath, dstPath string) (bool, error) {
 	return true, nil
 }
 
-func resolveCandidateBinary(configuredBin string) (string, error) {
+func resolveCandidateBinary(configuredBin string) string {
 	exe := strings.TrimSpace(configuredBin)
 	if exe == "" {
 		var err error
 		exe, err = selfExecutableFn()
 		if err != nil {
-			return "aquarun", nil
+			return "aquarun"
 		}
 	}
 	if resolved, evalErr := filepath.EvalSymlinks(exe); evalErr == nil && resolved != "" {
 		exe = resolved
 	}
-	return exe, nil
+	return exe
 }
 
 func resolveWatchdogBinary(host RunnerHost, home, configuredBin string, dryRun bool) (string, bool, error) {
-	exe, err := resolveCandidateBinary(configuredBin)
-	if err != nil {
-		return "", false, err
-	}
+	exe := resolveCandidateBinary(configuredBin)
 	if isEphemeralWatchdogBinaryForHome(exe, home) {
 		if host == nil || strings.TrimSpace(home) == "" {
 			return "", false, fmt.Errorf("refusing to persist ephemeral watchdog binary %s", exe)
@@ -307,10 +304,7 @@ func RenderRunnerCompleteHookScript(binPath, runnerID, runnerDir string) []byte 
 }
 
 func resolveHookBinary(host RunnerHost, runnerDir, configuredBin string) (string, bool, error) {
-	exe, err := resolveCandidateBinary(configuredBin)
-	if err != nil {
-		return "", false, err
-	}
+	exe := resolveCandidateBinary(configuredBin)
 	if isEphemeralHookBinaryForRunner(exe, runnerDir) {
 		if host == nil {
 			return "", false, fmt.Errorf("refusing to persist ephemeral hook binary %s without target host", exe)
@@ -670,20 +664,11 @@ func InspectWatchdogBinaryHealth(host RunnerHost, home string) []string {
 	if err != nil {
 		return nil
 	}
-	parsed, err := parsePlistXML(raw)
-	if err != nil {
-		return nil
-	}
-	dict, ok := parsed.(map[string]any)
+	parsed, ok := parseWatchdogPlist(raw, home)
 	if !ok {
 		return nil
 	}
-	args, ok := dict["ProgramArguments"].([]any)
-	if !ok || len(args) == 0 {
-		return nil
-	}
-	bin, _ := args[0].(string)
-	bin = strings.TrimSpace(bin)
+	bin := parsed.spec.BinaryPath
 	if bin == "" {
 		return []string{"watchdog plist has empty binary path"}
 	}

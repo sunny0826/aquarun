@@ -627,32 +627,18 @@ func (m *RunnerManager) inspectRunner(entry runnerHostEntry, record RunnerRecord
 		}
 	}
 
-	switch {
-	case !view.DirExists:
-		view.State = RunnerStateDegraded
-	case hookFatal && !busy:
-		view.State = RunnerStateDegraded
-	case launchStatus.Running():
-		if busy {
-			view.State = RunnerStateRunningBusy
-		} else {
-			view.State = RunnerStateRunningIdle
-		}
-	case !view.PlistExists:
-		view.State = RunnerStateDegraded
-	case printErr != nil:
-		view.State = RunnerStateDegraded
-	case launchStatus.Loaded && launchStatus.HasLastExit && launchStatus.LastExitCode != 0:
-		view.State = RunnerStateDegraded
-	case sessionType == RunnerSessionAqua && !aquaReady && record.ManualStopped:
-		view.State = RunnerStateStopped
-	case sessionType == RunnerSessionAqua && !aquaReady && pausedLocked:
-		view.State = RunnerStatePausedScreenLocked
-	case sessionType == RunnerSessionAqua && !aquaReady:
-		view.State = RunnerStatePendingAqua
-	default:
-		view.State = RunnerStateStopped
-	}
+	view.State = classifyRunnerState(runnerStateSignals{
+		dirExists:     view.DirExists,
+		plistExists:   view.PlistExists,
+		hookFatal:     hookFatal,
+		printFailed:   printErr != nil,
+		launchd:       launchStatus,
+		busy:          busy,
+		sessionType:   sessionType,
+		aquaReady:     aquaReady,
+		manualStopped: record.ManualStopped,
+		pausedLocked:  pausedLocked,
+	})
 	return view
 }
 

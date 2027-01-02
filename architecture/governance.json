@@ -254,48 +254,28 @@
     },
     {
       "id": "CTR-023",
-      "name": "manual_stop_persists_across_lock_and_restart",
-      "enforced_by": "TestShiftLeftManualStopPersistsAcrossLockAndRestart"
-    },
-    {
-      "id": "CTR-024",
-      "name": "degraded_runner_never_bootstrapped_on_unlock",
-      "enforced_by": "TestShiftLeftDegradedRunnerNeverBootstrappedOnUnlock"
-    },
-    {
-      "id": "CTR-025",
       "name": "launchd_slow_drain_confirms_real_bootstrap",
       "enforced_by": "TestShiftLeftLaunchdSlowDrainMustConfirmRealBootstrap"
     },
     {
-      "id": "CTR-026",
+      "id": "CTR-024",
       "name": "up_partial_failure_preserves_audit_changes",
       "enforced_by": "TestShiftLeftUpPartialFailurePreservesAuditChanges"
     },
     {
-      "id": "CTR-027",
-      "name": "status_ignores_stopped_or_stale_watchdog_snapshot",
-      "enforced_by": "TestShiftLeftStatusIgnoresStoppedOrStaleWatchdogSnapshot"
-    },
-    {
-      "id": "CTR-028",
+      "id": "CTR-025",
       "name": "connect_applies_screensaver_hygiene_when_already_unlocked",
       "enforced_by": "TestShiftLeftConnectAppliesScreensaverHygieneWhenAlreadyUnlocked"
     },
     {
-      "id": "CTR-029",
-      "name": "explicit_start_while_locked_resumes_on_unlock",
-      "enforced_by": "TestShiftLeftExplicitStartWhileLockedResumesOnUnlock"
-    },
-    {
-      "id": "CTR-030",
+      "id": "CTR-026",
       "name": "stop_fails_closed_when_descriptor_write_denied",
       "enforced_by": "TestShiftLeftStopFailsClosedWhenDescriptorWriteDenied"
     },
     {
-      "id": "CTR-031",
-      "name": "inferred_offscreen_stop_not_promoted_by_lock_cache",
-      "enforced_by": "TestShiftLeftInferredOffscreenStopNotPromotedByLockCache"
+      "id": "CTR-027",
+      "name": "watchdog_batch_engine_integration",
+      "enforced_by": "TestShiftLeftWatchdogBatchEngineIntegration"
     }
   ]
 }

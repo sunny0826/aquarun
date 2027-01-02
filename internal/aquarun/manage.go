@@ -475,14 +475,8 @@ func defaultUpgradeRefreshRunnerHooks(exe string, out io.Writer) {
 			if raw, readErr := wdHost.ReadFile(WatchdogPlistPath(wdHome)); readErr == nil {
 				needsRepair := len(InspectWatchdogBinaryHealth(wdHost, wdHome)) > 0
 				if !needsRepair {
-					if parsed, parseErr := parsePlistXML(raw); parseErr == nil {
-						if dict, ok := parsed.(map[string]any); ok {
-							if args, ok := dict["ProgramArguments"].([]any); ok && len(args) > 0 {
-								if bin, ok := args[0].(string); ok && filepath.Clean(strings.TrimSpace(bin)) == filepath.Clean(WatchdogStagedBinaryPath(wdHome)) {
-									needsRepair = true
-								}
-							}
-						}
+					if parsed, ok := parseWatchdogPlist(raw, wdHome); ok && filepath.Clean(parsed.spec.BinaryPath) == filepath.Clean(WatchdogStagedBinaryPath(wdHome)) {
+						needsRepair = true
 					}
 				}
 				if needsRepair {
@@ -561,8 +555,8 @@ func postUpgradeReload(exe string, noReload bool, out io.Writer) {
 	if out == nil {
 		out = os.Stdout
 	}
-	upgradeReloadWatchdogFn(out)
 	upgradeRefreshRunnerHooksFn(exe, out)
+	upgradeReloadWatchdogFn(out)
 	upgradeRefreshAgentFn(exe, out)
 }
 

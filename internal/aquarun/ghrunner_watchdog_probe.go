@@ -42,8 +42,9 @@ type watchdogBatchScanner interface {
 }
 
 type watchdogProbeCache struct {
-	tick  int
-	hosts map[string]*watchdogCachedHost
+	tick            int
+	hosts           map[string]*watchdogCachedHost
+	hostsIncomplete bool
 }
 
 func watchdogHostCacheKey(mode, user string) string {
@@ -62,7 +63,7 @@ func (e *WatchdogEngine) scanForTick() ([]RunnerView, map[string]watchdogProbeRe
 		e.probeCache = &watchdogProbeCache{hosts: map[string]*watchdogCachedHost{}}
 	}
 	e.probeCache.tick++
-	refreshHosts := len(e.probeCache.hosts) == 0 || e.probeCache.tick%watchdogDescriptorRefreshInterval == 1
+	refreshHosts := len(e.probeCache.hosts) == 0 || e.probeCache.hostsIncomplete || e.probeCache.tick%watchdogDescriptorRefreshInterval == 1
 
 	var entries []runnerHostEntry
 	var warnings []string
@@ -70,16 +71,26 @@ func (e *WatchdogEngine) scanForTick() ([]RunnerView, map[string]watchdogProbeRe
 		collected, warn, err := e.Manager.collectHosts()
 		warnings = append(warnings, warn...)
 		if err != nil {
+			e.probeCache.hostsIncomplete = true
 			return nil, nil, warnings, err
 		}
-		entries = collected
-		nextCache := make(map[string]*watchdogCachedHost, len(entries))
-		for _, entry := range entries {
+		incomplete := len(warn) > 0
+		nextCache := make(map[string]*watchdogCachedHost, len(collected)+len(e.probeCache.hosts))
+		if incomplete {
+			for k, prev := range e.probeCache.hosts {
+				nextCache[k] = prev
+			}
+		}
+		for _, entry := range collected {
 			k := watchdogHostCacheKey(entry.mode, entry.host.User())
 			prev := e.probeCache.hosts[k]
 			home, homeErr := entry.host.HomeDir()
 			if homeErr != nil {
+				incomplete = true
 				warnings = append(warnings, fmt.Sprintf("%s: home directory: %s", entry.mode, firstLine(homeErr.Error())))
+				if prev != nil {
+					nextCache[k] = prev
+				}
 				continue
 			}
 			ch := &watchdogCachedHost{entry: entry, home: home}
@@ -87,8 +98,10 @@ func (e *WatchdogEngine) scanForTick() ([]RunnerView, map[string]watchdogProbeRe
 				ch.records = prev.records
 			}
 			nextCache[k] = ch
+			entries = append(entries, entry)
 		}
 		e.probeCache.hosts = nextCache
+		e.probeCache.hostsIncomplete = incomplete
 	} else {
 		for _, ch := range e.probeCache.hosts {
 			entries = append(entries, ch.entry)
@@ -227,15 +240,16 @@ func (e *WatchdogEngine) buildLockedCachedView(entry runnerHostEntry, cr watchdo
 	user := entry.host.User()
 	key := WatchdogRunnerKey(entry.mode, user, rec.ID)
 	rs := e.state.Runners[key]
-	state := RunnerStatePendingAqua
-	switch {
-	case !cr.dirExists || !cr.plistExists:
-		state = RunnerStateDegraded
-	case rec.ManualStopped || rs.ManualStopped:
-		state = RunnerStateStopped
-	case rs.PausedScreenLocked:
-		state = RunnerStatePausedScreenLocked
-	}
+	sessionType := normalizeRunnerSessionTypeValue(rec.SessionType)
+	inferredManualStop := rs.ManualStopped && !rs.ExplicitManualStop
+	state := classifyRunnerState(runnerStateSignals{
+		dirExists:     cr.dirExists,
+		plistExists:   cr.plistExists,
+		sessionType:   sessionType,
+		aquaReady:     false,
+		manualStopped: rec.ManualStopped || inferredManualStop,
+		pausedLocked:  rs.PausedScreenLocked,
+	})
 	label := strings.TrimSpace(rec.Label)
 	if label == "" {
 		label = RunnerLabelForID(rec.ID)
@@ -245,7 +259,7 @@ func (e *WatchdogEngine) buildLockedCachedView(entry runnerHostEntry, cr watchdo
 		Dir:           rec.Dir,
 		Mode:          entry.mode,
 		User:          user,
-		SessionType:   normalizeRunnerSessionTypeValue(rec.SessionType),
+		SessionType:   sessionType,
 		QoS:           normalizeRunnerQoSValue(rec.QoS),
 		Label:         label,
 		State:         state,
@@ -264,30 +278,19 @@ func (e *WatchdogEngine) buildWatchdogView(entry runnerHostEntry, rec RunnerReco
 	}
 	sessionType := normalizeRunnerSessionTypeValue(rec.SessionType)
 	key := WatchdogRunnerKey(entry.mode, user, rec.ID)
-	pausedLocked := e.state.Runners[key].PausedScreenLocked
-	state := RunnerStateStopped
-	switch {
-	case !dirExists:
-		state = RunnerStateDegraded
-	case status.Running():
-		if busy {
-			state = RunnerStateRunningBusy
-		} else {
-			state = RunnerStateRunningIdle
-		}
-	case !plistExists:
-		state = RunnerStateDegraded
-	case printFailed:
-		state = RunnerStateDegraded
-	case status.Loaded && status.HasLastExit && status.LastExitCode != 0:
-		state = RunnerStateDegraded
-	case sessionType == RunnerSessionAqua && !aquaReady && rec.ManualStopped:
-		state = RunnerStateStopped
-	case sessionType == RunnerSessionAqua && !aquaReady && pausedLocked:
-		state = RunnerStatePausedScreenLocked
-	case sessionType == RunnerSessionAqua && !aquaReady:
-		state = RunnerStatePendingAqua
-	}
+	rs := e.state.Runners[key]
+	inferredManualStop := rs.ManualStopped && !rs.ExplicitManualStop
+	state := classifyRunnerState(runnerStateSignals{
+		dirExists:     dirExists,
+		plistExists:   plistExists,
+		printFailed:   printFailed,
+		launchd:       status,
+		busy:          busy,
+		sessionType:   sessionType,
+		aquaReady:     aquaReady,
+		manualStopped: rec.ManualStopped || inferredManualStop,
+		pausedLocked:  rs.PausedScreenLocked,
+	})
 	return RunnerView{
 		ID:            rec.ID,
 		Dir:           rec.Dir,

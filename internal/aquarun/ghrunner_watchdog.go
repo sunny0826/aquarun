@@ -50,6 +50,96 @@ type WatchdogRunnerState struct {
 	LastTransitionAt     string `json:"last_transition_at,omitempty"`
 }
 
+type watchdogControlMode uint8
+
+const (
+	watchdogControlNone watchdogControlMode = iota
+	watchdogControlDraining
+	watchdogControlPausedLocked
+	watchdogControlPendingAqua
+	watchdogControlManualExplicit
+	watchdogControlManualInferred
+)
+
+func (rs WatchdogRunnerState) controlMode() watchdogControlMode {
+	switch {
+	case rs.ExplicitManualStop:
+		return watchdogControlManualExplicit
+	case rs.ManualStopped:
+		return watchdogControlManualInferred
+	case rs.PendingDrain:
+		return watchdogControlDraining
+	case rs.PausedScreenLocked:
+		return watchdogControlPausedLocked
+	case rs.PendingAquaResume:
+		return watchdogControlPendingAqua
+	default:
+		return watchdogControlNone
+	}
+}
+
+func (rs *WatchdogRunnerState) setControlMode(mode watchdogControlMode) {
+	rs.PausedScreenLocked = false
+	rs.PendingAquaResume = false
+	rs.ManualStopped = false
+	rs.ExplicitManualStop = false
+	rs.PendingDrain = false
+	switch mode {
+	case watchdogControlDraining:
+		rs.PendingDrain = true
+	case watchdogControlPausedLocked:
+		rs.PausedScreenLocked = true
+	case watchdogControlPendingAqua:
+		rs.PendingAquaResume = true
+	case watchdogControlManualExplicit:
+		rs.ManualStopped = true
+		rs.ExplicitManualStop = true
+	case watchdogControlManualInferred:
+		rs.ManualStopped = true
+	}
+}
+
+type runnerStateSignals struct {
+	dirExists     bool
+	plistExists   bool
+	hookFatal     bool
+	printFailed   bool
+	launchd       LaunchdStatus
+	busy          bool
+	sessionType   string
+	aquaReady     bool
+	manualStopped bool
+	pausedLocked  bool
+}
+
+func classifyRunnerState(in runnerStateSignals) string {
+	switch {
+	case !in.dirExists:
+		return RunnerStateDegraded
+	case in.hookFatal && !in.busy:
+		return RunnerStateDegraded
+	case in.launchd.Running():
+		if in.busy {
+			return RunnerStateRunningBusy
+		}
+		return RunnerStateRunningIdle
+	case !in.plistExists:
+		return RunnerStateDegraded
+	case in.printFailed:
+		return RunnerStateDegraded
+	case in.launchd.Loaded && in.launchd.HasLastExit && in.launchd.LastExitCode != 0:
+		return RunnerStateDegraded
+	case in.sessionType == RunnerSessionAqua && !in.aquaReady && in.manualStopped:
+		return RunnerStateStopped
+	case in.sessionType == RunnerSessionAqua && !in.aquaReady && in.pausedLocked:
+		return RunnerStatePausedScreenLocked
+	case in.sessionType == RunnerSessionAqua && !in.aquaReady:
+		return RunnerStatePendingAqua
+	default:
+		return RunnerStateStopped
+	}
+}
+
 type WatchdogState struct {
 	PID                  int                                `json:"pid,omitempty"`
 	BinaryVersion        string                             `json:"binary_version,omitempty"`
@@ -90,11 +180,12 @@ type WatchdogStatus struct {
 }
 
 type WatchdogOptions struct {
-	IntervalSec  int
-	KeepAwake    *bool
-	AquaWatchdog *bool
-	NotifyCmd    string
-	DryRun       bool
+	IntervalSec       int
+	KeepAwake         *bool
+	AquaWatchdog      *bool
+	NotifyCmd         string
+	NotifyCmdExplicit bool
+	DryRun            bool
 }
 
 type WatchdogPlistSpec struct {
@@ -383,12 +474,15 @@ func (m *RunnerManager) watchdogStatePath(home string) string {
 
 func readWatchdogStateFromHost(host RunnerHost, statePath string) WatchdogState {
 	if host != nil {
-		if raw, err := host.ReadFile(statePath); err == nil {
-			var st WatchdogState
-			if json.Unmarshal(raw, &st) == nil {
-				return st
-			}
+		raw, err := host.ReadFile(statePath)
+		if err != nil {
+			return WatchdogState{}
 		}
+		var st WatchdogState
+		if json.Unmarshal(raw, &st) == nil {
+			return st
+		}
+		return WatchdogState{}
 	}
 	st, _ := ReadWatchdogState(statePath)
 	return st
@@ -469,10 +563,19 @@ func lookupWatchdogRunnerState(ws *WatchdogStatus, mode, user, id string) (Watch
 	if rs, ok := ws.Runners[key]; ok {
 		return rs, true
 	}
+	trimmedMode := strings.TrimSpace(mode)
+	trimmedUser := strings.TrimSpace(user)
 	for _, rs := range ws.Runners {
-		if rs.ID == id && (strings.TrimSpace(mode) == "" || rs.Mode == mode) {
-			return rs, true
+		if rs.ID != id {
+			continue
 		}
+		if trimmedMode != "" && rs.Mode != trimmedMode {
+			continue
+		}
+		if trimmedUser != "" && strings.TrimSpace(rs.User) != "" && strings.TrimSpace(rs.User) != trimmedUser {
+			continue
+		}
+		return rs, true
 	}
 	return WatchdogRunnerState{}, false
 }

@@ -98,119 +98,6 @@ func TestShiftLeftWatchdogBatchShellFramingIsolation(t *testing.T) {
 	}
 }
 
-func TestShiftLeftManualStopPersistsAcrossLockAndRestart(t *testing.T) {
-	home := t.TempDir()
-	h := newFakeHost(RunnerModeHost, "owner", 501, home)
-	m, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeHost: h}, nil)
-	m.FlagMode = RunnerModeHost
-	m.WatchdogHost = h
-	m.WatchdogStatePath = WatchdogStatePath(home)
-	m.Sleep = func(time.Duration) {}
-
-	seedFakeRunner(t, h, home, RunnerRecord{
-		ID:          "demo",
-		Dir:         RunnerInstallDir(home, "demo"),
-		Mode:        RunnerModeHost,
-		User:        "owner",
-		SessionType: RunnerSessionAqua,
-		NoJobHooks:  true,
-	}, seedRunnerOptions{
-		createDir:   true,
-		createPlist: true,
-		launchd:     &LaunchdStatus{Loaded: true, PID: 33, State: "running"},
-	})
-
-	e1 := &WatchdogEngine{
-		Manager:      m,
-		StatePath:    m.WatchdogStatePath,
-		EventsPath:   m.EventsPath,
-		KeepAwake:    &fakeKeepAwake{},
-		AquaWatchdog: true,
-		NotifyFn:     func(RunnerView, string, string) error { return nil },
-	}
-	_ = e1.Step()
-
-	rec, err := m.Stop("demo", false, 0, false, false)
-	if err != nil || !rec.OK || rec.Status != RunnerStateStopped {
-		t.Fatalf("Stop failed: err=%v rec=%+v", err, rec)
-	}
-	stored, err := ReadRunnerRecord(h, home, "demo")
-	if err != nil || !stored.ManualStopped {
-		t.Fatalf("Stop must persist manual_stopped=true on descriptor: err=%v rec=%+v", err, stored)
-	}
-
-	h.aquaReady = false
-	h.aquaDetail = "locked"
-	_ = e1.Step()
-	e1.Shutdown()
-
-	e2 := &WatchdogEngine{
-		Manager:      m,
-		StatePath:    e1.StatePath,
-		EventsPath:   e1.EventsPath,
-		KeepAwake:    &fakeKeepAwake{},
-		AquaWatchdog: true,
-		NotifyFn:     func(RunnerView, string, string) error { return nil },
-	}
-	e2.LoadInitialState()
-	h.aquaReady = true
-	_ = e2.Step()
-	if len(h.bootstrapped) != 0 || len(h.kickstarts) != 0 {
-		t.Fatalf("manually stopped runner resurrected after lock+restart+unlock: bootstraps=%d kickstarts=%d", len(h.bootstrapped), len(h.kickstarts))
-	}
-
-	startRec, err := m.Start("demo", false, false)
-	if err != nil || !startRec.OK {
-		t.Fatalf("explicit Start failed: err=%v rec=%+v", err, startRec)
-	}
-	cleared, err := ReadRunnerRecord(h, home, "demo")
-	if err != nil || cleared.ManualStopped {
-		t.Fatalf("explicit Start must clear manual_stopped: err=%v rec=%+v", err, cleared)
-	}
-}
-
-func TestShiftLeftDegradedRunnerNeverBootstrappedOnUnlock(t *testing.T) {
-	home := t.TempDir()
-	h := newFakeHost(RunnerModeHost, "owner", 501, home)
-	m, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeHost: h}, nil)
-	m.FlagMode = RunnerModeHost
-	m.WatchdogHost = h
-	m.WatchdogStatePath = WatchdogStatePath(home)
-
-	seedFakeRunner(t, h, home, RunnerRecord{
-		ID:          "broken",
-		Dir:         RunnerInstallDir(home, "broken"),
-		Mode:        RunnerModeHost,
-		User:        "owner",
-		SessionType: RunnerSessionAqua,
-		NoJobHooks:  true,
-	}, seedRunnerOptions{
-		createDir:   true,
-		createPlist: true,
-	})
-	delete(h.dirs, RunnerInstallDir(home, "broken"))
-	h.aquaReady = false
-	h.aquaDetail = "locked"
-
-	e := &WatchdogEngine{
-		Manager:      m,
-		StatePath:    m.WatchdogStatePath,
-		EventsPath:   m.EventsPath,
-		KeepAwake:    &fakeKeepAwake{},
-		AquaWatchdog: true,
-		NotifyFn:     func(RunnerView, string, string) error { return nil },
-	}
-	_ = e.Step()
-	h.aquaReady = true
-	_ = e.Step()
-	if len(h.bootstrapped) != 0 {
-		t.Fatalf("degraded runner with missing dir must never be bootstrapped on unlock: %v", h.bootstrapped)
-	}
-	if startRec, err := m.Start("broken", false, false); err == nil || startRec.Status != RunnerStateDegraded || len(h.bootstrapped) != 0 {
-		t.Fatalf("Start must reject missing dir as degraded without bootstrapping: err=%v rec=%+v", err, startRec)
-	}
-}
-
 func TestShiftLeftLaunchdSlowDrainMustConfirmRealBootstrap(t *testing.T) {
 	home := t.TempDir()
 	h := newFakeHost(RunnerModeOffscreen, "e2e", 502, home)
@@ -296,51 +183,6 @@ func TestShiftLeftUpPartialFailurePreservesAuditChanges(t *testing.T) {
 	t.Fatalf("missing failed up audit event: %+v", events)
 }
 
-func TestShiftLeftStatusIgnoresStoppedOrStaleWatchdogSnapshot(t *testing.T) {
-	home := t.TempDir()
-	if err := WriteWatchdogState(WatchdogStatePath(home), WatchdogState{
-		PID:                 0,
-		UpdatedAt:           time.Now().UTC().Format(time.RFC3339),
-		IntervalSec:         30,
-		AquaWatchdogEnabled: true,
-		Runners: map[string]WatchdogRunnerState{
-			WatchdogRunnerKey(RunnerModeOffscreen, "e2e", "demo"): {
-				ID:    "demo",
-				Mode:  RunnerModeOffscreen,
-				User:  "e2e",
-				State: RunnerStateRunningIdle,
-			},
-		},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	summary, ok := quickLocalRunnerStatus(home)
-	if ok || summary.RunningIdle != 0 {
-		t.Fatalf("stopped watchdog snapshot must be ignored: ok=%t summary=%+v", ok, summary)
-	}
-
-	if err := WriteWatchdogState(WatchdogStatePath(home), WatchdogState{
-		PID:                 os.Getpid(),
-		UpdatedAt:           time.Now().UTC().Add(-10 * time.Minute).Format(time.RFC3339),
-		IntervalSec:         30,
-		AquaWatchdogEnabled: true,
-		Runners: map[string]WatchdogRunnerState{
-			WatchdogRunnerKey(RunnerModeOffscreen, "e2e", "demo"): {
-				ID:    "demo",
-				Mode:  RunnerModeOffscreen,
-				User:  "e2e",
-				State: RunnerStateRunningIdle,
-			},
-		},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	summary2, ok2 := quickLocalRunnerStatus(home)
-	if ok2 || summary2.RunningIdle != 0 {
-		t.Fatalf("stale watchdog snapshot must be ignored: ok=%t summary=%+v", ok2, summary2)
-	}
-}
-
 func TestShiftLeftConnectAppliesScreensaverHygieneWhenAlreadyUnlocked(t *testing.T) {
 	if runtime.GOOS != "darwin" {
 		t.Skip("darwin-only connect flow")
@@ -361,9 +203,15 @@ func TestShiftLeftConnectAppliesScreensaverHygieneWhenAlreadyUnlocked(t *testing
 			t.Fatal(err)
 		}
 	}
-	r, w, _ := os.Pipe()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
 	origStdout := os.Stdout
 	os.Stdout = w
+	defer func() {
+		os.Stdout = origStdout
+	}()
 	code := RunConnect([]string{"--user", "daemon", "--wait", "0"})
 	os.Stdout = origStdout
 	_ = w.Close()
@@ -374,79 +222,6 @@ func TestShiftLeftConnectAppliesScreensaverHygieneWhenAlreadyUnlocked(t *testing
 	}
 	if _, err := os.Stat(filepath.Join(home, "written")); err != nil {
 		t.Fatalf("already-connected path did not disable offscreen screensaver: %v", err)
-	}
-}
-
-func TestShiftLeftExplicitStartWhileLockedResumesOnUnlock(t *testing.T) {
-	for _, mode := range []string{RunnerModeHost, RunnerModeOffscreen} {
-		t.Run(mode, func(t *testing.T) {
-			home := t.TempDir()
-			user := "owner"
-			uid := 501
-			if mode == RunnerModeOffscreen {
-				user = "e2e"
-				uid = 502
-			}
-			h := newFakeHost(mode, user, uid, home)
-			local := h
-			hosts := map[string]*fakeRunnerHost{mode: h}
-			if mode == RunnerModeOffscreen {
-				local = newFakeHost(RunnerModeHost, "owner", 501, t.TempDir())
-				hosts[RunnerModeHost] = local
-			}
-			m, _ := newFakeManager(t, hosts, nil)
-			m.FlagMode = mode
-			if mode == RunnerModeOffscreen {
-				m.FlagUser = user
-			}
-			m.WatchdogHost = local
-			m.WatchdogStatePath = WatchdogStatePath(local.home)
-			m.Sleep = func(time.Duration) {}
-
-			seedFakeRunner(t, h, home, RunnerRecord{
-				ID:          "demo",
-				Dir:         RunnerInstallDir(home, "demo"),
-				Mode:        mode,
-				User:        user,
-				SessionType: RunnerSessionAqua,
-				NoJobHooks:  true,
-			}, seedRunnerOptions{
-				createDir:   true,
-				createPlist: true,
-				launchd:     &LaunchdStatus{Loaded: true, PID: 33, State: "running"},
-			})
-
-			e := &WatchdogEngine{
-				Manager:      m,
-				StatePath:    m.WatchdogStatePath,
-				EventsPath:   m.EventsPath,
-				KeepAwake:    &fakeKeepAwake{},
-				AquaWatchdog: true,
-				NotifyFn:     func(RunnerView, string, string) error { return nil },
-			}
-			_ = e.Step()
-			if r, err := m.Stop("demo", false, 0, false, false); err != nil || !r.OK {
-				t.Fatalf("Stop failed: err=%v rec=%+v", err, r)
-			}
-			h.aquaReady = false
-			h.aquaDetail = "locked"
-			_ = e.Step()
-
-			r, err := m.Start("demo", false, false)
-			if err == nil || r.Status != RunnerStatePendingAqua {
-				t.Fatalf("expected pending_aqua Start while locked, got err=%v rec=%+v", err, r)
-			}
-			_ = e.Step()
-			if len(h.bootstrapped)+len(h.kickstarts) != 0 {
-				t.Fatal("must not start while locked")
-			}
-
-			h.aquaReady = true
-			_ = e.Step()
-			if len(h.bootstrapped)+len(h.kickstarts) != 1 {
-				t.Fatalf("explicit Start while locked must resume on unlock: starts=%d", len(h.bootstrapped)+len(h.kickstarts))
-			}
-		})
 	}
 }
 

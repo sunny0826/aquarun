@@ -306,6 +306,9 @@ func TestGovernanceRunnerHooksMustRouteThroughSafeSync(t *testing.T) {
 					violations = append(violations, formatGatePos(rel, fset, call.Pos())+" func "+enclosing+" calls BuildWatchdogLaunchAgentPlist outside ghrunner_watchdog_lifecycle.go")
 				}
 			case *ast.SelectorExpr:
+				if fun.Sel.Name == "syncWatchdogLaunchAgent" && name != "ghrunner_watchdog_lifecycle.go" {
+					violations = append(violations, formatGatePos(rel, fset, call.Pos())+" func "+enclosing+" calls syncWatchdogLaunchAgent outside ghrunner_watchdog_lifecycle.go")
+				}
 				if isRunnerFile {
 					if pkg, ok := fun.X.(*ast.Ident); ok && pkg.Name == "os" && fun.Sel.Name == "Executable" {
 						violations = append(violations, formatGatePos(rel, fset, call.Pos())+" func "+enclosing+" calls os.Executable directly; route through ephemeral-safe binary resolution in ghrunner_hooks.go")
@@ -320,24 +323,33 @@ func TestGovernanceRunnerHooksMustRouteThroughSafeSync(t *testing.T) {
 					continue
 				}
 				callsPlist := false
+				callsSync := false
 				callsResolve := false
 				ast.Inspect(fn.Body, func(n ast.Node) bool {
 					call, ok := n.(*ast.CallExpr)
 					if !ok {
 						return true
 					}
-					if id, ok := call.Fun.(*ast.Ident); ok {
-						if id.Name == "BuildWatchdogLaunchAgentPlist" {
+					switch fun := call.Fun.(type) {
+					case *ast.Ident:
+						if fun.Name == "BuildWatchdogLaunchAgentPlist" {
 							callsPlist = true
 						}
-						if id.Name == "resolveWatchdogBinary" {
+						if fun.Name == "resolveWatchdogBinary" {
 							callsResolve = true
+						}
+					case *ast.SelectorExpr:
+						if fun.Sel.Name == "syncWatchdogLaunchAgent" {
+							callsSync = true
 						}
 					}
 					return true
 				})
-				if callsPlist && !callsResolve {
+				if callsPlist && !callsResolve && fn.Name.Name != "syncWatchdogLaunchAgent" {
 					violations = append(violations, formatGatePos(rel, fset, fn.Pos())+" func "+fn.Name.Name+" calls BuildWatchdogLaunchAgentPlist without resolveWatchdogBinary")
+				}
+				if callsSync && !callsResolve {
+					violations = append(violations, formatGatePos(rel, fset, fn.Pos())+" func "+fn.Name.Name+" calls syncWatchdogLaunchAgent without resolveWatchdogBinary")
 				}
 			}
 		}
