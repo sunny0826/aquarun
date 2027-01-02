@@ -745,12 +745,22 @@ func TestWatchdogRestartAndUpgradeReload(t *testing.T) {
 		upgradeRefreshRunnerHooksFn = prevHooks
 		upgradeRefreshAgentFn = prevAgent
 	}()
+	var order []string
 	reloaded := 0
 	refreshedHooks := 0
 	refreshed := 0
-	upgradeReloadWatchdogFn = func(io.Writer) { reloaded++ }
-	upgradeRefreshRunnerHooksFn = func(string, io.Writer) { refreshedHooks++ }
-	upgradeRefreshAgentFn = func(string, io.Writer) { refreshed++ }
+	upgradeReloadWatchdogFn = func(io.Writer) {
+		reloaded++
+		order = append(order, "reload_watchdog")
+	}
+	upgradeRefreshRunnerHooksFn = func(string, io.Writer) {
+		refreshedHooks++
+		order = append(order, "refresh_hooks")
+	}
+	upgradeRefreshAgentFn = func(string, io.Writer) {
+		refreshed++
+		order = append(order, "refresh_agent")
+	}
 
 	var buf bytes.Buffer
 	postUpgradeReload("/usr/local/bin/aquarun", true, &buf)
@@ -760,6 +770,9 @@ func TestWatchdogRestartAndUpgradeReload(t *testing.T) {
 	postUpgradeReload("/usr/local/bin/aquarun", false, &buf)
 	if reloaded != 1 || refreshedHooks != 1 || refreshed != 1 {
 		t.Fatalf("expected postUpgradeReload to reload watchdog, refresh runner hooks, and refresh agent, got reloaded=%d hooks=%d refreshed=%d", reloaded, refreshedHooks, refreshed)
+	}
+	if len(order) != 3 || order[0] != "refresh_hooks" || order[1] != "reload_watchdog" || order[2] != "refresh_agent" {
+		t.Fatalf("postUpgradeReload must repair watchdog/hook binaries before reloading watchdog, got order=%v", order)
 	}
 }
 

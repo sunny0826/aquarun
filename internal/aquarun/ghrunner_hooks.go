@@ -667,20 +667,11 @@ func InspectWatchdogBinaryHealth(host RunnerHost, home string) []string {
 	if err != nil {
 		return nil
 	}
-	parsed, err := parsePlistXML(raw)
-	if err != nil {
-		return nil
-	}
-	dict, ok := parsed.(map[string]any)
+	parsed, ok := parseWatchdogPlist(raw, home)
 	if !ok {
 		return nil
 	}
-	args, ok := dict["ProgramArguments"].([]any)
-	if !ok || len(args) == 0 {
-		return nil
-	}
-	bin, _ := args[0].(string)
-	bin = strings.TrimSpace(bin)
+	bin := parsed.spec.BinaryPath
 	if bin == "" {
 		return []string{"watchdog plist has empty binary path"}
 	}

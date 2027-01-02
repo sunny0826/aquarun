@@ -35,7 +35,7 @@ func printRunnerUsage() {
 	fmt.Fprintln(os.Stderr, "  aquarun runner remove [flags] <id>")
 	fmt.Fprintln(os.Stderr, "  aquarun runner history [flags]")
 	fmt.Fprintln(os.Stderr, "  aquarun runner hook <start|complete> --id <id> [flags]")
-	fmt.Fprintln(os.Stderr, "  aquarun runner watchdog <start|stop|status|run> [flags]")
+	fmt.Fprintln(os.Stderr, "  aquarun runner watchdog <start|stop|restart|status|run> [flags]")
 	fmt.Fprintln(os.Stderr, "  aquarun runner ui [--port 0] [--no-open] [--read-only] [--refresh 3]")
 	fmt.Fprintln(os.Stderr, "\nCommon flags: --json, --config, --user, --ssh-key, --mode host|offscreen, --actor")
 	fmt.Fprintln(os.Stderr, "Run 'aquarun runner <cmd> --help' for command-specific flags.")

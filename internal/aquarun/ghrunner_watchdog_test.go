@@ -817,3 +817,105 @@ func TestWatchdogStateTransitionEdgeCases(t *testing.T) {
 		}
 	})
 }
+
+type bootstrapStateSpyHost struct {
+	*fakeRunnerHost
+	statePath        string
+	stateAtBootstrap []WatchdogState
+	simulateLivePID  int
+}
+
+func (h *bootstrapStateSpyHost) LaunchctlBootstrap(plistPath string) error {
+	h.stateAtBootstrap = append(h.stateAtBootstrap, readWatchdogStateFromHost(h.fakeRunnerHost, h.statePath))
+	if err := h.fakeRunnerHost.LaunchctlBootstrap(plistPath); err != nil {
+		return err
+	}
+	if h.simulateLivePID > 0 {
+		st := readWatchdogStateFromHost(h.fakeRunnerHost, h.statePath)
+		st.PID = h.simulateLivePID
+		st.BinaryVersion = "live-daemon-ver"
+		st.HeadlessUsers = []string{"e2e"}
+		st.HeadlessKeepalive = map[string]HeadlessKeepaliveStatus{
+			"e2e": {Active: true, State: HeadlessStateActive},
+		}
+		if raw, err := jsonMarshalIndentNewline(st); err == nil {
+			_ = h.fakeRunnerHost.WriteFile(h.statePath, raw, 0o600)
+		}
+	}
+	return nil
+}
+
+func TestWatchdogStartWritesStateBeforeBootstrapAndPreservesExistingConfig(t *testing.T) {
+	home := t.TempDir()
+	baseHost := newFakeHost(RunnerModeHost, "owner", 501, home)
+	statePath := WatchdogStatePath(home)
+	spy := &bootstrapStateSpyHost{
+		fakeRunnerHost:  baseHost,
+		statePath:       statePath,
+		simulateLivePID: 4242,
+	}
+	mgr, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeHost: baseHost}, nil)
+	mgr.WatchdogHost = spy
+	mgr.WatchdogStatePath = statePath
+	mgr.AquarunBin = "/usr/local/bin/aquarun"
+	mgr.Sleep = func(time.Duration) {}
+
+	keepTrue := true
+	wdTrue := true
+	rec, err := mgr.WatchdogStart(WatchdogOptions{
+		IntervalSec:  77,
+		KeepAwake:    &keepTrue,
+		AquaWatchdog: &wdTrue,
+		NotifyCmd:    "notify-local",
+	})
+	if err != nil || !rec.OK {
+		t.Fatalf("initial WatchdogStart failed: err=%v rec=%+v", err, rec)
+	}
+	if len(spy.stateAtBootstrap) != 1 {
+		t.Fatalf("expected 1 bootstrap call, got %d", len(spy.stateAtBootstrap))
+	}
+	pre := spy.stateAtBootstrap[0]
+	if pre.IntervalSec != 77 || pre.NotifyCmd != "notify-local" || !pre.KeepAwakeEnabled || !pre.AquaWatchdogEnabled {
+		t.Fatalf("watchdog-state.json must be updated before LaunchctlBootstrap: %+v", pre)
+	}
+	afterFirst := readWatchdogStateFromHost(baseHost, statePath)
+	if afterFirst.PID != 4242 || afterFirst.BinaryVersion != "live-daemon-ver" {
+		t.Fatalf("WatchdogStart clobbered live daemon startup state after bootstrap: %+v", afterFirst)
+	}
+
+	keepFalse := false
+	rec2, err := mgr.WatchdogStart(WatchdogOptions{KeepAwake: &keepFalse})
+	if err != nil || !rec2.OK {
+		t.Fatalf("reconfigure WatchdogStart failed: err=%v rec=%+v", err, rec2)
+	}
+	parsed, ok := parseWatchdogPlist(baseHost.files[WatchdogPlistPath(home)], home)
+	if !ok {
+		t.Fatal("failed to parse rewritten watchdog plist")
+	}
+	if parsed.spec.IntervalSec != 77 || parsed.spec.NotifyCmd != "notify-local" || parsed.spec.KeepAwake {
+		t.Fatalf("WatchdogStart failed to preserve existing interval/notify-cmd: %+v", parsed.spec)
+	}
+
+	stopRec, err := mgr.WatchdogStop(false)
+	if err != nil || !stopRec.OK {
+		t.Fatalf("WatchdogStop failed: err=%v rec=%+v", err, stopRec)
+	}
+	afterStop := readWatchdogStateFromHost(baseHost, statePath)
+	if afterStop.PID != 0 || len(afterStop.HeadlessUsers) != 0 || len(afterStop.HeadlessKeepalive) != 0 {
+		t.Fatalf("WatchdogStop must clear headless state fields: %+v", afterStop)
+	}
+}
+
+func TestRunnerWatchdogRunRejectsConflictingPolicyFlags(t *testing.T) {
+	cases := [][]string{
+		{"run", "--keep-awake", "--no-keep-awake"},
+		{"run", "--aqua-watchdog", "--no-aqua-watchdog"},
+		{"start", "--keep-awake", "--no-keep-awake"},
+		{"start", "--aqua-watchdog", "--no-aqua-watchdog"},
+	}
+	for _, argv := range cases {
+		if rc := runRunnerWatchdog(argv); rc != 2 {
+			t.Fatalf("runRunnerWatchdog(%v) = %d, want 2", argv, rc)
+		}
+	}
+}

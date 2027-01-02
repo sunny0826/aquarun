@@ -180,11 +180,12 @@ type WatchdogStatus struct {
 }
 
 type WatchdogOptions struct {
-	IntervalSec  int
-	KeepAwake    *bool
-	AquaWatchdog *bool
-	NotifyCmd    string
-	DryRun       bool
+	IntervalSec       int
+	KeepAwake         *bool
+	AquaWatchdog      *bool
+	NotifyCmd         string
+	NotifyCmdExplicit bool
+	DryRun            bool
 }
 
 type WatchdogPlistSpec struct {
