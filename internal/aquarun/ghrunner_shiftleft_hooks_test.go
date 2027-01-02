@@ -654,7 +654,7 @@ func TestShiftLeftRunnerHookBinaryIntegrity(t *testing.T) {
 		dir := RunnerInstallDir(home, "rollback-demo")
 		startPath := RunnerStartHookScriptPath(dir)
 		completePath := RunnerCompleteHookScriptPath(dir)
-		if err := EnsureRunnerHookScripts(host, "/opt/old/aquarun", "rollback-demo", dir, RunnerSessionAqua, 30); err != nil {
+		if _, err := syncRunnerHookScripts(host, dir, "/opt/old/aquarun", "rollback-demo", RunnerSessionAqua, 30); err != nil {
 			t.Fatalf("seed old hooks: %v", err)
 		}
 		oldStart := append([]byte(nil), host.files[startPath]...)

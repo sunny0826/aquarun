@@ -639,14 +639,16 @@ func TestAdoptRollbackRestoresLegacyPlistOnWriteFailure(t *testing.T) {
 	home := "/Users/xd"
 	host := newFakeHost(RunnerModeHost, "xd", 501, home)
 	mgr, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeHost: host}, nil)
+	mgr.AquarunBin = "/usr/local/bin/aquarun"
 	dir := "/Users/xd/actions-runner"
 	legacyPath, legacyRaw := seedLegacyRunner(t, host, home, legacySeedOptions{
 		Dir: dir, Label: "actions.runner.acme-demo.rollback", AgentName: "rollback", RunsvcInBin: true, Env: "KEEP=1\n",
 	})
+	host.files[filepath.Join(dir, ".path")] = []byte("/custom/bin:/usr/bin\n")
 	newPlistPath := RunnerPlistPath(home, "rollback")
 	host.writeErrs[newPlistPath] = errors.New("disk full")
 
-	rec, err := mgr.Adopt(AdoptOptions{Dir: dir, ID: "rollback"})
+	rec, err := mgr.Adopt(AdoptOptions{Dir: dir, ID: "rollback", ExtraPaths: []string{"/opt/new"}})
 	if err == nil || rec.OK || rec.ExitCode != 1 {
 		t.Fatalf("expected write failure, err=%v rec=%+v", err, rec)
 	}
@@ -658,6 +660,18 @@ func TestAdoptRollbackRestoresLegacyPlistOnWriteFailure(t *testing.T) {
 	}
 	if host.hasFile(newPlistPath) || host.hasFile(RunnerDescriptorPath(home, "rollback")) {
 		t.Fatal("failed adopt left half-written new plist or descriptor behind")
+	}
+	if string(host.files[filepath.Join(dir, ".env")]) != "KEEP=1\n" {
+		t.Fatalf("failed adopt left mutated .env behind: %q", string(host.files[filepath.Join(dir, ".env")]))
+	}
+	if string(host.files[filepath.Join(dir, ".path")]) != "/custom/bin:/usr/bin\n" {
+		t.Fatalf("failed adopt left mutated .path behind: %q", string(host.files[filepath.Join(dir, ".path")]))
+	}
+	if host.hasFile(filepath.Join(dir, "runsvc.sh")) {
+		t.Fatal("failed adopt left copied runsvc.sh behind")
+	}
+	if host.hasFile(RunnerStartHookScriptPath(dir)) || host.hasFile(RunnerCompleteHookScriptPath(dir)) {
+		t.Fatal("failed adopt left newly written hook scripts behind")
 	}
 	if len(host.bootouts) != 1 || host.bootouts[0] != "actions.runner.acme-demo.rollback" {
 		t.Fatalf("expected legacy bootout before failure, got %+v", host.bootouts)

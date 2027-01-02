@@ -931,25 +931,22 @@ func (m *RunnerManager) adoptOne(entry runnerHostEntry, opts AdoptOptions, dir s
 		return rec, nil
 	}
 
+	snap, snapErr := captureRunnerArtifactSnapshot(host, home, RunnerRecord{ID: id, Dir: dir}, needRunsvcCopy)
+	if snapErr != nil {
+		return m.failWithEvent(rec, snapErr, 1)
+	}
 	changes := make([]RunnerChange, 0, 14)
 	changes = append(changes, RunnerChange{Kind: "dir", Action: "adopt", Target: dir, Summary: "Adopted existing runner directory in place (no chown)"})
 
 	var stopped []legacyPlan
 	var removed []legacyPlan
 	serviceRemoved := false
-	newPlistWritten := false
-	descriptorWritten := false
 	bootstrapAttempted := false
 	restoreLegacy := func() {
 		if bootstrapAttempted {
 			_ = host.LaunchctlBootout(label, plistPath)
 		}
-		if newPlistWritten {
-			_ = host.Remove(plistPath)
-		}
-		if descriptorWritten {
-			_ = host.Remove(descriptorPath)
-		}
+		snap.Restore(host)
 		if serviceRemoved {
 			_ = host.WriteFile(serviceMarkerPath, serviceMarkerRaw, 0o644)
 		}
@@ -1093,22 +1090,20 @@ func (m *RunnerManager) adoptOne(entry runnerHostEntry, opts AdoptOptions, dir s
 		ManualStopped:       opts.NoStart,
 		CreatedAt:           m.now().UTC().Format(time.RFC3339),
 	}
-	syncChanges, syncErr := syncRunnerConfigArtifacts(host, home, record, runnerSyncOptions{
-		RemoveEnvKeys:       opts.UnsetEnv,
-		RemoveExtraPaths:    cleanExtraPaths(opts.UnsetExtraPaths),
-		RecordDotEnvChange:  existingEnv != "" || len(persistedEnv) > 0 || len(opts.UnsetEnv) > 0 || !opts.NoIsolateDirs || !opts.NoJobHooks,
-		RecordDotPathChange: true,
+	syncChanges, syncErr := reconcileRunnerManagedState(host, home, &record, runnerManagedSyncOptions{
+		AquarunBin:           m.AquarunBin,
+		SkipIsolatedAndHooks: true,
+		RemoveEnvKeys:        opts.UnsetEnv,
+		RemoveExtraPaths:     cleanExtraPaths(opts.UnsetExtraPaths),
+		RecordDotEnvChange:   existingEnv != "" || len(persistedEnv) > 0 || len(opts.UnsetEnv) > 0 || !opts.NoIsolateDirs || !opts.NoJobHooks,
+		RecordDotPathChange:  true,
+		WriteDescriptor:      true,
+		DescriptorSummary:    "Wrote thin runner descriptor (0600, adopted=true)",
 	})
+	changes = append(changes, syncChanges...)
 	if syncErr != nil {
 		return abort(syncErr)
 	}
-	newPlistWritten = true
-	changes = append(changes, syncChanges...)
-	if writeErr := WriteRunnerRecord(host, home, record); writeErr != nil {
-		return abort(fmt.Errorf("write runner descriptor: %w", writeErr))
-	}
-	descriptorWritten = true
-	changes = append(changes, RunnerChange{Kind: "descriptor", Action: "write", Target: descriptorPath, Summary: "Wrote thin runner descriptor (0600, adopted=true)"})
 
 	pendingAqua := false
 	switch {

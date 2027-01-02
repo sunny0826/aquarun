@@ -1096,6 +1096,12 @@ func (m *RunnerManager) Add(opts AddOptions) (RunnerReceipt, error) {
 		_ = host.LaunchctlBootout(label, plistPath)
 		_ = host.Remove(descriptorPath)
 		_ = host.Remove(plistPath)
+		if !opts.NoIsolateDirs {
+			sockTmp := RunnerSocketSafeTmpDir(home, dir)
+			if sockTmp != "" && filepath.Clean(sockTmp) != filepath.Clean(RunnerIsolatedTmpDir(dir)) && isAllowedRunnerTmpCleanupDir(sockTmp, home, dir) {
+				_ = host.RemoveAll(sockTmp)
+			}
+		}
 		_ = host.RemoveAll(dir)
 		return m.failWithEvent(rec, fmt.Errorf("%w (rolled back partial installation)", cause), 1)
 	}
@@ -1172,20 +1178,19 @@ func (m *RunnerManager) Add(opts AddOptions) (RunnerReceipt, error) {
 		MinFreeDiskGB: minFreeGB,
 		CreatedAt:     m.now().UTC().Format(time.RFC3339),
 	}
-	syncChanges, syncErr := syncRunnerConfigArtifacts(host, home, record, runnerSyncOptions{
-		RemoveEnvKeys:       opts.UnsetEnv,
-		RecordDotEnvChange:  true,
-		RecordDotPathChange: true,
+	syncChanges, syncErr := reconcileRunnerManagedState(host, home, &record, runnerManagedSyncOptions{
+		AquarunBin:           m.AquarunBin,
+		SkipIsolatedAndHooks: true,
+		RemoveEnvKeys:        opts.UnsetEnv,
+		RecordDotEnvChange:   true,
+		RecordDotPathChange:  true,
+		WriteDescriptor:      true,
+		DescriptorSummary:    "Wrote thin runner descriptor (0600)",
 	})
+	changes = append(changes, syncChanges...)
 	if syncErr != nil {
 		return abort(syncErr)
 	}
-	changes = append(changes, syncChanges...)
-
-	if err := WriteRunnerRecord(host, home, record); err != nil {
-		return abort(fmt.Errorf("write runner descriptor: %w", err))
-	}
-	changes = append(changes, RunnerChange{Kind: "descriptor", Action: "write", Target: descriptorPath, Summary: "Wrote thin runner descriptor (0600)"})
 
 	if bootstrapPlanned {
 		if err := bootstrapLaunchAgentWithRetry(host, label, plistPath, m.sleep); err != nil {
@@ -1810,35 +1815,19 @@ func (m *RunnerManager) restartRunnerOn(id, mode, user string, waitSec int, forc
 		return rec, nil
 	}
 
-	changes := make([]RunnerChange, 0, 6)
-	if !loc.record.NoIsolateDirs {
-		if err := EnsureRunnerIsolatedDirsForHome(loc.entry.host, loc.home, loc.record.Dir); err != nil {
-			return m.failWithEvent(rec, err, 1)
-		}
+	snap, snapErr := captureRunnerArtifactSnapshot(loc.entry.host, loc.home, loc.record, false)
+	if snapErr != nil {
+		return m.failWithEvent(rec, snapErr, 1)
 	}
-	if !loc.record.NoJobHooks {
-		hookChanges, hookErr := syncRunnerHookScripts(loc.entry.host, loc.record.Dir, m.AquarunBin, id, sessionType, loc.record.MinFreeDiskGB)
-		if hookErr != nil {
-			rec.Changes = changes
-			return m.failWithEvent(rec, fmt.Errorf("sync runner hook scripts: %w", hookErr), 1)
-		}
-		changes = append(changes, hookChanges...)
-	}
-	migratedProxy, migrateErr := migrateLegacyPlistPassthroughEnv(loc.entry.host, loc.home, &loc.record, nil)
-	if migrateErr != nil {
-		rec.Changes = changes
-		return m.failWithEvent(rec, migrateErr, 1)
-	}
-	if migratedProxy {
-		if err := WriteRunnerRecord(loc.entry.host, loc.home, loc.record); err != nil {
-			rec.Changes = changes
-			return m.failWithEvent(rec, fmt.Errorf("persist migrated runner env: %w", err), 1)
-		}
-		changes = append(changes, RunnerChange{Kind: "descriptor", Action: "write", Target: RunnerDescriptorPath(loc.home, id), Summary: "Migrated legacy plist passthrough env into runner descriptor"})
-	}
-	syncChanges, syncErr := syncRunnerConfigArtifacts(loc.entry.host, loc.home, loc.record, runnerSyncOptions{})
+	changes := make([]RunnerChange, 0, 8)
+	syncChanges, syncErr := reconcileRunnerManagedState(loc.entry.host, loc.home, &loc.record, runnerManagedSyncOptions{
+		AquarunBin:                 m.AquarunBin,
+		MigrateLegacyPassthrough:   true,
+		WriteDescriptorBeforeFiles: true,
+	})
 	changes = append(changes, syncChanges...)
 	if syncErr != nil {
+		snap.Restore(loc.entry.host)
 		rec.Changes = changes
 		return m.failWithEvent(rec, syncErr, 1)
 	}

@@ -978,4 +978,143 @@ func TestShiftLeftRunnerConfigTruthDriftTmpdirRollbackAndRetry(t *testing.T) {
 			t.Fatalf("expected zero drift after retry reload: %v", driftAfterRetry)
 		}
 	})
+
+	t.Run("up_rolls_back_hooks_when_descriptor_write_fails", func(t *testing.T) {
+		for _, k := range passthroughEnvKeys {
+			t.Setenv(k, "")
+		}
+		home := "/Users/ci"
+		h := newFakeHost(RunnerModeHost, "ci", 501, home)
+		m, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeHost: h}, nil)
+		m.FlagMode = RunnerModeHost
+		m.WatchdogHost = h
+		m.AquarunBin = "/usr/local/bin/aquarun"
+		m.Sleep = func(time.Duration) {}
+
+		dir := RunnerInstallDir(home, "hook-rb")
+		seedFakeRunner(t, h, home, RunnerRecord{
+			ID:            "hook-rb",
+			Dir:           dir,
+			Mode:          RunnerModeHost,
+			User:          "ci",
+			SessionType:   RunnerSessionAqua,
+			MinFreeDiskGB: 30,
+		}, seedRunnerOptions{
+			createDir:   true,
+			createPlist: true,
+			dotRunner:   dotRunnerFixture("hook-rb", "https://github.com/acme/demo"),
+			launchd:     &LaunchdStatus{Loaded: true, PID: 500, State: "running"},
+		})
+		if _, err := syncRunnerHookScripts(h, dir, "/usr/local/bin/aquarun", "hook-rb", RunnerSessionAqua, 30); err != nil {
+			t.Fatal(err)
+		}
+		origStart := string(h.files[RunnerStartHookScriptPath(dir)])
+		origComplete := string(h.files[RunnerCompleteHookScriptPath(dir)])
+		h.writeErrs[RunnerDescriptorPath(home, "hook-rb")] = errors.New("read-only filesystem")
+
+		if _, err := m.Up(UpOptions{
+			URL:              "https://github.com/acme/demo",
+			ID:               "hook-rb",
+			NoJobHooks:       true,
+			JobHooksExplicit: true,
+			WaitOnlineSec:    0,
+		}); err == nil {
+			t.Fatal("expected descriptor write error")
+		}
+		if string(h.files[RunnerStartHookScriptPath(dir)]) != origStart || string(h.files[RunnerCompleteHookScriptPath(dir)]) != origComplete {
+			t.Fatalf("failed descriptor write must restore deleted hook scripts:\nstart=%q\ncomplete=%q",
+				string(h.files[RunnerStartHookScriptPath(dir)]), string(h.files[RunnerCompleteHookScriptPath(dir)]))
+		}
+	})
+
+	t.Run("drift_checks_exact_path_dotpath_min_free_gb_disabled_hooks_and_doctor_fix", func(t *testing.T) {
+		for _, k := range passthroughEnvKeys {
+			t.Setenv(k, "")
+		}
+		home := "/Users/ci"
+		h := newFakeHost(RunnerModeHost, "ci", 501, home)
+		h.files["/usr/local/bin/aquarun"] = []byte("#!/bin/sh\n")
+		h.perms["/usr/local/bin/aquarun"] = 0o755
+		m, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeHost: h}, nil)
+		m.FlagMode = RunnerModeHost
+		m.WatchdogHost = h
+		m.AquarunBin = "/usr/local/bin/aquarun"
+		m.Sleep = func(time.Duration) {}
+		m.PMSetFn = func() (string, error) { return "AC Power:\n sleep 0\n", nil }
+		m.DiskFreeFn = func(string) (uint64, error) { return 50 << 30, nil }
+
+		dir := RunnerInstallDir(home, "drift-check")
+		rec := RunnerRecord{
+			ID:            "drift-check",
+			Dir:           dir,
+			Mode:          RunnerModeHost,
+			User:          "ci",
+			SessionType:   RunnerSessionAqua,
+			ExtraPaths:    []string{"/opt/bin"},
+			MinFreeDiskGB: 40,
+		}
+		seedFakeRunner(t, h, home, rec, seedRunnerOptions{
+			createDir:   true,
+			createPlist: true,
+			dotRunner:   dotRunnerFixture("drift-check", "https://github.com/acme/demo"),
+			launchd:     &LaunchdStatus{Loaded: true, PID: 600, State: "running"},
+		})
+		if _, err := reconcileRunnerManagedState(h, home, &rec, runnerManagedSyncOptions{
+			AquarunBin:      "/usr/local/bin/aquarun",
+			WriteDescriptor: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if d := InspectRunnerConfigDrift(h, home, rec); len(d) != 0 {
+			t.Fatalf("expected zero initial drift, got %v", d)
+		}
+
+		h.files[filepath.Join(dir, ".path")] = []byte("/opt/bin-old:/usr/bin:/bin\n")
+		dPath := InspectRunnerConfigDrift(h, home, rec)
+		if !strings.Contains(strings.Join(dPath, "\n"), ".path missing extra_path /opt/bin") {
+			t.Fatalf("expected exact .path segment drift for /opt/bin vs /opt/bin-old, got %v", dPath)
+		}
+
+		h.files[RunnerStartHookScriptPath(dir)] = RenderRunnerStartHookScript("/usr/local/bin/aquarun", rec.ID, dir, RunnerSessionAqua, 15)
+		dMinGB := InspectRunnerConfigDrift(h, home, rec)
+		if !strings.Contains(strings.Join(dMinGB, "\n"), "min_free_disk_gb=15 differs from descriptor=40") {
+			t.Fatalf("expected min_free_disk_gb drift, got %v", dMinGB)
+		}
+
+		h.files[filepath.Join(dir, ".env")] = []byte(MergeDotEnv(string(h.files[filepath.Join(dir, ".env")]), map[string]string{
+			EnvHookJobStarted: "/missing/stale-start.sh",
+		}))
+		fixReport, err := m.DoctorFix()
+		if err != nil {
+			t.Fatalf("DoctorFix failed: %v", err)
+		}
+		hooksChk := findDoctorCheck(fixReport.Checks, "Runner QoS & hooks")
+		if hooksChk == nil || hooksChk.Status != "PASS" {
+			t.Fatalf("DoctorFix must resync drifted hook path in .env/plist so Runner QoS & hooks passes: %+v", fixReport.Checks)
+		}
+
+		rec.NoJobHooks = true
+		if err := WriteRunnerRecord(h, home, rec); err != nil {
+			t.Fatal(err)
+		}
+		dDisabled := InspectRunnerConfigDrift(h, home, rec)
+		if !strings.Contains(strings.Join(dDisabled, "\n"), "while job hooks are disabled") {
+			t.Fatalf("expected drift when disabled job hooks remain in .env/plist, got %v", dDisabled)
+		}
+		if restartRec, err := m.Restart(rec.ID, false, 0, false, false); err != nil || !restartRec.OK {
+			t.Fatalf("Restart must clean disabled hook scripts and clear drift: err=%v rec=%+v", err, restartRec)
+		}
+		if h.hasFile(RunnerStartHookScriptPath(dir)) || h.hasFile(RunnerCompleteHookScriptPath(dir)) {
+			t.Fatal("Restart must delete stale hook scripts when NoJobHooks=true")
+		}
+		if dAfter := InspectRunnerConfigDrift(h, home, rec); len(dAfter) != 0 {
+			t.Fatalf("expected zero drift after Restart cleans disabled hooks, got %v", dAfter)
+		}
+
+		h.files[RunnerPlistPath(home, rec.ID)] = []byte("not-xml")
+		dCorrupt := InspectRunnerConfigDrift(h, home, rec)
+		if !strings.Contains(strings.Join(dCorrupt, "\n"), "plist XML malformed") {
+			t.Fatalf("expected malformed plist XML drift, got %v", dCorrupt)
+		}
+	})
 }

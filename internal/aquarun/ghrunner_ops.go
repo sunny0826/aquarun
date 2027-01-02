@@ -275,8 +275,15 @@ func (m *RunnerManager) updateRunnerOn(id, mode, user string, opts UpdateOptions
 			{Kind: "runner_package", Action: "update", Target: loc.record.Dir, Summary: "Would download, SHA-256 verify, and extract " + asset.Name},
 			{Kind: "file", Action: "copy", Target: runsvcDst, Summary: "Would refresh runsvc.sh from bin/runsvc.sh (0755)"},
 			{Kind: "file", Action: "write", Target: versionPath, Summary: fmt.Sprintf("Would write .aquarun-version (%s)", targetVersion)},
-			{Kind: "plist", Action: "write", Target: plistPath, Summary: fmt.Sprintf("Would re-render LaunchAgent plist (%s, %s)", sessionType, runnerPlistQoSSummary(qos))},
 		}
+		if !loc.record.NoJobHooks {
+			planned = append(planned, RunnerChange{Kind: "hook", Action: "write", Target: RunnerHooksDir(loc.record.Dir), Summary: "Would sync Pre/Post-Job hygiene hook scripts"})
+		}
+		planned = append(planned,
+			RunnerChange{Kind: "file", Action: "write", Target: filepath.Join(loc.record.Dir, ".path"), Summary: "Would sync .path from runner descriptor"},
+			RunnerChange{Kind: "file", Action: "write", Target: filepath.Join(loc.record.Dir, ".env"), Summary: "Would sync .env from runner descriptor (0600)"},
+			RunnerChange{Kind: "plist", Action: "write", Target: plistPath, Summary: fmt.Sprintf("Would re-render LaunchAgent plist (%s, %s)", sessionType, runnerPlistQoSSummary(qos))},
+		)
 		if bootstrap {
 			planned = append(planned, RunnerChange{Kind: "launchd", Action: "start", Target: label, Summary: "Would bootstrap LaunchAgent"})
 		} else {
@@ -301,13 +308,8 @@ func (m *RunnerManager) updateRunnerOn(id, mode, user string, opts UpdateOptions
 	}
 
 	changes := make([]RunnerChange, 0, 10)
-	if !loc.record.NoIsolateDirs {
-		if err := EnsureRunnerIsolatedDirsForHome(loc.entry.host, loc.home, loc.record.Dir); err != nil {
-			return m.failWithEvent(rec, fmt.Errorf("create isolated runner directories: %w", err), 1)
-		}
-		changes = append(changes, RunnerChange{Kind: "dir", Action: "create", Target: RunnerIsolatedRootDir(loc.record.Dir), Summary: "Ensured isolated tmp/cache directories (0700)"})
-	}
 	if _, _, err := rebootstrapLaunchAgent(loc.entry.host, label, plistPath, true, false, m.sleep); err != nil {
+		rec.Changes = changes
 		return m.failWithEvent(rec, err, 1)
 	}
 	changes = append(changes, RunnerChange{Kind: "launchd", Action: "stop", Target: label, Summary: "Booted out LaunchAgent"})
@@ -330,27 +332,12 @@ func (m *RunnerManager) updateRunnerOn(id, mode, user string, opts UpdateOptions
 	}
 	changes = append(changes, RunnerChange{Kind: "file", Action: "write", Target: versionPath, Summary: "Wrote .aquarun-version (" + targetVersion + ")"})
 
-	if !loc.record.NoJobHooks {
-		hookChanges, hookErr := syncRunnerHookScripts(loc.entry.host, loc.record.Dir, m.AquarunBin, id, sessionType, loc.record.MinFreeDiskGB)
-		if hookErr != nil {
-			rec.Changes = changes
-			return m.failWithEvent(rec, fmt.Errorf("sync runner hook scripts: %w", hookErr), 1)
-		}
-		changes = append(changes, hookChanges...)
-	}
-	migratedProxy, migrateErr := migrateLegacyPlistPassthroughEnv(loc.entry.host, loc.home, &loc.record, nil)
-	if migrateErr != nil {
-		rec.Changes = changes
-		return m.failWithEvent(rec, migrateErr, 1)
-	}
-	if migratedProxy {
-		if err := WriteRunnerRecord(loc.entry.host, loc.home, loc.record); err != nil {
-			rec.Changes = changes
-			return m.failWithEvent(rec, fmt.Errorf("persist migrated runner env: %w", err), 1)
-		}
-		changes = append(changes, RunnerChange{Kind: "descriptor", Action: "write", Target: RunnerDescriptorPath(loc.home, id), Summary: "Migrated legacy plist passthrough env into runner descriptor"})
-	}
-	syncChanges, syncErr := syncRunnerConfigArtifacts(loc.entry.host, loc.home, loc.record, runnerSyncOptions{})
+	syncChanges, syncErr := reconcileRunnerManagedState(loc.entry.host, loc.home, &loc.record, runnerManagedSyncOptions{
+		AquarunBin:                 m.AquarunBin,
+		MigrateLegacyPassthrough:   true,
+		RecordIsolatedDirChange:    true,
+		WriteDescriptorBeforeFiles: true,
+	})
 	changes = append(changes, syncChanges...)
 	if syncErr != nil {
 		rec.Changes = changes
@@ -1332,6 +1319,9 @@ func (m *RunnerManager) DoctorFix() (RunnerDoctorReport, error) {
 		if _, busy := loc.entry.host.DetectBusyWorker(loc.record.Dir); busy {
 			continue
 		}
+		resolvedStart, resolvedComplete, _ := resolveConfiguredHookPaths(loc.entry.host, loc.home, loc.record)
+		hookPathDrifted := filepath.Clean(resolvedStart) != filepath.Clean(RunnerStartHookScriptPath(loc.record.Dir)) ||
+			filepath.Clean(resolvedComplete) != filepath.Clean(RunnerCompleteHookScriptPath(loc.record.Dir))
 		hookChanges, hookErr := syncRunnerHookScripts(
 			loc.entry.host,
 			loc.record.Dir,
@@ -1340,6 +1330,17 @@ func (m *RunnerManager) DoctorFix() (RunnerDoctorReport, error) {
 			normalizeRunnerSessionTypeValue(loc.record.SessionType),
 			loc.record.MinFreeDiskGB,
 		)
+		if hookErr == nil && hookPathDrifted {
+			if cfgChanges, cfgErr := syncRunnerConfigArtifacts(loc.entry.host, loc.home, loc.record, runnerSyncOptions{RecordDotEnvChange: true}); cfgErr == nil {
+				hookChanges = append(hookChanges, cfgChanges...)
+				label := loc.record.EffectiveLabel()
+				plistPath := RunnerPlistPath(loc.home, v.ID)
+				if st, _ := loc.entry.host.LaunchctlPrint(label); st.Loaded || st.Running() {
+					shouldStart := normalizeRunnerSessionTypeValue(loc.record.SessionType) == RunnerSessionBackground || loc.aquaReady
+					_, _, _ = rebootstrapLaunchAgent(loc.entry.host, label, plistPath, true, shouldStart, fixMgr.sleep)
+				}
+			}
+		}
 		if hookErr == nil && len(hookChanges) > 0 {
 			repairRec := RunnerReceipt{Action: "hook_repair", Actor: fixMgr.actor(), RunnerID: v.ID, Changes: hookChanges}
 			fixMgr.appendEvent(&repairRec, RunnerEvent{

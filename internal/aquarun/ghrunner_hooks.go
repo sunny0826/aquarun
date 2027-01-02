@@ -706,24 +706,6 @@ func InspectWatchdogBinaryHealth(host RunnerHost, home string) []string {
 	return nil
 }
 
-func EnsureRunnerHookScripts(host RunnerHost, binPath, runnerID, runnerDir, sessionType string, minFreeDiskGB int) error {
-	if strings.TrimSpace(runnerDir) == "" {
-		return fmt.Errorf("runner directory must not be empty")
-	}
-	if err := host.MkdirAll(RunnerHooksDir(runnerDir), 0o700); err != nil {
-		return fmt.Errorf("create runner hooks directory: %w", err)
-	}
-	startBytes := RenderRunnerStartHookScript(binPath, runnerID, runnerDir, sessionType, minFreeDiskGB)
-	if err := host.WriteFile(RunnerStartHookScriptPath(runnerDir), startBytes, 0o755); err != nil {
-		return fmt.Errorf("write start hook script: %w", err)
-	}
-	completeBytes := RenderRunnerCompleteHookScript(binPath, runnerID, runnerDir)
-	if err := host.WriteFile(RunnerCompleteHookScriptPath(runnerDir), completeBytes, 0o755); err != nil {
-		return fmt.Errorf("write complete hook script: %w", err)
-	}
-	return nil
-}
-
 func RemoveRunnerHookScripts(host RunnerHost, runnerDir string) {
 	if host == nil || strings.TrimSpace(runnerDir) == "" {
 		return
