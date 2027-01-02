@@ -231,10 +231,16 @@ func RunInAquaSession(opts RunOptions) (int, error) {
 	if err != nil {
 		return 1, fmt.Errorf("invalid sync-back path: %w", err)
 	}
-	prep, prepRC, prepErr := prepareOffscreenRunWithAdmission(
-		opts.User, opts.UID, opts.SharedRoot, opts.Timeout, opts.MemoryAdmission,
-		opts.NoGUILock || opts.GUILockHeld, opts.PreflightDone, opts.preflightFn,
-	)
+	prep, prepRC, prepErr := prepareOffscreenRun(offscreenPrepOptions{
+		User:            opts.User,
+		UID:             opts.UID,
+		SharedRoot:      opts.SharedRoot,
+		Timeout:         opts.Timeout,
+		MemoryAdmission: opts.MemoryAdmission,
+		SkipLock:        opts.NoGUILock || opts.GUILockHeld,
+		SkipPreflight:   opts.PreflightDone,
+		Preflight:       opts.preflightFn,
+	})
 	if prepErr != nil {
 		return 1, prepErr
 	}

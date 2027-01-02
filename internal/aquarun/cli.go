@@ -101,10 +101,31 @@ func Main(argv []string) int {
 		}
 	}
 
-	return runCommand(argv, nil)
+	return runCommand(argv)
 }
 
-func runCommand(argv []string, prep *offscreenPrep) int {
+type offscreenCommandSpec struct {
+	User            string
+	UID             int
+	SSHKey          string
+	SharedRoot      string
+	Timeout         int
+	MemoryAdmission string
+	NoSync          bool
+	NoMise          bool
+	NoGUILock       bool
+	PreservePaths   []string
+	SyncBackPaths   []string
+	Excludes        []string
+	ExtraPaths      []string
+	EnvFlags        []string
+	AssetFlags      []string
+	Command         []string
+}
+
+var executeOffscreenCommandFn = executeOffscreenCommand
+
+func runCommand(argv []string) int {
 	cfgPath := preScanConfigFlag(argv)
 	cfg := LoadConfig(cfgPath)
 
@@ -183,7 +204,44 @@ func runCommand(argv []string, prep *offscreenPrep) int {
 		return RunDoctorWithOptions(user, sshKey, sharedRoot, *flagJSON)
 	}
 
-	uid, warnings, err := CheckOffscreenSession(user, sshKey)
+	var (
+		memoryAdmission string
+		preservePaths   []string
+		syncBackPaths   []string
+	)
+	if !*flagCheck {
+		if len(cmdArgs) == 0 {
+			fmt.Fprintln(os.Stderr, "[aquarun] ERROR: specify a command, --check, or --doctor")
+			return 2
+		}
+		var memErr error
+		memoryAdmission, memErr = NormalizeMemoryAdmission(*flagMemoryAdmission)
+		if memErr != nil {
+			fmt.Fprintf(os.Stderr, "[aquarun] ERROR: %v\n", memErr)
+			return 2
+		}
+		var preserveErr error
+		preservePaths, preserveErr = sanitizeWorkspaceRelPaths(append(append([]string{}, cfg.PreservePaths...), preserveFlags...))
+		if preserveErr != nil {
+			fmt.Fprintf(os.Stderr, "[aquarun] ERROR: invalid --preserve-path: %v\n", preserveErr)
+			return 2
+		}
+		var syncBackErr error
+		syncBackPaths, syncBackErr = sanitizeWorkspaceRelPaths(syncBackFlags)
+		if syncBackErr != nil {
+			fmt.Fprintf(os.Stderr, "[aquarun] ERROR: invalid --sync-back: %v\n", syncBackErr)
+			return 2
+		}
+		for _, item := range assetFlags {
+			k, _, ok := strings.Cut(item, "=")
+			if !ok || strings.TrimSpace(k) == "" {
+				fmt.Fprintf(os.Stderr, "[aquarun] ERROR: invalid --stage-asset %q, expected ENV_NAME=/path\n", item)
+				return 2
+			}
+		}
+	}
+
+	uid, warnings, err := checkOffscreenSessionFn(user, sshKey)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[aquarun] ERROR: %v\n", err)
 		return 2
@@ -207,70 +265,70 @@ func runCommand(argv []string, prep *offscreenPrep) int {
 		return rc
 	}
 
-	if len(cmdArgs) == 0 {
-		fmt.Fprintln(os.Stderr, "[aquarun] ERROR: specify a command, --check, or --doctor")
-		return 2
-	}
-
-	memoryAdmission, memErr := NormalizeMemoryAdmission(*flagMemoryAdmission)
-	if memErr != nil {
-		fmt.Fprintf(os.Stderr, "[aquarun] ERROR: %v\n", memErr)
-		return 2
-	}
-
-	if prep == nil {
-		var prepRC int
-		var prepErr error
-		prep, prepRC, prepErr = prepareOffscreenRunWithAdmission(user, uid, sharedRoot, *flagTimeout, memoryAdmission, *flagNoGUILock, false, nil)
-		if prepErr != nil {
-			fmt.Fprintf(os.Stderr, "[aquarun] ERROR: %v\n", prepErr)
-			if errors.Is(prepErr, ErrMemoryPressureAdmission) {
-				return DefaultUnavailableExitCode
-			}
-			if isOffscreenPreflightError(prepErr) {
-				return 2
-			}
-			return prepRC
+	prep, prepRC, prepErr := prepareOffscreenRunFn(offscreenPrepOptions{
+		User:            user,
+		UID:             uid,
+		SharedRoot:      sharedRoot,
+		Timeout:         *flagTimeout,
+		MemoryAdmission: memoryAdmission,
+		SkipLock:        *flagNoGUILock,
+	})
+	if prepErr != nil {
+		fmt.Fprintf(os.Stderr, "[aquarun] ERROR: %v\n", prepErr)
+		if errors.Is(prepErr, ErrMemoryPressureAdmission) {
+			return DefaultUnavailableExitCode
 		}
-		if prepRC != 0 {
-			return prepRC
+		if isOffscreenPreflightError(prepErr) {
+			return 2
 		}
+		return prepRC
+	}
+	if prepRC != 0 {
+		return prepRC
 	}
 	defer prep.Release()
 
-	preservePaths, preserveErr := sanitizeWorkspaceRelPaths(append(append([]string{}, cfg.PreservePaths...), preserveFlags...))
-	if preserveErr != nil {
-		fmt.Fprintf(os.Stderr, "[aquarun] ERROR: invalid --preserve-path: %v\n", preserveErr)
-		return 2
-	}
-	syncBackPaths, syncBackErr := sanitizeWorkspaceRelPaths(syncBackFlags)
-	if syncBackErr != nil {
-		fmt.Fprintf(os.Stderr, "[aquarun] ERROR: invalid --sync-back: %v\n", syncBackErr)
-		return 2
-	}
-	excludes := append(append([]string{}, cfg.Excludes...), excludeFlags...)
-	extraPaths := cleanExtraPaths(append(append([]string{}, cfg.ExtraPaths...), extraPathFlags...))
+	return executeOffscreenCommandFn(offscreenCommandSpec{
+		User:            user,
+		UID:             uid,
+		SSHKey:          sshKey,
+		SharedRoot:      sharedRoot,
+		Timeout:         *flagTimeout,
+		MemoryAdmission: memoryAdmission,
+		NoSync:          *flagNoSync,
+		NoMise:          *flagNoMise,
+		NoGUILock:       *flagNoGUILock,
+		PreservePaths:   preservePaths,
+		SyncBackPaths:   syncBackPaths,
+		Excludes:        append(append([]string{}, cfg.Excludes...), excludeFlags...),
+		ExtraPaths:      cleanExtraPaths(append(append([]string{}, cfg.ExtraPaths...), extraPathFlags...)),
+		EnvFlags:        envFlags,
+		AssetFlags:      assetFlags,
+		Command:         cmdArgs,
+	})
+}
 
+func executeOffscreenCommand(spec offscreenCommandSpec) int {
 	envVars := map[string]string{}
 	for _, key := range passthroughEnvKeys {
 		if val := os.Getenv(key); val != "" {
 			envVars[key] = val
 		}
 	}
-	for _, item := range envFlags {
+	for _, item := range spec.EnvFlags {
 		if k, v, ok := strings.Cut(item, "="); ok {
 			envVars[k] = v
 		} else if val, exists := os.LookupEnv(item); exists {
 			envVars[item] = val
 		}
 	}
-	for _, item := range assetFlags {
+	for _, item := range spec.AssetFlags {
 		k, rawPath, ok := strings.Cut(item, "=")
 		if !ok || strings.TrimSpace(k) == "" {
 			fmt.Fprintf(os.Stderr, "[aquarun] ERROR: invalid --stage-asset %q, expected ENV_NAME=/path\n", item)
 			return 2
 		}
-		staged, stageErr := StageAsset(k, rawPath, user, sshKey, sharedRoot)
+		staged, stageErr := StageAsset(k, rawPath, spec.User, spec.SSHKey, spec.SharedRoot)
 		if stageErr != nil {
 			fmt.Fprintf(os.Stderr, "[aquarun] ERROR: %v\n", stageErr)
 			return 2
@@ -281,7 +339,7 @@ func runCommand(argv []string, prep *offscreenPrep) int {
 	localRoot := ""
 	workspaceRoot := ""
 	workdir := "/tmp"
-	if !*flagNoSync {
+	if !spec.NoSync {
 		cwd, cwdErr := os.Getwd()
 		if cwdErr != nil {
 			fmt.Fprintf(os.Stderr, "[aquarun] ERROR: %v\n", cwdErr)
@@ -289,8 +347,8 @@ func runCommand(argv []string, prep *offscreenPrep) int {
 		}
 		root, rel := DetectSyncRoot(cwd)
 		localRoot = root
-		fmt.Printf("[aquarun] Syncing %s -> %s (%s)...\n", filepath.Base(root), user, filepath.Join(sharedRoot, "workspaces"))
-		ws, syncErr := SyncWorkspace(root, user, sshKey, sharedRoot, preservePaths, excludes)
+		fmt.Printf("[aquarun] Syncing %s -> %s (%s)...\n", filepath.Base(root), spec.User, filepath.Join(spec.SharedRoot, "workspaces"))
+		ws, syncErr := SyncWorkspace(root, spec.User, spec.SSHKey, spec.SharedRoot, spec.PreservePaths, spec.Excludes)
 		if syncErr != nil {
 			fmt.Fprintf(os.Stderr, "[aquarun] ERROR: %v\n", syncErr)
 			return 1
@@ -299,33 +357,33 @@ func runCommand(argv []string, prep *offscreenPrep) int {
 		workdir = filepath.Join(ws, rel)
 	}
 
-	quoted := make([]string, len(cmdArgs))
-	for i, c := range cmdArgs {
+	quoted := make([]string, len(spec.Command))
+	for i, c := range spec.Command {
 		quoted[i] = ShellQuote(c)
 	}
-	fmt.Printf("[aquarun] Running in %s gui/%d: %s\n", user, uid, strings.Join(quoted, " "))
+	fmt.Printf("[aquarun] Running in %s gui/%d: %s\n", spec.User, spec.UID, strings.Join(quoted, " "))
 
 	rc, runErr := RunInAquaSession(RunOptions{
-		User:            user,
-		UID:             uid,
-		SSHKey:          sshKey,
-		SharedRoot:      sharedRoot,
+		User:            spec.User,
+		UID:             spec.UID,
+		SSHKey:          spec.SSHKey,
+		SharedRoot:      spec.SharedRoot,
 		Workdir:         workdir,
 		WorkspaceRoot:   workspaceRoot,
-		Command:         cmdArgs,
+		Command:         spec.Command,
 		EnvVars:         envVars,
-		Timeout:         *flagTimeout,
-		MemoryAdmission: memoryAdmission,
-		UseMise:         !*flagNoMise,
-		PreservePaths:   preservePaths,
-		SyncBackPaths:   syncBackPaths,
-		ExtraPaths:      extraPaths,
-		NoGUILock:       *flagNoGUILock,
+		Timeout:         spec.Timeout,
+		MemoryAdmission: spec.MemoryAdmission,
+		UseMise:         !spec.NoMise,
+		PreservePaths:   spec.PreservePaths,
+		SyncBackPaths:   spec.SyncBackPaths,
+		ExtraPaths:      spec.ExtraPaths,
+		NoGUILock:       spec.NoGUILock,
 		GUILockHeld:     true,
 		PreflightDone:   true,
 	})
-	if workspaceRoot != "" && localRoot != "" && len(syncBackPaths) > 0 {
-		SyncBackWorkspacePaths(workspaceRoot, localRoot, user, sshKey, syncBackPaths)
+	if workspaceRoot != "" && localRoot != "" && len(spec.SyncBackPaths) > 0 {
+		SyncBackWorkspacePaths(workspaceRoot, localRoot, spec.User, spec.SSHKey, spec.SyncBackPaths)
 	}
 	if runErr != nil {
 		fmt.Fprintf(os.Stderr, "[aquarun] ERROR: %v\n", runErr)
