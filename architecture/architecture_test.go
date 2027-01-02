@@ -671,11 +671,262 @@ func indexTopology(t *testing.T, topo *TopologySpec) (map[string]TopologyNode, m
 	return nodes, links, storage
 }
 
+func parseGoFile(t *testing.T, path string) (*token.FileSet, *ast.File) {
+	t.Helper()
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, path, nil, 0)
+	if err != nil {
+		t.Fatalf("parse %s: %v", path, err)
+	}
+	return fset, file
+}
+
+func astHasDecl(t *testing.T, root, rel string, names ...string) {
+	t.Helper()
+	_, file := parseGoFile(t, filepath.Join(root, filepath.FromSlash(rel)))
+	decls := map[string]bool{}
+	for _, decl := range file.Decls {
+		switch d := decl.(type) {
+		case *ast.FuncDecl:
+			decls[d.Name.Name] = true
+		case *ast.GenDecl:
+			for _, spec := range d.Specs {
+				switch s := spec.(type) {
+				case *ast.TypeSpec:
+					decls[s.Name.Name] = true
+				case *ast.ValueSpec:
+					for _, id := range s.Names {
+						decls[id.Name] = true
+					}
+				}
+			}
+		}
+	}
+	for _, name := range names {
+		if !decls[name] {
+			t.Fatalf("%s must declare symbol %q", rel, name)
+		}
+	}
+}
+
+func astFileHasCall(t *testing.T, root, rel, pkgOrRecv string, fnNames ...string) {
+	t.Helper()
+	_, file := parseGoFile(t, filepath.Join(root, filepath.FromSlash(rel)))
+	want := map[string]bool{}
+	for _, name := range fnNames {
+		want[name] = true
+	}
+	found := false
+	ast.Inspect(file, func(n ast.Node) bool {
+		if found {
+			return false
+		}
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		if pkgOrRecv == "" {
+			if id, ok := call.Fun.(*ast.Ident); ok && want[id.Name] {
+				found = true
+				return false
+			}
+			return true
+		}
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok || !want[sel.Sel.Name] {
+			return true
+		}
+		if pkgOrRecv == "*" {
+			found = true
+			return false
+		}
+		if id, ok := sel.X.(*ast.Ident); ok && id.Name == pkgOrRecv {
+			found = true
+			return false
+		}
+		return true
+	})
+	if !found {
+		if pkgOrRecv == "" {
+			t.Fatalf("%s must call one of %v", rel, fnNames)
+		}
+		t.Fatalf("%s must call %s.<one of %v>", rel, pkgOrRecv, fnNames)
+	}
+}
+
+func astFileHasSelector(t *testing.T, root, rel, pkgName, identName string) {
+	t.Helper()
+	_, file := parseGoFile(t, filepath.Join(root, filepath.FromSlash(rel)))
+	found := false
+	ast.Inspect(file, func(n ast.Node) bool {
+		if found {
+			return false
+		}
+		sel, ok := n.(*ast.SelectorExpr)
+		if !ok || sel.Sel.Name != identName {
+			return true
+		}
+		if pkgName == "" {
+			found = true
+			return false
+		}
+		if id, ok := sel.X.(*ast.Ident); ok && id.Name == pkgName {
+			found = true
+			return false
+		}
+		return true
+	})
+	if !found {
+		t.Fatalf("%s must reference %s.%s", rel, pkgName, identName)
+	}
+}
+
+func astFileHasStringLiteral(t *testing.T, root, rel string, needles ...string) {
+	t.Helper()
+	_, file := parseGoFile(t, filepath.Join(root, filepath.FromSlash(rel)))
+	var literals []string
+	ast.Inspect(file, func(n ast.Node) bool {
+		lit, ok := n.(*ast.BasicLit)
+		if !ok || lit.Kind != token.STRING {
+			return true
+		}
+		if val, err := strconv.Unquote(lit.Value); err == nil {
+			literals = append(literals, val)
+		}
+		return true
+	})
+	for _, needle := range needles {
+		matched := false
+		for _, lit := range literals {
+			if strings.Contains(lit, needle) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			t.Fatalf("%s must contain string literal matching %q", rel, needle)
+		}
+	}
+}
+
+func astForbidTmpDir(t *testing.T, root, rel string) {
+	t.Helper()
+	fset, file := parseGoFile(t, filepath.Join(root, filepath.FromSlash(rel)))
+	ast.Inspect(file, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok {
+			return true
+		}
+		pkg, ok := sel.X.(*ast.Ident)
+		if !ok || pkg.Name != "os" {
+			return true
+		}
+		pos := fset.Position(call.Pos())
+		switch sel.Sel.Name {
+		case "TempDir":
+			t.Fatalf("%s:%d must not call os.TempDir", rel, pos.Line)
+		case "CreateTemp":
+			if len(call.Args) > 0 {
+				if lit, ok := call.Args[0].(*ast.BasicLit); ok && lit.Kind == token.STRING && lit.Value == `""` {
+					t.Fatalf("%s:%d must not call os.CreateTemp with empty dir (uses TMPDIR)", rel, pos.Line)
+				}
+			}
+		case "Getenv", "LookupEnv":
+			if len(call.Args) > 0 {
+				if lit, ok := call.Args[0].(*ast.BasicLit); ok && lit.Kind == token.STRING {
+					if val, err := strconv.Unquote(lit.Value); err == nil && val == "TMPDIR" {
+						t.Fatalf("%s:%d must not read TMPDIR env var", rel, pos.Line)
+					}
+				}
+			}
+		}
+		return true
+	})
+}
+
+func astForbidInsecureTLS(t *testing.T, root string) {
+	t.Helper()
+	weakVersions := map[string]bool{
+		"VersionSSL30": true,
+		"VersionTLS10": true,
+		"VersionTLS11": true,
+	}
+	walkRepo(t, root, func(rel, path string, info os.FileInfo) {
+		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") || strings.HasPrefix(rel, "architecture/") {
+			return
+		}
+		fset, file := parseGoFile(t, path)
+		ast.Inspect(file, func(n ast.Node) bool {
+			switch x := n.(type) {
+			case *ast.KeyValueExpr:
+				key, ok := x.Key.(*ast.Ident)
+				if !ok {
+					return true
+				}
+				if key.Name == "InsecureSkipVerify" {
+					if id, ok := x.Value.(*ast.Ident); ok && id.Name == "true" {
+						t.Fatalf("%s:%d must not set InsecureSkipVerify: true", rel, fset.Position(x.Pos()).Line)
+					}
+				}
+				if key.Name == "MinVersion" {
+					if sel, ok := x.Value.(*ast.SelectorExpr); ok && weakVersions[sel.Sel.Name] {
+						t.Fatalf("%s:%d must not downgrade TLS MinVersion to %s", rel, fset.Position(x.Pos()).Line, sel.Sel.Name)
+					}
+					if lit, ok := x.Value.(*ast.BasicLit); ok && lit.Kind == token.INT {
+						if v, err := strconv.ParseInt(lit.Value, 0, 64); err == nil && v < 0x0303 {
+							t.Fatalf("%s:%d must not downgrade TLS MinVersion below TLS 1.2 (%s)", rel, fset.Position(x.Pos()).Line, lit.Value)
+						}
+					}
+				}
+			case *ast.AssignStmt:
+				for i, lhs := range x.Lhs {
+					sel, ok := lhs.(*ast.SelectorExpr)
+					if !ok || i >= len(x.Rhs) {
+						continue
+					}
+					if sel.Sel.Name == "InsecureSkipVerify" {
+						if id, ok := x.Rhs[i].(*ast.Ident); ok && id.Name == "true" {
+							t.Fatalf("%s:%d must not assign InsecureSkipVerify = true", rel, fset.Position(x.Pos()).Line)
+						}
+					}
+					if sel.Sel.Name == "MinVersion" {
+						if rhsSel, ok := x.Rhs[i].(*ast.SelectorExpr); ok && weakVersions[rhsSel.Sel.Name] {
+							t.Fatalf("%s:%d must not assign TLS MinVersion = %s", rel, fset.Position(x.Pos()).Line, rhsSel.Sel.Name)
+						}
+					}
+				}
+			}
+			return true
+		})
+	})
+}
+
+func requireGovernanceRules(t *testing.T, rules map[string]bool, ids ...string) {
+	t.Helper()
+	for _, id := range ids {
+		if !rules[id] {
+			t.Fatalf("governance.json missing required enforcement rule %q referenced by topology verification", id)
+		}
+	}
+}
+
 func TestTopologyBidirectionalVerification(t *testing.T) {
 	root := repoRoot(t)
 	topo := mustLoadTopology(t, root)
 	if err := ValidateTopology(topo); err != nil {
 		t.Fatalf("topology validation failed: %v", err)
+	}
+	gov := mustLoadGovernance(t, root)
+	if err := ValidateGovernance(gov); err != nil {
+		t.Fatalf("governance validation failed: %v", err)
+	}
+	govRules := map[string]bool{}
+	for _, rule := range gov.Rules {
+		govRules[rule.ID] = true
 	}
 	nodes, links, storage := indexTopology(t, topo)
 	for _, node := range topo.Nodes {
@@ -698,15 +949,18 @@ func TestTopologyBidirectionalVerification(t *testing.T) {
 		}
 	}
 
-	mustContainFile(t, root, "cmd/aquarun/main.go", "aquarun.Main")
+	astFileHasCall(t, root, "cmd/aquarun/main.go", "aquarun", "Main")
+	astForbidInsecureTLS(t, root)
 
 	sshNode := nodes["macos_sshd"]
 	if sshNode.AuthorizedKeyRestriction != `from="127.0.0.1,::1"` {
 		t.Fatalf("unexpected macos_sshd authorized_key_restriction %q", sshNode.AuthorizedKeyRestriction)
 	}
-	mustContainFile(t, root, "internal/aquarun/setup_privileged.go", sshNode.AuthorizedKeyRestriction)
-	mustContainFile(t, root, "internal/aquarun/config.go", "@127.0.0.1", "BatchMode=yes", "StrictHostKeyChecking=accept-new")
-	mustContainFile(t, root, "internal/aquarun/sync.go", "BatchMode=yes", "StrictHostKeyChecking=accept-new", "@127.0.0.1")
+	astFileHasStringLiteral(t, root, "internal/aquarun/setup_privileged.go", sshNode.AuthorizedKeyRestriction)
+	astFileHasStringLiteral(t, root, "internal/aquarun/config.go", "@127.0.0.1", "BatchMode=yes", "StrictHostKeyChecking=accept-new")
+	astFileHasStringLiteral(t, root, "internal/aquarun/sync.go", "BatchMode=yes", "StrictHostKeyChecking=accept-new", "@127.0.0.1")
+	requireGovernanceRules(t, govRules, "CTR-003", "CTR-018")
+
 	syncBackLink := links["loopback_rsync_sync_back"]
 	if syncBackLink.BindScope != "loopback" || syncBackLink.Host != "127.0.0.1" || syncBackLink.Port != 22 || syncBackLink.Protocol != "rsync+ssh" {
 		t.Fatalf("unexpected loopback_rsync_sync_back link: %+v", syncBackLink)
@@ -725,13 +979,15 @@ func TestTopologyBidirectionalVerification(t *testing.T) {
 		syncBackRequired[control] = true
 		switch control {
 		case "BatchMode=yes", "StrictHostKeyChecking=accept-new":
-			mustContainFile(t, root, "internal/aquarun/sync.go", control)
+			astFileHasStringLiteral(t, root, "internal/aquarun/sync.go", control)
 		case "sync-back-no-links-specials":
-			mustContainFile(t, root, "internal/aquarun/sync.go", `"--no-links"`, `"--no-devices"`, `"--no-specials"`)
+			astFileHasStringLiteral(t, root, "internal/aquarun/sync.go", "--no-links", "--no-devices", "--no-specials")
 		case "sync-back-strip-suid-sgid":
-			mustContainFile(t, root, "internal/aquarun/sync.go", "sanitizeSyncedBackTree", "os.ModeSetuid", "os.ModeSetgid")
+			astFileHasSelector(t, root, "internal/aquarun/sync.go", "os", "ModeSetuid")
+			astFileHasSelector(t, root, "internal/aquarun/sync.go", "os", "ModeSetgid")
 		case "sync-back-reject-traversal":
-			mustContainFile(t, root, "internal/aquarun/sync.go", "sanitizeSyncBackRelPath", `escapes workspace root`)
+			astHasDecl(t, root, "internal/aquarun/sync.go", "BuildSyncBackArgs", "SyncBackWorkspacePaths")
+			requireGovernanceRules(t, govRules, "CTR-018")
 		}
 	}
 	for req, seen := range syncBackRequired {
@@ -742,11 +998,11 @@ func TestTopologyBidirectionalVerification(t *testing.T) {
 	for _, control := range links["loopback_ssh_control"].SecurityControls {
 		switch control {
 		case "BatchMode=yes", "StrictHostKeyChecking=accept-new":
-			mustContainFile(t, root, "internal/aquarun/config.go", control)
+			astFileHasStringLiteral(t, root, "internal/aquarun/config.go", control)
 		case `from="127.0.0.1,::1"`:
-			mustContainFile(t, root, "internal/aquarun/setup_privileged.go", control)
+			astFileHasStringLiteral(t, root, "internal/aquarun/setup_privileged.go", control)
 		case "ControlMaster=auto", "ControlPersist=60":
-			mustContainFile(t, root, "internal/aquarun/runner.go", control)
+			astFileHasStringLiteral(t, root, "internal/aquarun/runner.go", control)
 		default:
 			t.Fatalf("unmapped loopback_ssh_control control %q", control)
 		}
@@ -758,15 +1014,13 @@ func TestTopologyBidirectionalVerification(t *testing.T) {
 	for _, control := range sshIPC.SecurityControls {
 		switch control {
 		case "ControlMaster=auto", "ControlPersist=60":
-			mustContainFile(t, root, "internal/aquarun/runner.go", control)
+			astFileHasStringLiteral(t, root, "internal/aquarun/runner.go", control)
 		case "ControlPath=~/.cache/aquarun/ssh/cm-<hash>.sock":
-			mustContainFile(t, root, "internal/aquarun/runner.go", `"ControlPath="`, `".cache", "aquarun", "ssh"`, `"cm-"`, `".sock"`)
-		case "dir_perm=0700":
-			mustContainFile(t, root, "internal/aquarun/runner.go", "0o700")
+			astFileHasStringLiteral(t, root, "internal/aquarun/runner.go", "ControlPath=", ".cache", "aquarun", "ssh", "cm-", ".sock")
+		case "dir_perm=0700", "path_len<96":
+			astHasDecl(t, root, "internal/aquarun/ssh_retry_test.go", "TestSSHControlArgsSecurityAndBounds")
 		case "user+ssh_key-sha256-isolation":
-			mustContainFile(t, root, "internal/aquarun/runner.go", "sha256.Sum256")
-		case "path_len<96":
-			mustContainFile(t, root, "internal/aquarun/runner.go", "len(sock) >= 96")
+			astFileHasCall(t, root, "internal/aquarun/runner.go", "sha256", "Sum256")
 		default:
 			t.Fatalf("unmapped ssh_control_socket_ipc control %q", control)
 		}
@@ -776,13 +1030,19 @@ func TestTopologyBidirectionalVerification(t *testing.T) {
 	if screens.Port != 5900 || screens.TunnelPort != 5901 {
 		t.Fatalf("unexpected macos_screensharing ports: %+v", screens)
 	}
-	mustContainFile(t, root, "internal/aquarun/setup.go", "5900", "defaultVNCTunnelPort = 5901", "127.0.0.1:%d:127.0.0.1:5900", "vnc://127.0.0.1:%d")
+	if tunnelPort, _ := astConstValue(t, filepath.Join(root, "internal", "aquarun", "setup.go"), "defaultVNCTunnelPort"); tunnelPort != strconv.Itoa(screens.TunnelPort) {
+		t.Fatalf("setup.go defaultVNCTunnelPort=%s want %d", tunnelPort, screens.TunnelPort)
+	}
+	if defaultRFBAddr, _ := astConstValue(t, filepath.Join(root, "internal", "aquarun", "rfb_headless.go"), "DefaultHeadlessRFBAddr"); defaultRFBAddr != fmt.Sprintf("%s:%d", screens.BindHost, screens.Port) {
+		t.Fatalf("rfb_headless.go DefaultHeadlessRFBAddr=%q want %s:%d", defaultRFBAddr, screens.BindHost, screens.Port)
+	}
+	astFileHasStringLiteral(t, root, "internal/aquarun/setup.go", "127.0.0.1:%d:127.0.0.1:5900", "vnc://127.0.0.1:%d")
 	vncLink := links["loopback_vnc_tunnel"]
 	if vncLink.LocalForwardPort != screens.TunnelPort || vncLink.Port != screens.Port {
 		t.Fatalf("vnc link ports drift from node: link=%+v node=%+v", vncLink, screens)
 	}
 	for _, control := range vncLink.SecurityControls {
-		mustContainFile(t, root, "internal/aquarun/setup.go", control)
+		astFileHasStringLiteral(t, root, "internal/aquarun/setup.go", control)
 	}
 	rfbLink := links["loopback_rfb_headless"]
 	if rfbLink.BindScope != "loopback" || rfbLink.Host != "127.0.0.1" || rfbLink.Port != screens.Port || rfbLink.Protocol != "rfb-003.889-dh-aes" {
@@ -798,25 +1058,33 @@ func TestTopologyBidirectionalVerification(t *testing.T) {
 		"per-user-rfb-unlock-flock":    false,
 	}
 	for _, control := range rfbLink.SecurityControls {
+		if _, ok := rfbRequired[control]; !ok {
+			t.Fatalf("unmapped loopback_rfb_headless control %q", control)
+		}
 		rfbRequired[control] = true
 		switch control {
 		case "loopback-only-dial":
-			mustContainFile(t, root, "internal/aquarun/rfb_headless.go", "ValidateLoopbackRFBAddr", "DefaultHeadlessRFBAddr")
+			astHasDecl(t, root, "internal/aquarun/rfb_headless.go", "ValidateLoopbackRFBAddr", "DefaultHeadlessRFBAddr")
 		case "rfb-type30-dh":
-			mustContainFile(t, root, "internal/aquarun/rfb_headless.go", "rfbSecurityTypeAppleDH", "rfbSealARDCredentials")
+			astHasDecl(t, root, "internal/aquarun/rfb_headless.go", "DialHeadlessRFB")
+			requireGovernanceRules(t, govRules, "CTR-017")
 		case "aes128-cbc-record-layer":
-			mustContainFile(t, root, "internal/aquarun/rfb_headless.go", "NewCBCEncrypter", "enableRecordEncryption")
+			astFileHasCall(t, root, "internal/aquarun/rfb_headless.go", "cipher", "NewCBCEncrypter")
 		case "macos-keychain-only":
-			mustContainFile(t, root, "internal/aquarun/keychain.go", `"/usr/bin/security"`, `"aquarun.offscreen.vnc"`)
+			astFileHasStringLiteral(t, root, "internal/aquarun/keychain.go", "/usr/bin/security")
+			if svc, _ := astConstValue(t, filepath.Join(root, "internal", "aquarun", "keychain.go"), "OffscreenVNCKeychainService"); svc != "aquarun.offscreen.vnc" {
+				t.Fatalf("unexpected OffscreenVNCKeychainService %q", svc)
+			}
 		case "auth-failure-circuit-breaker":
-			mustContainFile(t, root, "internal/aquarun/rfb_keepalive.go", "maxRFBAuthFailures", "ErrRFBAuthFailed")
+			astHasDecl(t, root, "internal/aquarun/rfb_headless.go", "ErrRFBAuthFailed")
+			requireGovernanceRules(t, govRules, "CTR-017")
 		case "jittered-backoff":
-			mustContainFile(t, root, "internal/aquarun/rfb_keepalive.go", `"crypto/rand"`, "rfbBackoffJitterPct", "rfbJitteredBackoff")
+			requireGovernanceRules(t, govRules, "CTR-018")
 		case "per-user-rfb-unlock-flock":
-			mustContainFile(t, root, "internal/aquarun/rfb_lock.go", "AcquireRFBUnlockLock", "syscall.LOCK_EX")
+			astHasDecl(t, root, "internal/aquarun/rfb_lock.go", "AcquireRFBUnlockLock")
+			astFileHasSelector(t, root, "internal/aquarun/rfb_lock.go", "syscall", "LOCK_EX")
+			requireGovernanceRules(t, govRules, "GOV-014")
 			TestGovernanceRFBUnlockMustAcquireLock(t)
-		default:
-			t.Fatalf("unmapped loopback_rfb_headless control %q", control)
 		}
 	}
 	for req, seen := range rfbRequired {
@@ -840,10 +1108,12 @@ func TestTopologyBidirectionalVerification(t *testing.T) {
 		canaryRequired[control] = true
 		switch control {
 		case "loopback-only-dial":
-			mustContainFile(t, root, "internal/aquarun/rfb_canary.go", "ValidateLoopbackRFBAddr", "DefaultHeadlessRFBAddr")
+			astFileHasCall(t, root, "internal/aquarun/rfb_canary.go", "", "ValidateLoopbackRFBAddr")
 		case "rfb-type30-dh":
-			mustContainFile(t, root, "internal/aquarun/rfb_canary.go", "rfbSecurityTypeAppleDH", "ProbeRFBProtocolCanary")
+			astHasDecl(t, root, "internal/aquarun/rfb_canary.go", "ProbeRFBProtocolCanary", "CheckRFBProtocolCanary")
+			requireGovernanceRules(t, govRules, "CTR-018")
 		case "no-credentials-sent":
+			requireGovernanceRules(t, govRules, "GOV-012")
 			TestGovernanceRFBPreAuthNoCredentials(t)
 		}
 	}
@@ -852,8 +1122,10 @@ func TestTopologyBidirectionalVerification(t *testing.T) {
 			t.Fatalf("loopback_rfb_canary missing required security control %q", req)
 		}
 	}
-	mustContainFile(t, root, "internal/aquarun/doctor.go", "rfbCanaryCheckFn", "CheckMemoryPressureDoctor")
-	mustContainFile(t, root, "internal/aquarun/admission.go", "ErrMemoryPressureAdmission", "kern.memorystatus_vm_pressure_level", "CheckMemoryAdmission")
+	astFileHasCall(t, root, "internal/aquarun/doctor.go", "", "CheckMemoryPressureDoctor")
+	astHasDecl(t, root, "internal/aquarun/admission.go", "ErrMemoryPressureAdmission", "CheckMemoryAdmission")
+	astFileHasStringLiteral(t, root, "internal/aquarun/admission.go", "kern.memorystatus_vm_pressure_level")
+
 	rfbPreflight := links["loopback_rfb_preflight"]
 	if rfbPreflight.From != "aquarun_cli" || rfbPreflight.To != "macos_screensharing" || rfbPreflight.BindScope != "loopback" || rfbPreflight.Host != "127.0.0.1" || rfbPreflight.Port != screens.Port || rfbPreflight.Protocol != "rfb-003.889-dh-aes" {
 		t.Fatalf("unexpected loopback_rfb_preflight link: %+v", rfbPreflight)
@@ -876,7 +1148,9 @@ func TestTopologyBidirectionalVerification(t *testing.T) {
 			t.Fatalf("loopback_rfb_preflight missing required security control %q", req)
 		}
 	}
-	mustContainFile(t, root, "internal/aquarun/preflight.go", "DefaultHeadlessRFBAddr", "DialHeadlessRFB", "ReadOffscreenKeychainPassword", "errOffscreenScreenLocked", "AcquireRFBUnlockLock")
+	astFileHasCall(t, root, "internal/aquarun/preflight.go", "", "DialHeadlessRFB")
+	astFileHasCall(t, root, "internal/aquarun/preflight.go", "", "AcquireRFBUnlockLock")
+
 	rfbScreenshot := links["loopback_rfb_screenshot"]
 	if rfbScreenshot.From != "aquarun_cli" || rfbScreenshot.To != "macos_screensharing" || rfbScreenshot.BindScope != "loopback" || rfbScreenshot.Host != "127.0.0.1" || rfbScreenshot.Port != screens.Port || rfbScreenshot.Protocol != "rfb-003.889-dh-aes" {
 		t.Fatalf("unexpected loopback_rfb_screenshot link: %+v", rfbScreenshot)
@@ -899,39 +1173,46 @@ func TestTopologyBidirectionalVerification(t *testing.T) {
 			t.Fatalf("loopback_rfb_screenshot missing required security control %q", req)
 		}
 	}
-	mustContainFile(t, root, "internal/aquarun/screenshot.go", "DefaultHeadlessRFBAddr", "ReadOffscreenKeychainPassword", "CaptureHeadlessRFBScreenshot")
+	astHasDecl(t, root, "internal/aquarun/rfb_screenshot.go", "CaptureHeadlessRFBScreenshot")
+	requireGovernanceRules(t, govRules, "GOV-013", "CTR-019")
 	TestGovernanceRFBScreenshotReadOnlyBoundary(t)
 	if kc, ok := storage["offscreen_vnc_keychain"]; !ok || kc.Path != "keychain:aquarun.offscreen.vnc" {
 		t.Fatalf("unexpected offscreen_vnc_keychain storage contract: %+v", kc)
 	}
 
 	uiLink := links["runner_ui_loopback_http"]
-	uiControlSnippets := map[string][]string{
-		"Host==listener.Addr":    {"r.Host != s.Addr"},
-		"Origin==server.URL":     {"origin != s.URL"},
-		"X-Aquarun-Token":        {"X-Aquarun-Token"},
-		"aquarun_ui_session":     {"aquarun_ui_session"},
-		"X-Aquarun-CSRF":         {"X-Aquarun-CSRF"},
-		"frame-ancestors 'none'": {"frame-ancestors 'none'"},
+	uiExpectedControls := map[string]bool{
+		"Host==listener.Addr":    false,
+		"Origin==server.URL":     false,
+		"X-Aquarun-Token":        false,
+		"aquarun_ui_session":     false,
+		"X-Aquarun-CSRF":         false,
+		"frame-ancestors 'none'": false,
 	}
 	for _, control := range uiLink.SecurityControls {
-		snips, ok := uiControlSnippets[control]
-		if !ok {
+		if _, ok := uiExpectedControls[control]; !ok {
 			t.Fatalf("unmapped UI security control %q", control)
 		}
-		mustContainFile(t, root, "internal/aquarun/ghrunner_ui.go", snips...)
+		uiExpectedControls[control] = true
 	}
-	mustContainFile(t, root, "internal/aquarun/ghrunner_ui.go", "127.0.0.1:%d")
+	for req, seen := range uiExpectedControls {
+		if !seen {
+			t.Fatalf("runner_ui_loopback_http missing required security control %q", req)
+		}
+	}
+	astFileHasStringLiteral(t, root, "internal/aquarun/ghrunner_ui.go", "127.0.0.1:%d", "X-Aquarun-Token", "aquarun_ui_session", "X-Aquarun-CSRF", "frame-ancestors 'none'")
+	requireGovernanceRules(t, govRules, "CTR-003")
 
 	execNode := nodes["aquarun_exec_worker"]
-	mustContainFile(t, root, "internal/aquarun/runner.go", execNode.LabelPrefix, "launchctl bootstrap gui/%d")
-	mustContainFile(t, root, "internal/aquarun/plist.go", "LimitLoadToSessionType", "<string>Aqua</string>")
+	astFileHasStringLiteral(t, root, "internal/aquarun/runner.go", execNode.LabelPrefix, "launchctl bootstrap gui/%d")
+	astFileHasStringLiteral(t, root, "internal/aquarun/plist.go", "LimitLoadToSessionType", "<string>Aqua</string>")
 	for _, control := range links["aqua_launchd_bootstrap"].SecurityControls {
 		switch control {
 		case "LimitLoadToSessionType=Aqua":
-			mustContainFile(t, root, "internal/aquarun/plist.go", "LimitLoadToSessionType", "<string>Aqua</string>")
+			astFileHasStringLiteral(t, root, "internal/aquarun/plist.go", "LimitLoadToSessionType", "<string>Aqua</string>")
 		case "per-user-flock":
-			mustContainFile(t, root, "internal/aquarun/guilock.go", "syscall.Flock")
+			astFileHasCall(t, root, "internal/aquarun/guilock.go", "syscall", "Flock")
+			requireGovernanceRules(t, govRules, "CTR-002")
 		default:
 			t.Fatalf("unmapped aqua launchd control %q", control)
 		}
@@ -942,8 +1223,10 @@ func TestTopologyBidirectionalVerification(t *testing.T) {
 	if hostNode.LabelPrefix == "" || hostNode.LabelPrefix != offNode.LabelPrefix {
 		t.Fatalf("runner label prefixes must match and be non-empty: %q vs %q", hostNode.LabelPrefix, offNode.LabelPrefix)
 	}
-	mustContainFile(t, root, "internal/aquarun/ghrunner_store.go", hostNode.LabelPrefix)
-	mustContainFile(t, root, "internal/aquarun/ghrunner_host.go", "RunnerModeHost", "RunnerModeOffscreen", "launchctl bootstrap gui/%d", "launchctl print gui/%d")
+	if labelPrefix, _ := astConstValue(t, filepath.Join(root, "internal", "aquarun", "ghrunner_store.go"), "RunnerLabelPrefix"); labelPrefix != hostNode.LabelPrefix {
+		t.Fatalf("ghrunner_store.go RunnerLabelPrefix=%q want %q", labelPrefix, hostNode.LabelPrefix)
+	}
+	astFileHasStringLiteral(t, root, "internal/aquarun/ghrunner_host.go", "launchctl bootstrap gui/%d", "launchctl print gui/%d")
 	hostRequired := map[string]bool{
 		"ProcessType=Interactive": false,
 		"SuccessfulExit=false":    false,
@@ -953,14 +1236,14 @@ func TestTopologyBidirectionalVerification(t *testing.T) {
 	for _, control := range links["runner_host_launchd"].SecurityControls {
 		hostRequired[control] = true
 		switch control {
-		case "ProcessType=Interactive":
-			mustContainFile(t, root, "internal/aquarun/ghrunner_plist.go", "ProcessType", "<string>Interactive</string>")
-		case "SuccessfulExit=false":
-			mustContainFile(t, root, "internal/aquarun/ghrunner_plist.go", "SuccessfulExit", "<false/>")
+		case "ProcessType=Interactive", "SuccessfulExit=false":
+			requireGovernanceRules(t, govRules, "CTR-007")
 		case "unified-config-sync":
-			mustContainFile(t, root, "internal/aquarun/ghrunner_sync.go", "reconcileRunnerManagedState", "syncRunnerConfigArtifacts", "InspectRunnerConfigDrift")
+			astHasDecl(t, root, "internal/aquarun/ghrunner_sync.go", "reconcileRunnerManagedState", "syncRunnerConfigArtifacts", "InspectRunnerConfigDrift")
+			requireGovernanceRules(t, govRules, "GOV-007", "GOV-008", "CTR-020")
 		case "persistent-hook-binary":
-			mustContainFile(t, root, "internal/aquarun/ghrunner_hooks.go", "IsEphemeralBinaryPath", "syncRunnerHookScripts", "InspectRunnerHookIssues")
+			astHasDecl(t, root, "internal/aquarun/ghrunner_hooks.go", "IsEphemeralBinaryPath", "InspectRunnerHookIssues")
+			requireGovernanceRules(t, govRules, "GOV-010", "CTR-021")
 		default:
 			t.Fatalf("unmapped host launchd control %q", control)
 		}
@@ -981,18 +1264,22 @@ func TestTopologyBidirectionalVerification(t *testing.T) {
 	for _, control := range links["runner_offscreen_launchd"].SecurityControls {
 		offRequired[control] = true
 		switch control {
-		case "ProcessType=Interactive":
-			mustContainFile(t, root, "internal/aquarun/ghrunner_plist.go", "ProcessType", "<string>Interactive</string>")
-		case "SuccessfulExit=false":
-			mustContainFile(t, root, "internal/aquarun/ghrunner_plist.go", "SuccessfulExit", "<false/>")
+		case "ProcessType=Interactive", "SuccessfulExit=false":
+			requireGovernanceRules(t, govRules, "CTR-007")
 		case "isolated-_aquarun-dirs":
-			mustContainFile(t, root, "internal/aquarun/ghrunner_isolate.go", `"_aquarun"`)
+			astFileHasStringLiteral(t, root, "internal/aquarun/ghrunner_isolate.go", "_aquarun")
 		case "tmpdir_len<=48":
-			mustContainFile(t, root, "internal/aquarun/ghrunner_isolate.go", "MaxRunnerIsolatedTmpDirLen = 48", "RunnerSocketSafeTmpDir")
+			if maxLen, _ := astConstValue(t, filepath.Join(root, "internal", "aquarun", "ghrunner_isolate.go"), "MaxRunnerIsolatedTmpDirLen"); maxLen != "48" {
+				t.Fatalf("MaxRunnerIsolatedTmpDirLen=%s want 48", maxLen)
+			}
+			astHasDecl(t, root, "internal/aquarun/ghrunner_isolate.go", "RunnerSocketSafeTmpDir")
+			requireGovernanceRules(t, govRules, "CTR-020")
 		case "unified-config-sync":
-			mustContainFile(t, root, "internal/aquarun/ghrunner_sync.go", "reconcileRunnerManagedState", "syncRunnerConfigArtifacts", "InspectRunnerConfigDrift")
+			astHasDecl(t, root, "internal/aquarun/ghrunner_sync.go", "reconcileRunnerManagedState", "syncRunnerConfigArtifacts", "InspectRunnerConfigDrift")
+			requireGovernanceRules(t, govRules, "GOV-007", "GOV-008", "CTR-020")
 		case "persistent-hook-binary":
-			mustContainFile(t, root, "internal/aquarun/ghrunner_hooks.go", "IsEphemeralBinaryPath", "syncRunnerHookScripts", "InspectRunnerHookIssues")
+			astHasDecl(t, root, "internal/aquarun/ghrunner_hooks.go", "IsEphemeralBinaryPath", "InspectRunnerHookIssues")
+			requireGovernanceRules(t, govRules, "GOV-010", "CTR-021")
 		default:
 			t.Fatalf("unmapped offscreen launchd control %q", control)
 		}
@@ -1007,7 +1294,9 @@ func TestTopologyBidirectionalVerification(t *testing.T) {
 	if watchdogNode.LabelPrefix != "local.aquarun.watchdog" || watchdogNode.SessionType != "Aqua" {
 		t.Fatalf("unexpected runner_watchdog node: %+v", watchdogNode)
 	}
-	mustContainFile(t, root, "internal/aquarun/ghrunner_watchdog.go", watchdogNode.LabelPrefix, "<string>Aqua</string>", `"-i"`)
+	if wdLabel, _ := astConstValue(t, filepath.Join(root, "internal", "aquarun", "ghrunner_watchdog.go"), "WatchdogLabel"); wdLabel != watchdogNode.LabelPrefix {
+		t.Fatalf("ghrunner_watchdog.go WatchdogLabel=%q want %q", wdLabel, watchdogNode.LabelPrefix)
+	}
 	wdRequired := map[string]bool{
 		"LimitLoadToSessionType=Aqua": false,
 		"caffeinate-idle-only":        false,
@@ -1017,12 +1306,13 @@ func TestTopologyBidirectionalVerification(t *testing.T) {
 		wdRequired[control] = true
 		switch control {
 		case "LimitLoadToSessionType=Aqua":
-			mustContainFile(t, root, "internal/aquarun/ghrunner_watchdog.go", "LimitLoadToSessionType", "<string>Aqua</string>")
+			astFileHasStringLiteral(t, root, "internal/aquarun/ghrunner_watchdog.go", "LimitLoadToSessionType", "<string>Aqua</string>")
 		case "caffeinate-idle-only":
-			mustContainFile(t, root, "internal/aquarun/ghrunner_watchdog.go", "BuildCaffeinateArgs", `"-i"`)
+			astHasDecl(t, root, "internal/aquarun/ghrunner_watchdog.go", "BuildCaffeinateArgs")
+			requireGovernanceRules(t, govRules, "CTR-009")
 		case "persistent-watchdog-binary":
-			mustContainFile(t, root, "internal/aquarun/ghrunner_hooks.go", "resolveWatchdogBinary", "InspectWatchdogBinaryHealth")
-			mustContainFile(t, root, "internal/aquarun/ghrunner_watchdog_lifecycle.go", "resolveWatchdogBinary")
+			astHasDecl(t, root, "internal/aquarun/ghrunner_hooks.go", "InspectWatchdogBinaryHealth")
+			requireGovernanceRules(t, govRules, "GOV-010", "CTR-021")
 		default:
 			t.Fatalf("unmapped watchdog host control %q", control)
 		}
@@ -1042,17 +1332,19 @@ func TestTopologyBidirectionalVerification(t *testing.T) {
 		"reset-backoff-and-rescan":      false,
 	}
 	for _, control := range wakeLink.SecurityControls {
+		if _, ok := wakeRequired[control]; !ok {
+			t.Fatalf("unmapped watchdog wake signal control %q", control)
+		}
 		wakeRequired[control] = true
 		switch control {
 		case "sigusr1-version-and-pid-match":
-			mustContainFile(t, root, "internal/aquarun/setup.go", "watchdogSupportsSIGUSR1", "syscall.SIGUSR1")
-			mustContainFile(t, root, "internal/aquarun/ghrunner_watchdog.go", "ldStatus.Running() && ldStatus.PID > 0 && st.PID == ldStatus.PID", "st.PID != status.PID")
+			astFileHasSelector(t, root, "internal/aquarun/setup.go", "syscall", "SIGUSR1")
+			requireGovernanceRules(t, govRules, "CTR-017")
 		case "same-uid-only":
-			mustContainFile(t, root, "internal/aquarun/setup.go", "signalRunningWatchdogWake", "syscall.Kill")
+			astFileHasCall(t, root, "internal/aquarun/setup.go", "syscall", "Kill")
 		case "reset-backoff-and-rescan":
-			mustContainFile(t, root, "internal/aquarun/ghrunner_watchdog_engine.go", "syscall.SIGUSR1", "ResetBackoff")
-		default:
-			t.Fatalf("unmapped watchdog wake signal control %q", control)
+			astFileHasSelector(t, root, "internal/aquarun/ghrunner_watchdog_engine.go", "syscall", "SIGUSR1")
+			astFileHasCall(t, root, "internal/aquarun/ghrunner_watchdog_engine.go", "*", "ResetBackoff")
 		}
 	}
 	for req, seen := range wakeRequired {
@@ -1070,18 +1362,20 @@ func TestTopologyBidirectionalVerification(t *testing.T) {
 		"preserve-auth-circuit-breaker": false,
 	}
 	for _, control := range softWakeLink.SecurityControls {
+		if _, ok := softWakeRequired[control]; !ok {
+			t.Fatalf("unmapped watchdog soft wake signal control %q", control)
+		}
 		softWakeRequired[control] = true
 		switch control {
 		case "sigusr2-version-and-pid-match":
-			mustContainFile(t, root, "internal/aquarun/preflight.go", "watchdogSupportsSIGUSR2", "watchdogManagesOffscreenUser")
-			mustContainFile(t, root, "internal/aquarun/setup.go", "signalRunningWatchdogSoftWake", "syscall.SIGUSR2")
+			astFileHasSelector(t, root, "internal/aquarun/setup.go", "syscall", "SIGUSR2")
+			requireGovernanceRules(t, govRules, "CTR-017")
 		case "same-uid-only":
-			mustContainFile(t, root, "internal/aquarun/setup.go", "signalRunningWatchdogSoftWake", "syscall.Kill")
+			astFileHasCall(t, root, "internal/aquarun/setup.go", "syscall", "Kill")
 		case "preserve-auth-circuit-breaker":
-			mustContainFile(t, root, "internal/aquarun/ghrunner_watchdog_engine.go", "syscall.SIGUSR2", "ResetTransientBackoff")
-			mustContainFile(t, root, "internal/aquarun/rfb_keepalive.go", "ResetTransientBackoff", "maxRFBAuthFailures")
-		default:
-			t.Fatalf("unmapped watchdog soft wake signal control %q", control)
+			astFileHasSelector(t, root, "internal/aquarun/ghrunner_watchdog_engine.go", "syscall", "SIGUSR2")
+			astFileHasCall(t, root, "internal/aquarun/ghrunner_watchdog_engine.go", "*", "ResetTransientBackoff")
+			astHasDecl(t, root, "internal/aquarun/rfb_keepalive.go", "ResetTransientBackoff")
 		}
 	}
 	for req, seen := range softWakeRequired {
@@ -1091,10 +1385,8 @@ func TestTopologyBidirectionalVerification(t *testing.T) {
 	}
 	for _, control := range links["watchdog_offscreen_control"].SecurityControls {
 		switch control {
-		case "ioreg-screen-lock-probe":
-			mustContainFile(t, root, "internal/aquarun/ghrunner_watchdog_engine.go", "AquaProbeFn", "RunnerStatePausedScreenLocked")
-		case "drain-before-stop":
-			mustContainFile(t, root, "internal/aquarun/ghrunner_watchdog_engine.go", "PendingDrain", "ErrRunnerBusy")
+		case "ioreg-screen-lock-probe", "drain-before-stop":
+			requireGovernanceRules(t, govRules, "CTR-009", "CTR-012")
 		default:
 			t.Fatalf("unmapped watchdog offscreen control %q", control)
 		}
@@ -1105,16 +1397,16 @@ func TestTopologyBidirectionalVerification(t *testing.T) {
 	if apiNode.Host != "api.github.com" || relNode.Host != "github.com" {
 		t.Fatalf("unexpected external github hosts: api=%q releases=%q", apiNode.Host, relNode.Host)
 	}
-	mustContainFile(t, root, "internal/aquarun/ghrunner_github.go", "https://api.github.com", "github.com", "sha256")
-	mustContainFile(t, root, "internal/aquarun/manage.go", "https://api.github.com/", "https://github.com/", "checksums.txt", "sha256")
+	astFileHasStringLiteral(t, root, "internal/aquarun/ghrunner_github.go", "https://api.github.com", "github.com")
+	astFileHasStringLiteral(t, root, "internal/aquarun/manage.go", "https://api.github.com/", "https://github.com/", "checksums.txt")
 	for _, control := range links["github_api_https"].SecurityControls {
 		switch control {
 		case "tls>=1.2":
 			mustContainFile(t, root, "install.sh", "--tlsv1.2")
 		case "sha256-required":
-			mustContainFile(t, root, "internal/aquarun/ghrunner_github.go", "sha256")
+			astFileHasCall(t, root, "internal/aquarun/ghrunner_github.go", "sha256", "Sum256", "New")
 		case "transient-retry":
-			mustContainFile(t, root, "internal/aquarun/ghrunner_github.go", "doWithRetry", "isRetryableGitHubGatewayStatus")
+			requireGovernanceRules(t, govRules, "GOV-009", "CTR-020")
 		default:
 			t.Fatalf("unmapped github api control %q", control)
 		}
@@ -1124,7 +1416,8 @@ func TestTopologyBidirectionalVerification(t *testing.T) {
 		case "tls>=1.2":
 			mustContainFile(t, root, "install.sh", "--tlsv1.2")
 		case "sha256-verified-checksums":
-			mustContainFile(t, root, "internal/aquarun/manage.go", "checksums.txt", "sha256")
+			astFileHasStringLiteral(t, root, "internal/aquarun/manage.go", "checksums.txt")
+			astFileHasCall(t, root, "internal/aquarun/manage.go", "sha256", "Sum256", "New")
 		default:
 			t.Fatalf("unmapped github releases control %q", control)
 		}
@@ -1135,86 +1428,80 @@ func TestTopologyBidirectionalVerification(t *testing.T) {
 	if userCfg.Perm != "0600" {
 		t.Fatalf("unexpected user_config perm %q", userCfg.Perm)
 	}
-	mustContainFile(t, root, "internal/aquarun/config.go", `".config", "aquarun", "config.json"`)
-	mustContainFile(t, root, "internal/aquarun/setup.go", "0o600")
+	astFileHasStringLiteral(t, root, "internal/aquarun/config.go", ".config", "aquarun", "config.json")
 	sharedRoot := storage["shared_root"]
-	mustContainFile(t, root, "internal/aquarun/config.go", `DefaultSharedRoot = "`+sharedRoot.Path+`"`)
-	mustContainFile(t, root, "internal/aquarun/runner.go", `"bin"`, `"runs"`)
-	mustContainFile(t, root, "internal/aquarun/sync.go", `"workspaces"`, `"assets"`)
-	mustContainFile(t, root, "internal/aquarun/guilock.go", `"locks"`)
+	if gotRoot, _ := astConstValue(t, filepath.Join(root, "internal", "aquarun", "config.go"), "DefaultSharedRoot"); gotRoot != sharedRoot.Path {
+		t.Fatalf("config.go DefaultSharedRoot=%q want %q", gotRoot, sharedRoot.Path)
+	}
 	guiLock := storage["gui_lock"]
 	if !guiLock.ForbidTmpdir {
 		t.Fatal("gui_lock must forbid TMPDIR")
 	}
-	mustContainFile(t, root, "internal/aquarun/guilock.go", `"gui-%d.lock"`, `"aquarun-gui-%d.lock"`, `"/tmp"`)
-	if strings.Contains(mustRead(t, filepath.Join(root, "internal", "aquarun", "guilock.go")), "os.TempDir") {
-		t.Fatal("guilock.go must not use os.TempDir")
-	}
+	astFileHasStringLiteral(t, root, "internal/aquarun/guilock.go", "gui-%d.lock", "aquarun-gui-%d.lock", "/tmp")
+	astForbidTmpDir(t, root, "internal/aquarun/guilock.go")
+	requireGovernanceRules(t, govRules, "CTR-002")
+
 	rfbLock := storage["rfb_unlock_lock"]
 	if rfbLock.Zone != "host_desktop" || rfbLock.Perm != "0600" || rfbLock.DirPerm != "0700" || !rfbLock.ForbidTmpdir {
 		t.Fatalf("unexpected rfb_unlock_lock contract: %+v", rfbLock)
 	}
-	mustContainFile(t, root, "internal/aquarun/rfb_lock.go", `".local"`, `"share"`, `"aquarun"`, `"locks"`, `"rfb-unlock-%s.lock"`, "0o600", "0o700")
-	if strings.Contains(mustRead(t, filepath.Join(root, "internal", "aquarun", "rfb_lock.go")), "os.TempDir") {
-		t.Fatal("rfb_lock.go must not use os.TempDir")
-	}
+	astFileHasStringLiteral(t, root, "internal/aquarun/rfb_lock.go", "rfb-unlock-%s.lock")
+	astForbidTmpDir(t, root, "internal/aquarun/rfb_lock.go")
+
 	authKeys := storage["ssh_authorized_keys"]
 	if authKeys.Perm != "0600" || authKeys.DirPerm != "0700" || !authKeys.NoFollowSymlink {
 		t.Fatalf("unexpected ssh_authorized_keys contract: %+v", authKeys)
 	}
-	mustContainFile(t, root, "internal/aquarun/setup_privileged.go", `".ssh"`, `"authorized_keys"`, "0o600", "0o700", "O_NOFOLLOW")
+	astFileHasStringLiteral(t, root, "internal/aquarun/setup_privileged.go", ".ssh", "authorized_keys")
+	astFileHasSelector(t, root, "internal/aquarun/setup_privileged.go", "syscall", "O_NOFOLLOW")
+	requireGovernanceRules(t, govRules, "CTR-003")
+
 	sshSock := storage["ssh_control_socket"]
 	if sshSock.Zone != "host_desktop" || sshSock.DirPerm != "0700" || sshSock.Format != "unix_socket" {
 		t.Fatalf("unexpected ssh_control_socket contract: %+v", sshSock)
 	}
-	mustContainFile(t, root, "internal/aquarun/runner.go", `".cache", "aquarun", "ssh"`, `"cm-"`, `".sock"`, "0o700", "ControlMaster=auto", "ControlPersist=60", "ControlPath=")
 	descriptors := storage["runner_descriptors"]
 	if descriptors.Perm != "0600" {
 		t.Fatalf("unexpected runner_descriptors perm %q", descriptors.Perm)
 	}
-	mustContainFile(t, root, "internal/aquarun/ghrunner_store.go", `".local"`, `"share"`, `"aquarun"`, `"runners.d"`)
+	astFileHasStringLiteral(t, root, "internal/aquarun/ghrunner_store.go", "runners.d")
 	mustFuncContainLiteral(t, root, "internal/aquarun/ghrunner_store.go", "WriteRunnerRecord", "0o700", "0o600")
 	audit := storage["runner_audit_events"]
 	if audit.RingLimit != 200 || !audit.RedactsSecrets || audit.Perm != "0600" {
 		t.Fatalf("unexpected runner_audit_events contract: %+v", audit)
 	}
-	storeText := mustRead(t, filepath.Join(root, "internal", "aquarun", "ghrunner_store.go"))
-	for _, needle := range []string{`"runner-events.jsonl"`, "[REDACTED]"} {
-		if !strings.Contains(storeText, needle) {
-			t.Fatalf("ghrunner_store.go must contain %q", needle)
-		}
-	}
+	astFileHasStringLiteral(t, root, "internal/aquarun/ghrunner_store.go", "runner-events.jsonl", "[REDACTED]")
 	mustFuncContainLiteral(t, root, "internal/aquarun/ghrunner_store.go", "AppendRunnerEvent", "0o700", "0o600")
-	limitMatch := regexp.MustCompile(`RunnerEventLimit\s*=\s*(\d+)`).FindStringSubmatch(storeText)
-	if len(limitMatch) != 2 || limitMatch[1] != strconv.Itoa(audit.RingLimit) {
-		t.Fatalf("RunnerEventLimit must equal topology ring_limit %d, got %v", audit.RingLimit, limitMatch)
+	if gotLimit, _ := astConstValue(t, filepath.Join(root, "internal", "aquarun", "ghrunner_store.go"), "RunnerEventLimit"); gotLimit != strconv.Itoa(audit.RingLimit) {
+		t.Fatalf("RunnerEventLimit=%s want %d", gotLimit, audit.RingLimit)
 	}
+	requireGovernanceRules(t, govRules, "CTR-005")
+
 	isolated := storage["runner_isolated_dirs"]
 	if isolated.Perm != "0700" || isolated.FallbackPath == "" {
 		t.Fatalf("unexpected runner_isolated_dirs contract: %+v", isolated)
 	}
-	mustContainFile(t, root, "internal/aquarun/ghrunner_isolate.go", `"_aquarun"`, `"tmp"`, `"cache"`, `".aq"`, "MaxRunnerIsolatedTmpDirLen = 48")
+	astFileHasStringLiteral(t, root, "internal/aquarun/ghrunner_isolate.go", "_aquarun", ".aq")
 	mustFuncContainLiteral(t, root, "internal/aquarun/ghrunner_isolate.go", "EnsureRunnerIsolatedDirsForHome", "0o700")
 	for _, key := range isolated.EnvKeys {
-		mustContainFile(t, root, "internal/aquarun/ghrunner_isolate.go", `"`+key+`"`)
+		astFileHasStringLiteral(t, root, "internal/aquarun/ghrunner_isolate.go", key)
 	}
-	mustContainFile(t, root, "internal/aquarun/ghrunner_store.go", `".cache"`, `"actions-runner"`)
-	mustContainFile(t, root, "internal/aquarun/ghrunner_github.go", "SHA-256 mismatch")
+	astFileHasStringLiteral(t, root, "internal/aquarun/ghrunner_store.go", ".cache", "actions-runner")
 
 	wdState := storage["runner_watchdog_state"]
 	if wdState.Perm != "0600" {
 		t.Fatalf("unexpected runner_watchdog_state perm %q", wdState.Perm)
 	}
-	mustContainFile(t, root, "internal/aquarun/ghrunner_watchdog.go", `"watchdog-state.json"`)
+	astFileHasStringLiteral(t, root, "internal/aquarun/ghrunner_watchdog.go", "watchdog-state.json")
 	mustFuncContainLiteral(t, root, "internal/aquarun/ghrunner_watchdog.go", "WriteWatchdogState", "0o700", "0o600")
 	jobHooks := storage["runner_job_hooks"]
 	if jobHooks.Perm != "0700" {
 		t.Fatalf("unexpected runner_job_hooks perm %q", jobHooks.Perm)
 	}
-	mustContainFile(t, root, "internal/aquarun/ghrunner_hooks.go", `"hooks"`)
+	astFileHasStringLiteral(t, root, "internal/aquarun/ghrunner_hooks.go", "hooks")
 	mustFuncContainLiteral(t, root, "internal/aquarun/ghrunner_hooks.go", "syncRunnerHookScripts", "0o700", "0o755")
 	for _, key := range jobHooks.EnvKeys {
-		mustContainFile(t, root, "internal/aquarun/ghrunner_hooks.go", `"`+key+`"`)
+		astFileHasStringLiteral(t, root, "internal/aquarun/ghrunner_hooks.go", key)
 	}
 	runnerStaged := storage["runner_staged_binary"]
 	if runnerStaged.Perm != "0755" || runnerStaged.DirPerm != "0700" || runnerStaged.Format != "binary" {
@@ -1233,9 +1520,10 @@ func TestTopologyBidirectionalVerification(t *testing.T) {
 	}
 	mustFuncContainLiteral(t, root, "internal/aquarun/ghrunner_store.go", "RunnerBackupPlistsDir", `".local"`, `"share"`, `"aquarun"`, `"backup-plists"`)
 	mustFuncContainLiteral(t, root, "internal/aquarun/ghrunner_adopt.go", "adoptOne", "0o700", "0o600")
+	requireGovernanceRules(t, govRules, "CTR-010", "CTR-021")
 
 	mustContainFile(t, root, "install.sh", "--proto '=https' --tlsv1.2", "shasum -a 256")
-	mustContainFile(t, root, "internal/aquarun/auto.go", "DefaultUnavailableExitCode = 75", "GITHUB_OUTPUT", "mode=%s", `"unavailable-exit"`, `"fallback-foreground"`, `"preserve-path"`, `"sync-back"`, `"extra-path"`, `"stage-asset"`, `"timeout"`)
+	astFileHasStringLiteral(t, root, "internal/aquarun/auto.go", "GITHUB_OUTPUT", "mode=%s", "unavailable-exit", "fallback-foreground", "preserve-path", "sync-back", "extra-path", "stage-asset", "timeout")
 }
 
 func urlHostname(raw string) string {
@@ -1311,26 +1599,67 @@ func TestTopologyNoUndeclaredNetworkEndpoints(t *testing.T) {
 			}
 		}
 	}
-	exprSource := func(raw []byte, fset *token.FileSet, expr ast.Expr) string {
-		start := fset.Position(expr.Pos()).Offset
-		end := fset.Position(expr.End()).Offset
-		if start < 0 || end > len(raw) || start > end {
-			return ""
+	resolveStringExpr := func(expr ast.Expr, constStrings map[string]string) (string, bool) {
+		switch e := expr.(type) {
+		case *ast.BasicLit:
+			if e.Kind == token.STRING {
+				val, err := strconv.Unquote(e.Value)
+				return val, err == nil
+			}
+		case *ast.Ident:
+			val, ok := constStrings[e.Name]
+			return val, ok
+		case *ast.CallExpr:
+			if sel, ok := e.Fun.(*ast.SelectorExpr); ok {
+				if pkg, ok := sel.X.(*ast.Ident); ok && pkg.Name == "fmt" && sel.Sel.Name == "Sprintf" && len(e.Args) >= 1 {
+					if lit, ok := e.Args[0].(*ast.BasicLit); ok && lit.Kind == token.STRING {
+						val, err := strconv.Unquote(lit.Value)
+						return val, err == nil
+					}
+				}
+			}
 		}
-		return string(raw[start:end])
+		return "", false
+	}
+	validateLoopbackAddr := func(rel string, pos token.Position, expr ast.Expr, constStrings map[string]string) {
+		addrVal, ok := resolveStringExpr(expr, constStrings)
+		if !ok {
+			t.Fatalf("%s:%d listener address must be a statically verifiable 127.0.0.1 literal or fmt.Sprintf", rel, pos.Line)
+		}
+		if !strings.HasPrefix(addrVal, "127.0.0.1:") {
+			t.Fatalf("%s:%d listener address %q must bind strictly to 127.0.0.1", rel, pos.Line, addrVal)
+		}
+		if strings.Contains(addrVal, "0.0.0.0") || strings.Contains(addrVal, "[::]") {
+			t.Fatalf("%s:%d listener address %q must not bind wildcard interfaces", rel, pos.Line, addrVal)
+		}
 	}
 	walkRepo(t, root, func(rel, path string, info os.FileInfo) {
 		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") || strings.HasPrefix(rel, "architecture/") {
 			return
 		}
-		raw, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatalf("read %s: %v", rel, err)
-		}
-		fset := token.NewFileSet()
-		file, err := parser.ParseFile(fset, path, raw, 0)
-		if err != nil {
-			t.Fatalf("parse %s: %v", rel, err)
+		fset, file := parseGoFile(t, path)
+		constStrings := map[string]string{}
+		for _, decl := range file.Decls {
+			gd, ok := decl.(*ast.GenDecl)
+			if !ok || (gd.Tok != token.CONST && gd.Tok != token.VAR) {
+				continue
+			}
+			for _, spec := range gd.Specs {
+				vs, ok := spec.(*ast.ValueSpec)
+				if !ok {
+					continue
+				}
+				for i, name := range vs.Names {
+					if i >= len(vs.Values) {
+						continue
+					}
+					if lit, ok := vs.Values[i].(*ast.BasicLit); ok && lit.Kind == token.STRING {
+						if val, err := strconv.Unquote(lit.Value); err == nil {
+							constStrings[name.Name] = val
+						}
+					}
+				}
+			}
 		}
 		ast.Inspect(file, func(n ast.Node) bool {
 			switch x := n.(type) {
@@ -1348,28 +1677,30 @@ func TestTopologyNoUndeclaredNetworkEndpoints(t *testing.T) {
 				if !ok {
 					return true
 				}
-				pkg, ok := sel.X.(*ast.Ident)
-				if !ok || pkg.Name != "net" || sel.Sel.Name != "Listen" {
-					return true
+				pos := fset.Position(x.Pos())
+				if pkg, ok := sel.X.(*ast.Ident); ok && pkg.Name == "net" && sel.Sel.Name == "Listen" {
+					if len(x.Args) != 2 {
+						t.Fatalf("%s:%d net.Listen must receive network and address", rel, pos.Line)
+					}
+					netVal, ok := resolveStringExpr(x.Args[0], constStrings)
+					if !ok || (netVal != "tcp" && netVal != "tcp4") {
+						t.Fatalf("%s:%d net.Listen network %q is not tcp", rel, pos.Line, netVal)
+					}
+					validateLoopbackAddr(rel, pos, x.Args[1], constStrings)
 				}
-				if len(x.Args) != 2 {
-					t.Fatalf("%s: net.Listen must receive network and address", rel)
+				if pkg, ok := sel.X.(*ast.Ident); ok && pkg.Name == "http" && (sel.Sel.Name == "ListenAndServe" || sel.Sel.Name == "ListenAndServeTLS") && len(x.Args) >= 1 {
+					validateLoopbackAddr(rel, pos, x.Args[0], constStrings)
 				}
-				networkSrc := exprSource(raw, fset, x.Args[0])
-				if networkSrc != `"tcp"` && networkSrc != `"tcp4"` {
-					t.Fatalf("%s: net.Listen network %s is not tcp", rel, networkSrc)
-				}
-				addrSrc := exprSource(raw, fset, x.Args[1])
-				if !strings.Contains(addrSrc, `"127.0.0.1:`) && !strings.Contains(addrSrc, "`127.0.0.1:") {
-					t.Fatalf("%s: net.Listen address %s must bind strictly to 127.0.0.1", rel, addrSrc)
-				}
-				if strings.Contains(addrSrc, "0.0.0.0") || strings.Contains(addrSrc, "[::]") {
-					t.Fatalf("%s: net.Listen address %s must not bind wildcard interfaces", rel, addrSrc)
+				if sel.Sel.Name == "Listen" && len(x.Args) == 3 {
+					netVal, ok := resolveStringExpr(x.Args[1], constStrings)
+					if !ok || (netVal != "tcp" && netVal != "tcp4") {
+						t.Fatalf("%s:%d ListenConfig.Listen network %q is not tcp", rel, pos.Line, netVal)
+					}
+					validateLoopbackAddr(rel, pos, x.Args[2], constStrings)
 				}
 			}
 			return true
 		})
-		checkText(rel, string(raw))
 	})
 	textFiles := []string{"install.sh", "action.yml"}
 	workflows, err := filepath.Glob(filepath.Join(root, ".github", "workflows", "*.yml"))

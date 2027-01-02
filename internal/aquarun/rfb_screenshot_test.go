@@ -294,7 +294,7 @@ func contractCaptureHeadlessRFBScreenshotEndToEndEncrypted(t *testing.T) {
 	if c := color.RGBAModel.Convert(allImg.At(10, 1)).(color.RGBA); c != (color.RGBA{R: 0, G: 0, B: 0, A: 255}) {
 		t.Fatalf("expected opaque black dead corner in L-shaped all capture, got %+v", c)
 	}
-	if srv.gotClick.Load() || srv.gotReturn.Load() || srv.gotClearField.Load() {
+	if srv.gotAnyInputEvent.Load() || srv.gotClick.Load() || srv.gotReturn.Load() || srv.gotClearField.Load() {
 		t.Fatal("RFB screenshot must never inject mouse clicks or keystrokes")
 	}
 }

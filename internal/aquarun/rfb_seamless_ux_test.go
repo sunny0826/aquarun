@@ -40,6 +40,7 @@ type mockRFBServer struct {
 	shiftDown        atomic.Bool
 	shiftDownSeen    atomic.Bool
 	shiftUpSeen      atomic.Bool
+	gotAnyInputEvent atomic.Bool
 	dialCount        atomic.Int32
 	mu               sync.Mutex
 	clickX           uint16
@@ -376,6 +377,8 @@ func (s *mockRFBServer) handleConn(conn net.Conn) error {
 			continue
 		}
 		switch body[0] {
+		case 0x04, 0x05:
+			s.gotAnyInputEvent.Store(true)
 		case 0x09:
 			if len(body) >= 8 {
 				interval := binary.BigEndian.Uint32(body[4:8])
@@ -384,6 +387,7 @@ func (s *mockRFBServer) handleConn(conn net.Conn) error {
 				}
 			}
 		case 0x10:
+			s.gotAnyInputEvent.Store(true)
 			if len(body) != 18 {
 				return errors.New("invalid 0x10 message length")
 			}
