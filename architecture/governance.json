@@ -108,6 +108,11 @@
       "enforced_by": "TestGovernanceInternalSkillsBoundary"
     },
     {
+      "id": "GOV-012",
+      "name": "rfb_preauth_no_credentials_and_single_dh_handshake",
+      "enforced_by": "TestGovernanceRFBPreAuthNoCredentials"
+    },
+    {
       "id": "ARCH-001",
       "name": "topology_bidirectional_verification",
       "enforced_by": "TestTopologyBidirectionalVerification"

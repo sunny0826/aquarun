@@ -369,88 +369,22 @@ func dialHeadlessRFBBase(ctx context.Context, opts RFBClientOptions) (*RFBClient
 	if opts.Password == "" {
 		return nil, errors.New("RFB password must not be empty")
 	}
-	dialTimeout := opts.DialTimeout
-	if dialTimeout <= 0 {
-		dialTimeout = defaultRFBDialTimeout
-	}
-	dialer := &net.Dialer{Timeout: dialTimeout, KeepAlive: 30 * time.Second}
-	conn, err := dialer.DialContext(ctx, "tcp", addr)
+	ch, _, err := dialAppleRFBDHChallenge(ctx, addr, opts.DialTimeout, defaultRFBHandshakeTimeout)
 	if err != nil {
-		return nil, fmt.Errorf("dial loopback RFB %s: %w", addr, err)
+		return nil, err
 	}
-	_ = conn.SetDeadline(time.Now().Add(defaultRFBHandshakeTimeout))
-	stopCancel := context.AfterFunc(ctx, func() {
-		_ = conn.SetDeadline(time.Now())
-	})
+	conn := ch.conn
+	stopCancel := ch.stopCancel
 	fail := func(err error) (*RFBClient, error) {
-		stopCancel()
-		_ = conn.Close()
+		ch.close()
 		return nil, err
 	}
 
-	var banner [12]byte
-	if _, err := io.ReadFull(conn, banner[:]); err != nil {
-		return fail(fmt.Errorf("read RFB banner: %w", err))
-	}
-	if !strings.HasPrefix(string(banner[:]), "RFB ") {
-		return fail(fmt.Errorf("unexpected RFB banner %q", string(banner[:])))
-	}
-	if _, err := conn.Write([]byte("RFB 003.889\n")); err != nil {
-		return fail(fmt.Errorf("write RFB version: %w", err))
-	}
-
-	var countBuf [1]byte
-	if _, err := io.ReadFull(conn, countBuf[:]); err != nil {
-		return fail(fmt.Errorf("read RFB security count: %w", err))
-	}
-	if countBuf[0] == 0 {
-		return fail(errors.New("RFB server refused connection"))
-	}
-	secTypes := make([]byte, countBuf[0])
-	if _, err := io.ReadFull(conn, secTypes); err != nil {
-		return fail(fmt.Errorf("read RFB security types: %w", err))
-	}
-	hasType30 := false
-	for _, st := range secTypes {
-		if st == rfbSecurityTypeAppleDH {
-			hasType30 = true
-			break
-		}
-	}
-	if !hasType30 {
-		return fail(fmt.Errorf("RFB security type 30 not offered (%v)", secTypes))
-	}
-	if _, err := conn.Write([]byte{rfbSecurityTypeAppleDH}); err != nil {
-		return fail(fmt.Errorf("select RFB security type 30: %w", err))
-	}
-
-	gen, err := rfbReadU16(conn)
-	if err != nil {
-		return fail(fmt.Errorf("read DH generator: %w", err))
-	}
-	keyLen, err := rfbReadU16(conn)
-	if err != nil {
-		return fail(fmt.Errorf("read DH key length: %w", err))
-	}
-	if keyLen < 64 || keyLen > 1024 {
-		return fail(fmt.Errorf("unsupported DH key length %d", keyLen))
-	}
-	primeBytes := make([]byte, keyLen)
-	if _, err := io.ReadFull(conn, primeBytes); err != nil {
-		return fail(fmt.Errorf("read DH prime: %w", err))
-	}
-	serverPubBytes := make([]byte, keyLen)
-	if _, err := io.ReadFull(conn, serverPubBytes); err != nil {
-		return fail(fmt.Errorf("read DH server public key: %w", err))
-	}
-
-	p := new(big.Int).SetBytes(primeBytes)
-	g := new(big.Int).SetUint64(uint64(gen))
-	sPub := new(big.Int).SetBytes(serverPubBytes)
+	p := ch.prime
+	g := new(big.Int).SetUint64(uint64(ch.result.DHGenerator))
+	sPub := ch.serverPub
+	keyLen := int(ch.result.DHKeyBytes)
 	maxPriv := new(big.Int).Sub(p, big.NewInt(3))
-	if maxPriv.Sign() <= 0 {
-		return fail(errors.New("invalid DH prime"))
-	}
 	priv, err := rand.Int(rand.Reader, maxPriv)
 	if err != nil {
 		return fail(fmt.Errorf("generate DH private key: %w", err))

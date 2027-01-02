@@ -1241,3 +1241,157 @@ func TestHeadlessReviewRegressions(t *testing.T) {
 		}
 	})
 }
+
+func TestHeadlessRFBRejectsInvalidBannerAndDHBeforeCredentials(t *testing.T) {
+	validPrime := new(big.Int).Lsh(big.NewInt(1), 511)
+	validPrime.Add(validPrime, big.NewInt(1))
+	validPrimeBytes := make([]byte, 64)
+	validPrime.FillBytes(validPrimeBytes)
+
+	primeMinusOne := new(big.Int).Sub(validPrime, big.NewInt(1))
+	primeMinusOneBytes := make([]byte, 64)
+	primeMinusOne.FillBytes(primeMinusOneBytes)
+
+	oneBytes := make([]byte, 64)
+	oneBytes[len(oneBytes)-1] = 1
+
+	sendType30DHHeader := func(c net.Conn, gen, keyLen uint16) bool {
+		if _, err := c.Write([]byte("RFB 003.889\n")); err != nil {
+			return false
+		}
+		var ver [12]byte
+		if _, err := io.ReadFull(c, ver[:]); err != nil {
+			return false
+		}
+		if _, err := c.Write([]byte{1, 30}); err != nil {
+			return false
+		}
+		var chosen [1]byte
+		if _, err := io.ReadFull(c, chosen[:]); err != nil {
+			return false
+		}
+		var hdr [4]byte
+		binary.BigEndian.PutUint16(hdr[0:2], gen)
+		binary.BigEndian.PutUint16(hdr[2:4], keyLen)
+		_, err := c.Write(hdr[:])
+		return err == nil
+	}
+
+	cases := []struct {
+		name      string
+		wantSub   string
+		handshake func(c net.Conn)
+	}{
+		{
+			name:    "non_apple_banner",
+			wantSub: "RFB 003.889",
+			handshake: func(c net.Conn) {
+				_, _ = c.Write([]byte("RFB 003.008\n"))
+			},
+		},
+		{
+			name:    "generator_lt_2",
+			wantSub: "generator",
+			handshake: func(c net.Conn) {
+				_ = sendType30DHHeader(c, 1, 64)
+			},
+		},
+		{
+			name:    "zero_prime",
+			wantSub: "prime",
+			handshake: func(c net.Conn) {
+				if sendType30DHHeader(c, 5, 64) {
+					_, _ = c.Write(make([]byte, 128))
+				}
+			},
+		},
+		{
+			name:    "server_pub_zero",
+			wantSub: "server public key",
+			handshake: func(c net.Conn) {
+				if sendType30DHHeader(c, 5, 64) {
+					_, _ = c.Write(validPrimeBytes)
+					_, _ = c.Write(make([]byte, 64))
+				}
+			},
+		},
+		{
+			name:    "server_pub_one",
+			wantSub: "server public key",
+			handshake: func(c net.Conn) {
+				if sendType30DHHeader(c, 5, 64) {
+					_, _ = c.Write(validPrimeBytes)
+					_, _ = c.Write(oneBytes)
+				}
+			},
+		},
+		{
+			name:    "server_pub_prime_minus_one",
+			wantSub: "server public key",
+			handshake: func(c net.Conn) {
+				if sendType30DHHeader(c, 5, 64) {
+					_, _ = c.Write(validPrimeBytes)
+					_, _ = c.Write(primeMinusOneBytes)
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var extraBytes atomic.Int32
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var wg sync.WaitGroup
+			t.Cleanup(func() {
+				_ = ln.Close()
+				wg.Wait()
+			})
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for {
+					conn, aErr := ln.Accept()
+					if aErr != nil {
+						return
+					}
+					wg.Add(1)
+					go func(c net.Conn) {
+						defer wg.Done()
+						defer c.Close()
+						_ = c.SetDeadline(time.Now().Add(2 * time.Second))
+						tc.handshake(c)
+						var trailing [1]byte
+						if n, _ := c.Read(trailing[:]); n > 0 {
+							extraBytes.Add(int32(n))
+						}
+					}(conn)
+				}
+			}()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			if _, err := DialHeadlessRFB(ctx, RFBClientOptions{
+				Addr:     ln.Addr().String(),
+				User:     "e2e",
+				Password: "TopSecretPassword!42",
+			}); err == nil || !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("DialHeadlessRFB expected %q error, got %v", tc.wantSub, err)
+			}
+			if _, err := CaptureHeadlessRFBScreenshot(ctx, RFBScreenshotOptions{
+				Addr:     ln.Addr().String(),
+				User:     "e2e",
+				Password: "TopSecretPassword!42",
+			}); err == nil || !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("CaptureHeadlessRFBScreenshot expected %q error, got %v", tc.wantSub, err)
+			}
+			_ = ln.Close()
+			wg.Wait()
+			if got := extraBytes.Load(); got != 0 {
+				t.Fatalf("client transmitted %d byte(s) after invalid DH/banner challenge", got)
+			}
+		})
+	}
+}

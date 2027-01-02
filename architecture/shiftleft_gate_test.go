@@ -247,3 +247,69 @@ func TestGovernanceRunnerHooksMustRouteThroughSafeSync(t *testing.T) {
 		t.Fatalf("runner hook or binary resolution bypasses ephemeral-safe sync:\n  %s", strings.Join(violations, "\n  "))
 	}
 }
+
+func TestGovernanceRFBPreAuthNoCredentials(t *testing.T) {
+	root := repoRoot(t)
+	canaryPath := filepath.Join(root, "internal", "aquarun", "rfb_canary.go")
+	canaryFset := token.NewFileSet()
+	canaryFile, err := parser.ParseFile(canaryFset, canaryPath, nil, 0)
+	if err != nil {
+		t.Fatalf("parse rfb_canary.go: %v", err)
+	}
+	forbiddenCanaryIdents := map[string]bool{
+		"rfbSealARDCredentials":         true,
+		"ReadOffscreenKeychainPassword": true,
+		"HasOffscreenKeychainPassword":  true,
+		"keychainReadFn":                true,
+		"keychainHasFn":                 true,
+		"DialHeadlessRFB":               true,
+		"RFBClient":                     true,
+		"RFBClientOptions":              true,
+		"sendEncryptedKey":              true,
+		"sendEncryptedPointer":          true,
+	}
+	var violations []string
+	ast.Inspect(canaryFile, func(n ast.Node) bool {
+		ident, ok := n.(*ast.Ident)
+		if !ok {
+			return true
+		}
+		if forbiddenCanaryIdents[ident.Name] {
+			pos := canaryFset.Position(ident.Pos())
+			violations = append(violations, "internal/aquarun/rfb_canary.go:"+pos.String()+" references forbidden credential or interactive symbol "+ident.Name)
+		}
+		return true
+	})
+
+	headlessPath := filepath.Join(root, "internal", "aquarun", "rfb_headless.go")
+	headlessFset := token.NewFileSet()
+	headlessFile, err := parser.ParseFile(headlessFset, headlessPath, nil, 0)
+	if err != nil {
+		t.Fatalf("parse rfb_headless.go: %v", err)
+	}
+	callsUnifiedPreAuth := false
+	ast.Inspect(headlessFile, func(n ast.Node) bool {
+		switch x := n.(type) {
+		case *ast.CallExpr:
+			if id, ok := x.Fun.(*ast.Ident); ok && id.Name == "dialAppleRFBDHChallenge" {
+				callsUnifiedPreAuth = true
+			}
+			if sel, ok := x.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "DialContext" {
+				pos := headlessFset.Position(x.Pos())
+				violations = append(violations, "internal/aquarun/rfb_headless.go:"+pos.String()+" dials RFB directly; route pre-auth DH handshake through dialAppleRFBDHChallenge in rfb_canary.go")
+			}
+		case *ast.SelectorExpr:
+			if pkg, ok := x.X.(*ast.Ident); ok && pkg.Name == "net" && x.Sel.Name == "Dialer" {
+				pos := headlessFset.Position(x.Pos())
+				violations = append(violations, "internal/aquarun/rfb_headless.go:"+pos.String()+" constructs net.Dialer directly; route pre-auth DH handshake through dialAppleRFBDHChallenge in rfb_canary.go")
+			}
+		}
+		return true
+	})
+	if !callsUnifiedPreAuth {
+		violations = append(violations, "internal/aquarun/rfb_headless.go must route its pre-auth DH handshake through dialAppleRFBDHChallenge")
+	}
+	if len(violations) > 0 {
+		t.Fatalf("RFB pre-auth handshake boundary violated:\n  %s", strings.Join(violations, "\n  "))
+	}
+}
