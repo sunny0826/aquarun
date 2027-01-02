@@ -66,50 +66,79 @@ func openSystemSettingsPane(paneURL string) {
 	}
 }
 
+type parsedInitArgs struct {
+	configPath     string
+	user           string
+	sshKey         string
+	sshPubKey      string
+	sharedRoot     string
+	skipXCUITest   bool
+	skipPower      bool
+	skipAgent      bool
+	noConnect      bool
+	nonInteractive bool
+	asJSON         bool
+	privileged     bool
+	preservePaths  []string
+}
+
+func (a parsedInitArgs) privilegedOptions() privilegedInitOptions {
+	return privilegedInitOptions{
+		User:         strings.TrimSpace(a.user),
+		SSHPubKey:    ExpandHome(a.sshPubKey),
+		SkipXCUITest: a.skipXCUITest,
+		SkipPower:    a.skipPower,
+	}
+}
+
+func parseInitArgs(argv []string, errOut io.Writer) (parsedInitArgs, int, bool) {
+	cfgPath := preScanConfigFlag(argv)
+	fs := flag.NewFlagSet("aquarun init", flag.ContinueOnError)
+	if errOut != nil {
+		fs.SetOutput(errOut)
+	}
+	var out parsedInitArgs
+	var preserveFlags stringList
+	fs.StringVar(&out.configPath, "config", cfgPath, "Config file path")
+	fs.StringVar(&out.user, "user", "", "Secondary macOS username (default from config/env or 'e2e')")
+	fs.StringVar(&out.sshKey, "ssh-key", "", "Dedicated loopback SSH key path")
+	fs.StringVar(&out.sshPubKey, "ssh-pubkey", "", "SSH public key path for --privileged")
+	fs.StringVar(&out.sharedRoot, "shared-root", "", "Shared APFS root directory")
+	fs.BoolVar(&out.skipXCUITest, "skip-xcuitest", false, "Skip DevToolsSecurity / automationmodetool prompts")
+	fs.BoolVar(&out.skipPower, "skip-power", false, "Skip AC power sleep configuration (pmset -c sleep 0) during --privileged")
+	fs.BoolVar(&out.skipAgent, "skip-agent", false, "Skip AI coding agent skill/rule installation")
+	fs.BoolVar(&out.noConnect, "no-connect", false, "Do not open Screen Sharing automatically at the end")
+	fs.BoolVar(&out.nonInteractive, "non-interactive", false, "Run all non-privileged setup automatically without prompts and print next actions")
+	fs.BoolVar(&out.asJSON, "json", false, "Output machine-readable JSON init report (implies --non-interactive)")
+	fs.BoolVar(&out.privileged, "privileged", false, "Apply privileged setup in one shot (run via sudo; uses explicit flags only)")
+	fs.Var(&preserveFlags, "preserve-path", "Relative path kept across syncs (repeatable)")
+	if err := fs.Parse(argv); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return out, 0, false
+		}
+		return out, 2, false
+	}
+	out.preservePaths = preserveFlags
+	return out, 0, true
+}
+
 func RunInit(argv []string) int {
 	if runtime.GOOS != "darwin" {
 		fmt.Fprintln(os.Stderr, "[aquarun] ERROR: aquarun init requires macOS")
 		return 2
 	}
 
-	cfgPath := preScanConfigFlag(argv)
-
-	fs := flag.NewFlagSet("aquarun init", flag.ContinueOnError)
-	fs.SetOutput(os.Stderr)
-	var (
-		flagConfig         = fs.String("config", cfgPath, "Config file path")
-		flagUser           = fs.String("user", "", "Secondary macOS username (default from config/env or 'e2e')")
-		flagSSHKey         = fs.String("ssh-key", "", "Dedicated loopback SSH key path")
-		flagSSHPubKey      = fs.String("ssh-pubkey", "", "SSH public key path for --privileged")
-		flagSharedRoot     = fs.String("shared-root", "", "Shared APFS root directory")
-		flagSkipXCUI       = fs.Bool("skip-xcuitest", false, "Skip DevToolsSecurity / automationmodetool prompts")
-		flagSkipPower      = fs.Bool("skip-power", false, "Skip AC power sleep configuration (pmset -c sleep 0) during --privileged")
-		flagSkipAgent      = fs.Bool("skip-agent", false, "Skip AI coding agent skill/rule installation")
-		flagNoConnect      = fs.Bool("no-connect", false, "Do not open Screen Sharing automatically at the end")
-		flagNonInteractive = fs.Bool("non-interactive", false, "Run all non-privileged setup automatically without prompts and print next actions")
-		flagJSON           = fs.Bool("json", false, "Output machine-readable JSON init report (implies --non-interactive)")
-		flagPrivileged     = fs.Bool("privileged", false, "Apply privileged setup in one shot (run via sudo; uses explicit flags only)")
-		preserveFlags      stringList
-	)
-	fs.Var(&preserveFlags, "preserve-path", "Relative path kept across syncs (repeatable)")
-	if err := fs.Parse(argv); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return 0
-		}
-		return 2
+	parsed, rc, ok := parseInitArgs(argv, os.Stderr)
+	if !ok {
+		return rc
 	}
 
-	if *flagPrivileged {
-		return RunPrivilegedInit(privilegedInitOptions{
-			User:         strings.TrimSpace(*flagUser),
-			SSHPubKey:    ExpandHome(*flagSSHPubKey),
-			SkipXCUITest: *flagSkipXCUI,
-			SkipPower:    *flagSkipPower,
-		})
+	if parsed.privileged {
+		return RunPrivilegedInit(parsed.privilegedOptions())
 	}
 
-	existing := LoadConfig(*flagConfig)
-	user := strings.TrimSpace(*flagUser)
+	existing := LoadConfig(parsed.configPath)
+	user := strings.TrimSpace(parsed.user)
 	if user == "" {
 		user = envOr("AQUARUN_USER", existing.User)
 	}
@@ -117,7 +146,7 @@ func RunInit(argv []string) int {
 		user = "e2e"
 	}
 	home, _ := os.UserHomeDir()
-	rawSSHKey := strings.TrimSpace(*flagSSHKey)
+	rawSSHKey := strings.TrimSpace(parsed.sshKey)
 	if rawSSHKey == "" {
 		rawSSHKey = envOr("AQUARUN_SSH_KEY", existing.SSHKey)
 	}
@@ -125,23 +154,23 @@ func RunInit(argv []string) int {
 	if sshKey == "" {
 		sshKey = filepath.Join(home, ".ssh", fmt.Sprintf("id_%s_local", user))
 	}
-	rawSharedRoot := strings.TrimSpace(*flagSharedRoot)
+	rawSharedRoot := strings.TrimSpace(parsed.sharedRoot)
 	if rawSharedRoot == "" {
 		rawSharedRoot = envOr("AQUARUN_SHARED_ROOT", existing.SharedRoot)
 	}
 	sharedRoot := ExpandHome(rawSharedRoot)
 
-	if *flagJSON || *flagNonInteractive || !isTerminal(os.Stdin) {
+	if parsed.asJSON || parsed.nonInteractive || !isTerminal(os.Stdin) {
 		return RunNonInteractiveInit(nonInteractiveInitOptions{
-			ConfigPath:    *flagConfig,
+			ConfigPath:    parsed.configPath,
 			Existing:      existing,
 			User:          user,
 			SSHKey:        sshKey,
 			SharedRoot:    sharedRoot,
-			PreservePaths: preserveFlags,
-			SkipXCUITest:  *flagSkipXCUI,
-			SkipAgent:     *flagSkipAgent,
-			AsJSON:        *flagJSON,
+			PreservePaths: parsed.preservePaths,
+			SkipXCUITest:  parsed.skipXCUITest,
+			SkipAgent:     parsed.skipAgent,
+			AsJSON:        parsed.asJSON,
 		})
 	}
 
@@ -210,14 +239,14 @@ func RunInit(argv []string) int {
 	cfg.User = user
 	cfg.SSHKey = sshKey
 	cfg.SharedRoot = sharedRoot
-	cfg.PreservePaths = cleanRelPaths(append(append([]string{}, existing.PreservePaths...), preserveFlags...))
-	if err := SaveConfig(*flagConfig, cfg); err != nil {
-		fmt.Fprintf(os.Stderr, "[aquarun] ERROR: write config %s: %v\n", *flagConfig, err)
+	cfg.PreservePaths = cleanRelPaths(append(append([]string{}, existing.PreservePaths...), parsed.preservePaths...))
+	if err := SaveConfig(parsed.configPath, cfg); err != nil {
+		fmt.Fprintf(os.Stderr, "[aquarun] ERROR: write config %s: %v\n", parsed.configPath, err)
 		return 1
 	}
-	fmt.Printf("[4/6] Saved config (0600): %s\n", *flagConfig)
+	fmt.Printf("[4/6] Saved config (0600): %s\n", parsed.configPath)
 
-	if !*flagSkipXCUI {
+	if !parsed.skipXCUITest {
 		needDev := !isDevToolsSecurityEnabled()
 		needAuto := !isAutomationModeEnabled()
 		xcodeState := inspectXcodeFirstLaunch()
@@ -251,7 +280,7 @@ func RunInit(argv []string) int {
 		fmt.Println("[5/6] Skipped XCUITest switches (--skip-xcuitest)")
 	}
 
-	if !*flagSkipAgent {
+	if !parsed.skipAgent {
 		if actions, aErr := InstallAgentIntegrations(home, false, false); aErr == nil {
 			installedAny := false
 			for _, a := range actions {
@@ -274,7 +303,7 @@ func RunInit(argv []string) int {
 
 	raw, ioregErr := readIoregConsoleXML()
 	if ioregErr != nil || ParseConsoleSession(raw, uid, user, CurrentUsername()) != nil {
-		if *flagNoConnect {
+		if parsed.noConnect {
 			fmt.Println("\nNext step: run 'aquarun connect' to open the secondary virtual desktop.")
 			return 0
 		}
