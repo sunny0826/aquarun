@@ -1170,11 +1170,16 @@ func (m *RunnerManager) DoctorFix() (RunnerDoctorReport, error) {
 		}
 		switch {
 		case wdBinBad:
-			wdOpts := watchdogOptionsFromExisting(wdHost, wdHome, ws, hasOffscreenAqua, true)
-			if rec, err := fixMgr.WatchdogStart(wdOpts); err == nil && rec.OK {
+			if repaired, err := fixMgr.repairWatchdogPlistBinary(wdHost, wdHome, ws, true); err == nil && repaired {
 				fixed = append(fixed, fmt.Sprintf("Repaired %s plist binary", WatchdogLabel))
 			}
 		case !ws.Running:
+			if ws.Installed && hasWDHost && wdHost != nil && wdHome != "" {
+				if repaired, err := fixMgr.repairWatchdogPlistBinary(wdHost, wdHome, ws, true); err == nil && repaired {
+					fixed = append(fixed, fmt.Sprintf("Started %s", WatchdogLabel))
+					break
+				}
+			}
 			wdOpts := watchdogOptionsFromExisting(wdHost, wdHome, ws, hasOffscreenAqua, true)
 			if rec, err := fixMgr.WatchdogStart(wdOpts); err == nil && rec.OK {
 				fixed = append(fixed, fmt.Sprintf("Started %s", WatchdogLabel))

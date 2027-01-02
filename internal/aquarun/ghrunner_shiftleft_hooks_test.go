@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -666,6 +667,53 @@ func TestShiftLeftRunnerHookBinaryIntegrity(t *testing.T) {
 		}
 		if !bytes.Equal(host.files[startPath], oldStart) || !bytes.Equal(host.files[completePath], oldComplete) {
 			t.Fatalf("failed second hook write must roll back first hook script:\nstart=%q\ncomplete=%q", string(host.files[startPath]), string(host.files[completePath]))
+		}
+	})
+
+	t.Run("watchdog_binary_repair_preserves_custom_target_args", func(t *testing.T) {
+		tmpBin := createEphemeralVerifyBinary(t, "aquarun-verify-r2")
+		home := "/Users/xd"
+		host := newFakeHost(RunnerModeHost, "xd", 501, home)
+		mgr, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeHost: host}, nil)
+		mgr.WatchdogHost = host
+		mgr.ConfigPath = filepath.Join(t.TempDir(), "secondary.json")
+		mgr.FlagUser = "worker2"
+		mgr.SSHKey = filepath.Join(t.TempDir(), "fixture-key")
+		mgr.AquarunBin = tmpBin
+		mgr.Sleep = func(time.Duration) {}
+
+		keepTrue := true
+		rec, err := mgr.WatchdogStart(WatchdogOptions{
+			IntervalSec: 77,
+			KeepAwake:   &keepTrue,
+			NotifyCmd:   "notify-local",
+		})
+		if err != nil || !rec.OK {
+			t.Fatalf("initial WatchdogStart failed: err=%v rec=%+v", err, rec)
+		}
+		readArgs := func() []any {
+			parsed, err := parsePlistXML(host.files[WatchdogPlistPath(home)])
+			if err != nil {
+				t.Fatalf("parse watchdog plist: %v", err)
+			}
+			return parsed.(map[string]any)["ProgramArguments"].([]any)
+		}
+		before := readArgs()
+		if before[0] != WatchdogStagedBinaryPath(home) {
+			t.Fatalf("expected staged binary in initial plist, got %v", before)
+		}
+
+		repairMgr, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeHost: host}, nil)
+		repairMgr.WatchdogHost = host
+		repairMgr.AquarunBin = "/usr/local/bin/aquarun"
+		repairMgr.Sleep = func(time.Duration) {}
+		repaired, err := repairMgr.repairWatchdogPlistBinary(host, home, repairMgr.InspectWatchdogStatus(), false)
+		if err != nil || !repaired {
+			t.Fatalf("repairWatchdogPlistBinary failed: repaired=%t err=%v", repaired, err)
+		}
+		after := readArgs()
+		if after[0] != "/usr/local/bin/aquarun" || !reflect.DeepEqual(before[1:], after[1:]) {
+			t.Fatalf("watchdog repair altered target args:\nbefore=%v\nafter=%v", before, after)
 		}
 	})
 }

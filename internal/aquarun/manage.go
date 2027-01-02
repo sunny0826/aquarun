@@ -315,8 +315,7 @@ func defaultUpgradeRefreshRunnerHooks(exe string, out io.Writer) {
 				}
 				if needsRepair {
 					ws := mgr.InspectWatchdogStatus()
-					wdOpts := watchdogOptionsFromExisting(wdHost, wdHome, ws, true, true)
-					if rec, err := mgr.WatchdogStart(wdOpts); err == nil && rec.OK {
+					if repaired, err := mgr.repairWatchdogPlistBinary(wdHost, wdHome, ws, false); err == nil && repaired {
 						fmt.Fprintf(out, "[aquarun] Refreshed %s plist binary to %s\n", WatchdogLabel, exe)
 					}
 				}
