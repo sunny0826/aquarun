@@ -716,4 +716,76 @@ func TestShiftLeftRunnerHookBinaryIntegrity(t *testing.T) {
 			t.Fatalf("watchdog repair altered target args:\nbefore=%v\nafter=%v", before, after)
 		}
 	})
+
+	t.Run("resolve_configured_hook_paths_reads_plist_completed_hook_independently", func(t *testing.T) {
+		home := "/Users/xd"
+		host := newFakeHost(RunnerModeHost, "xd", 501, home)
+		dir := RunnerInstallDir(home, "custom-complete")
+		rec := RunnerRecord{ID: "custom-complete", Dir: dir, Mode: RunnerModeHost, User: "xd"}
+		customStart := filepath.Join(dir, "custom-start.sh")
+		customComplete := filepath.Join(dir, "custom-complete.sh")
+		host.files[customStart] = RenderRunnerStartHookScript("/usr/local/bin/aquarun", rec.ID, dir, RunnerSessionAqua, 30)
+		host.perms[customStart] = 0o755
+		host.files["/usr/local/bin/aquarun"] = []byte("#!/bin/sh\n")
+		host.perms["/usr/local/bin/aquarun"] = 0o755
+		plist := BuildRunnerLaunchAgentPlist(RunnerPlistSpec{
+			ID:          rec.ID,
+			RunnerDir:   dir,
+			HomeDir:     home,
+			SessionType: RunnerSessionAqua,
+			Env: map[string]string{
+				EnvHookJobStarted:   customStart,
+				EnvHookJobCompleted: customComplete,
+			},
+			SkipAmbientPassthrough: true,
+		})
+		host.files[RunnerPlistPath(home, rec.ID)] = plist
+
+		gotStart, gotComplete, configured := resolveConfiguredHookPaths(host, home, rec)
+		if !configured || gotStart != customStart || gotComplete != customComplete {
+			t.Fatalf("resolveConfiguredHookPaths must resolve both plist hook paths: configured=%t start=%q complete=%q", configured, gotStart, gotComplete)
+		}
+		issues := InspectRunnerHookIssues(host, home, rec)
+		foundMissingComplete := false
+		for _, item := range issues {
+			if item.Script == "job-completed.sh" && strings.Contains(item.Reason, customComplete) {
+				foundMissingComplete = true
+			}
+		}
+		if !foundMissingComplete {
+			t.Fatalf("expected missing issue for custom plist job-completed.sh %q, got %+v", customComplete, issues)
+		}
+	})
+
+	t.Run("watchdog_repair_unparseable_plist_respects_start_if_stopped", func(t *testing.T) {
+		home := "/Users/xd"
+		host := newFakeHost(RunnerModeHost, "xd", 501, home)
+		plistPath := WatchdogPlistPath(home)
+		host.files[plistPath] = []byte("not-valid-plist")
+		mgr, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeHost: host}, nil)
+		mgr.WatchdogHost = host
+		mgr.AquarunBin = "/usr/local/bin/aquarun"
+		mgr.Sleep = func(time.Duration) {}
+
+		repaired, err := mgr.repairWatchdogPlistBinary(host, home, mgr.InspectWatchdogStatus(), false)
+		if err != nil || !repaired {
+			t.Fatalf("expected unparseable plist repair to succeed: repaired=%t err=%v", repaired, err)
+		}
+		if len(host.bootstrapped) != 0 {
+			t.Fatalf("startIfStopped=false must not bootstrap stopped watchdog: %v", host.bootstrapped)
+		}
+		if !host.hasDir(filepath.Dir(WatchdogLogPath(home))) {
+			t.Fatalf("watchdog repair must ensure log directory %s", filepath.Dir(WatchdogLogPath(home)))
+		}
+		events, _ := ReadRunnerEvents(mgr.EventsPath, 0)
+		foundRepairEvent := false
+		for _, ev := range events {
+			if ev.Action == "watchdog_repair" {
+				foundRepairEvent = true
+			}
+		}
+		if !foundRepairEvent {
+			t.Fatalf("watchdog repair must emit audit event, got %+v", events)
+		}
+	})
 }

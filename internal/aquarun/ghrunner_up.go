@@ -204,10 +204,10 @@ func (m *RunnerManager) Up(opts UpOptions) (RunnerReceipt, error) {
 	if opts.MinFreeDiskGB < 0 {
 		return failRunnerReceipt(rec, fmt.Errorf("invalid --min-free-disk-gb %d (expected >= 0)", opts.MinFreeDiskGB), 2)
 	}
-	if err := validateUpEnvMutation(opts.Env, opts.UnsetEnv); err != nil {
+	if err := validateRunnerEnvMutation(opts.Env, opts.UnsetEnv); err != nil {
 		return failRunnerReceipt(rec, err, 2)
 	}
-	if err := validateUpExtraPathMutation(opts.ExtraPaths, opts.UnsetExtraPaths); err != nil {
+	if err := validateRunnerExtraPathMutation(opts.ExtraPaths, opts.UnsetExtraPaths); err != nil {
 		return failRunnerReceipt(rec, err, 2)
 	}
 	explicitID := strings.TrimSpace(opts.ID)
@@ -408,7 +408,7 @@ func (m *RunnerManager) upLegacyRunner(rec RunnerReceipt, target GitHubTarget, o
 	}
 	sub, err := m.Adopt(AdoptOptions{
 		Dir: item.Dir, ID: opts.ID, SessionType: opts.SessionType, QoS: opts.QoS, Mode: item.Mode, User: item.User,
-		ExtraPaths: opts.ExtraPaths, Env: opts.Env, UnsetEnv: opts.UnsetEnv, NoIsolateDirs: opts.NoIsolateDirs,
+		ExtraPaths: opts.ExtraPaths, UnsetExtraPaths: opts.UnsetExtraPaths, Env: opts.Env, UnsetEnv: opts.UnsetEnv, NoIsolateDirs: opts.NoIsolateDirs,
 		NoJobHooks: opts.NoJobHooks, MinFreeDiskGB: opts.MinFreeDiskGB, DryRun: opts.DryRun,
 	})
 	mergeUpReceipt(&rec, sub, err)

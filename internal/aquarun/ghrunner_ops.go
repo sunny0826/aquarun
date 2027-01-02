@@ -93,10 +93,13 @@ type UpdateOptions struct {
 }
 
 func (m *RunnerManager) Update(opts UpdateOptions) (RunnerReceipt, error) {
+	id := strings.TrimSpace(opts.ID)
 	if opts.All {
+		if id != "" {
+			return failRunnerReceipt(RunnerReceipt{Action: "update", DryRun: opts.DryRun, Actor: m.actor()}, errors.New("runner id cannot be combined with --all"), 2)
+		}
 		return m.updateAll(opts)
 	}
-	id := strings.TrimSpace(opts.ID)
 	if id == "" {
 		return failRunnerReceipt(RunnerReceipt{Action: "update", DryRun: opts.DryRun, Actor: m.actor()}, errors.New("runner id is required (or use --all)"), 2)
 	}
@@ -852,6 +855,103 @@ func ParsePMSetACSleep(output string) (int, bool) {
 	return 0, false
 }
 
+type doctorOffscreenTarget struct {
+	user string
+	host RunnerHost
+	err  error
+}
+
+func (m *RunnerManager) doctorOffscreenTargets(views []RunnerView, hostEntries []runnerHostEntry) []doctorOffscreenTarget {
+	if strings.TrimSpace(m.FlagMode) == RunnerModeHost {
+		return nil
+	}
+	hasOffscreen := false
+	for _, v := range views {
+		if v.Mode == RunnerModeOffscreen {
+			hasOffscreen = true
+			break
+		}
+	}
+	flagUser := strings.TrimSpace(m.FlagUser)
+	envUser := strings.TrimSpace(m.EnvUser)
+	configuredOffscreen := flagUser != "" || envUser != "" || HasExplicitConfig(m.ConfigPath, m.EnvUser, m.FlagUser)
+	if !hasOffscreen && !configuredOffscreen {
+		return nil
+	}
+	existingByUser := map[string]RunnerHost{}
+	var users []string
+	seen := map[string]bool{}
+	addUser := func(u string) {
+		u = strings.TrimSpace(u)
+		if u == "" || seen[u] {
+			return
+		}
+		seen[u] = true
+		users = append(users, u)
+	}
+	for _, entry := range hostEntries {
+		if entry.mode != RunnerModeOffscreen || entry.host == nil {
+			continue
+		}
+		u := strings.TrimSpace(entry.host.User())
+		if u == "" {
+			u = strings.TrimSpace(entry.user)
+		}
+		if u != "" {
+			existingByUser[u] = entry.host
+			addUser(u)
+		}
+	}
+	for _, v := range views {
+		if v.Mode == RunnerModeOffscreen {
+			addUser(v.User)
+		}
+	}
+	if flagUser != "" {
+		addUser(flagUser)
+	} else if configuredOffscreen {
+		addUser(envUser)
+		for _, item := range m.Config.AllOffscreenUsers() {
+			addUser(item.User)
+		}
+		if len(users) == 0 {
+			addUser(m.offscreenUser())
+		}
+	}
+	if len(users) == 0 {
+		host, err := m.hostForMode(RunnerModeOffscreen)
+		user := strings.TrimSpace(m.offscreenUser())
+		if host != nil && strings.TrimSpace(host.User()) != "" {
+			user = strings.TrimSpace(host.User())
+		}
+		return []doctorOffscreenTarget{{user: user, host: host, err: err}}
+	}
+	out := make([]doctorOffscreenTarget, 0, len(users))
+	resolvedUsers := map[string]bool{}
+	for _, u := range users {
+		if h, ok := existingByUser[u]; ok {
+			resolvedUsers[u] = true
+			out = append(out, doctorOffscreenTarget{user: u, host: h})
+			continue
+		}
+		h, err := m.hostForTarget(RunnerModeOffscreen, u)
+		if err != nil {
+			out = append(out, doctorOffscreenTarget{user: u, err: err})
+			continue
+		}
+		actualUser := strings.TrimSpace(h.User())
+		if actualUser == "" {
+			actualUser = u
+		}
+		if resolvedUsers[actualUser] {
+			continue
+		}
+		resolvedUsers[actualUser] = true
+		out = append(out, doctorOffscreenTarget{user: actualUser, host: h})
+	}
+	return out
+}
+
 func (m *RunnerManager) Doctor(_ ...DoctorOptions) (RunnerDoctorReport, error) {
 	report := RunnerDoctorReport{Checks: []DoctorCheck{}}
 	add := func(name, status, detail, fix string) {
@@ -942,29 +1042,57 @@ func (m *RunnerManager) Doctor(_ ...DoctorOptions) (RunnerDoctorReport, error) {
 		}
 	}
 
-	hasOffscreen := false
-	for _, v := range views {
-		if v.Mode == RunnerModeOffscreen {
-			hasOffscreen = true
-			break
-		}
-	}
-	configuredOffscreen := strings.TrimSpace(m.FlagUser) != "" ||
-		strings.TrimSpace(m.EnvUser) != "" ||
-		HasExplicitConfig(m.ConfigPath, m.EnvUser, m.FlagUser)
-	if hasOffscreen || configuredOffscreen {
-		user := strings.TrimSpace(m.offscreenUser())
-		host, err := m.hostForMode(RunnerModeOffscreen)
-		if err != nil {
-			add("Offscreen session", "WARN", fmt.Sprintf("offscreen host %s unavailable: %s", runnerDash(user), firstLine(err.Error())), "aquarun init --user "+FormatShellArg(user))
+	offscreenTargets := m.doctorOffscreenTargets(views, hostEntries)
+	if len(offscreenTargets) == 1 {
+		t := offscreenTargets[0]
+		if t.err != nil {
+			add("Offscreen session", "WARN", fmt.Sprintf("offscreen host %s unavailable: %s", runnerDash(t.user), firstLine(t.err.Error())), "aquarun init --user "+FormatShellArg(t.user))
 		} else {
-			if ready, detail := host.AquaSessionReady(); ready {
-				add("Offscreen session", "PASS", fmt.Sprintf("user=%s SSH ok, %s", host.User(), detail), "")
+			if ready, detail := t.host.AquaSessionReady(); ready {
+				add("Offscreen session", "PASS", fmt.Sprintf("user=%s SSH ok, %s", t.host.User(), detail), "")
 			} else {
-				add("Offscreen session", "WARN", fmt.Sprintf("user=%s SSH ok but Aqua session offline: %s", host.User(), firstLine(detail)), "aquarun connect --wait 0")
+				add("Offscreen session", "WARN", fmt.Sprintf("user=%s SSH ok but Aqua session offline: %s", t.host.User(), firstLine(detail)), "aquarun connect --wait 0")
 			}
-			ssCheck := CheckOffscreenScreensaverHost(host)
+			ssCheck := CheckOffscreenScreensaverHost(t.host)
 			add(ssCheck.Name, ssCheck.Status, ssCheck.Detail, ssCheck.Fix)
+		}
+	} else if len(offscreenTargets) > 1 {
+		sessionStatus := "PASS"
+		sessionFix := ""
+		var sessionDetails []string
+		ssStatus := "PASS"
+		ssFix := ""
+		var ssDetails []string
+		for _, t := range offscreenTargets {
+			if t.err != nil {
+				sessionStatus = "WARN"
+				sessionDetails = append(sessionDetails, fmt.Sprintf("offscreen host %s unavailable: %s", runnerDash(t.user), firstLine(t.err.Error())))
+				if sessionFix == "" {
+					sessionFix = "aquarun init --user " + FormatShellArg(t.user)
+				}
+				continue
+			}
+			if ready, detail := t.host.AquaSessionReady(); ready {
+				sessionDetails = append(sessionDetails, fmt.Sprintf("user=%s SSH ok, %s", t.host.User(), detail))
+			} else {
+				sessionStatus = "WARN"
+				sessionDetails = append(sessionDetails, fmt.Sprintf("user=%s SSH ok but Aqua session offline: %s", t.host.User(), firstLine(detail)))
+				if sessionFix == "" {
+					sessionFix = "aquarun connect --user " + FormatShellArg(t.host.User()) + " --wait 0"
+				}
+			}
+			ssCheck := CheckOffscreenScreensaverHost(t.host)
+			ssDetails = append(ssDetails, ssCheck.Detail)
+			if ssCheck.Status != "PASS" {
+				ssStatus = "WARN"
+				if ssFix == "" {
+					ssFix = ssCheck.Fix
+				}
+			}
+		}
+		add("Offscreen session", sessionStatus, strings.Join(sessionDetails, "; "), sessionFix)
+		if len(ssDetails) > 0 {
+			add("Offscreen screensaver", ssStatus, strings.Join(ssDetails, "; "), ssFix)
 		}
 	}
 
@@ -1135,23 +1263,22 @@ func (m *RunnerManager) DoctorFix() (RunnerDoctorReport, error) {
 	}
 
 	views, _, _ := fixMgr.scanRunners(false)
+	hostEntries, _, _ := fixMgr.collectHosts()
 	hasOffscreenAqua := false
 	for _, v := range views {
 		if v.Mode == RunnerModeOffscreen && normalizeRunnerSessionTypeValue(v.SessionType) == RunnerSessionAqua {
 			hasOffscreenAqua = true
 		}
 	}
-	configuredOffscreen := strings.TrimSpace(fixMgr.FlagUser) != "" ||
-		strings.TrimSpace(fixMgr.EnvUser) != "" ||
-		HasExplicitConfig(fixMgr.ConfigPath, fixMgr.EnvUser, fixMgr.FlagUser)
-
-	if hasOffscreenAqua || configuredOffscreen {
-		if host, err := fixMgr.hostForMode(RunnerModeOffscreen); err == nil {
-			ssChk := CheckOffscreenScreensaverHost(host)
-			if ssChk.Status != "PASS" {
-				if EnsureOffscreenScreensaverDisabledHost(host) {
-					fixed = append(fixed, fmt.Sprintf("Disabled offscreen screensaver auto-lock for %s (idleTime=0)", host.User()))
-				}
+	offscreenTargets := fixMgr.doctorOffscreenTargets(views, hostEntries)
+	for _, t := range offscreenTargets {
+		if t.err != nil || t.host == nil {
+			continue
+		}
+		ssChk := CheckOffscreenScreensaverHost(t.host)
+		if ssChk.Status != "PASS" {
+			if EnsureOffscreenScreensaverDisabledHost(t.host) {
+				fixed = append(fixed, fmt.Sprintf("Disabled offscreen screensaver auto-lock for %s (idleTime=0)", t.host.User()))
 			}
 		}
 	}
@@ -1228,18 +1355,32 @@ func (m *RunnerManager) DoctorFix() (RunnerDoctorReport, error) {
 	}
 
 	isRealHost := fixMgr.HostFactory == nil && fixMgr.HostFactoryForUser == nil && fixMgr.WatchdogHost == nil
-	if isRealHost && (hasOffscreenAqua || configuredOffscreen) {
-		user := strings.TrimSpace(fixMgr.offscreenUser())
-		if host, err := fixMgr.hostForMode(RunnerModeOffscreen); err == nil {
-			if ready, _ := host.AquaSessionReady(); !ready && HasOffscreenKeychainPassword(user) {
-				if ws := fixMgr.InspectWatchdogStatus(); watchdogSupportsSIGUSR1(ws) {
-					if signalRunningWatchdogWake(ws.PID) == nil {
-						deadline := time.Now().Add(10 * time.Second)
-						for time.Now().Before(deadline) {
-							if ok, _ := host.AquaSessionReady(); ok {
-								fixed = append(fixed, fmt.Sprintf("Unlocked offscreen Aqua session headlessly for %s", user))
-								break
+	if isRealHost && len(offscreenTargets) > 0 {
+		var pendingUnlock []doctorOffscreenTarget
+		for _, t := range offscreenTargets {
+			if t.err != nil || t.host == nil {
+				continue
+			}
+			if ready, _ := t.host.AquaSessionReady(); !ready && HasOffscreenKeychainPassword(t.user) {
+				pendingUnlock = append(pendingUnlock, t)
+			}
+		}
+		if len(pendingUnlock) > 0 {
+			if ws := fixMgr.InspectWatchdogStatus(); watchdogSupportsSIGUSR1(ws) {
+				if signalRunningWatchdogWake(ws.PID) == nil {
+					unlocked := map[string]bool{}
+					deadline := time.Now().Add(10 * time.Second)
+					for time.Now().Before(deadline) && len(unlocked) < len(pendingUnlock) {
+						for _, t := range pendingUnlock {
+							if unlocked[t.user] {
+								continue
 							}
+							if ok, _ := t.host.AquaSessionReady(); ok {
+								unlocked[t.user] = true
+								fixed = append(fixed, fmt.Sprintf("Unlocked offscreen Aqua session headlessly for %s", t.user))
+							}
+						}
+						if len(unlocked) < len(pendingUnlock) {
 							fixMgr.sleep(500 * time.Millisecond)
 						}
 					}

@@ -176,8 +176,33 @@ func (m *RunnerManager) repairWatchdogPlistBinary(host RunnerHost, home string, 
 	spec, parsedOK := watchdogSpecFromExistingPlist(existingBytes, home, ws)
 	if !parsedOK {
 		wdOpts := watchdogOptionsFromExisting(host, home, ws, true, true)
-		rec, err := m.WatchdogStart(wdOpts)
-		return err == nil && rec.OK, err
+		interval := wdOpts.IntervalSec
+		if interval <= 0 {
+			interval = DefaultWatchdogIntervalSec
+		}
+		keepAwake, aquaWatchdog := m.resolveWatchdogBooleans(wdOpts)
+		wdUser := strings.TrimSpace(m.FlagUser)
+		if wdUser != "" && strings.TrimSpace(m.ConfigPath) != "" {
+			if info, statErr := os.Stat(m.ConfigPath); statErr == nil && !info.IsDir() {
+				for _, u := range m.Config.AllOffscreenUsers() {
+					if u.User == wdUser {
+						wdUser = ""
+						break
+					}
+				}
+			}
+		}
+		spec = WatchdogPlistSpec{
+			HomeDir:      home,
+			ConfigPath:   m.ConfigPath,
+			User:         wdUser,
+			SSHKey:       strings.TrimSpace(m.SSHKey),
+			IntervalSec:  interval,
+			KeepAwake:    keepAwake,
+			AquaWatchdog: aquaWatchdog,
+			NotifyCmd:    strings.TrimSpace(wdOpts.NotifyCmd),
+			LogPath:      WatchdogLogPath(home),
+		}
 	}
 	binPath, stagedChanged, binErr := resolveWatchdogBinary(host, home, m.AquarunBin, false)
 	if binErr != nil {
@@ -193,14 +218,27 @@ func (m *RunnerManager) repairWatchdogPlistBinary(host RunnerHost, home string, 
 	if err := host.MkdirAll(filepath.Dir(plistPath), 0o755); err != nil {
 		return false, fmt.Errorf("create LaunchAgents directory: %w", err)
 	}
+	if strings.TrimSpace(spec.LogPath) != "" {
+		if err := host.MkdirAll(filepath.Dir(spec.LogPath), 0o700); err != nil {
+			return false, fmt.Errorf("create watchdog log directory: %w", err)
+		}
+	}
 	if err := host.WriteFile(plistPath, plistBytes, 0o644); err != nil {
 		return false, fmt.Errorf("write watchdog plist: %w", err)
 	}
 	wasLoaded := existingStatus.Loaded || existingStatus.Running()
 	shouldStart := wasLoaded || startIfStopped
+	changes := []RunnerChange{{Kind: "plist", Action: "write", Target: plistPath, Summary: "Repaired watchdog LaunchAgent plist binary"}}
 	if wasLoaded || shouldStart {
-		if _, _, err := rebootstrapLaunchAgent(host, WatchdogLabel, plistPath, wasLoaded, shouldStart, m.sleep); err != nil {
+		bootedOut, started, err := rebootstrapLaunchAgent(host, WatchdogLabel, plistPath, wasLoaded, shouldStart, m.sleep)
+		if bootedOut {
+			changes = append(changes, RunnerChange{Kind: "launchd", Action: "stop", Target: WatchdogLabel, Summary: "Booted out watchdog LaunchAgent"})
+		}
+		if err != nil {
 			return false, fmt.Errorf("bootstrap watchdog LaunchAgent: %w", err)
+		}
+		if started {
+			changes = append(changes, RunnerChange{Kind: "launchd", Action: "start", Target: WatchdogLabel, Summary: "Bootstrapped watchdog LaunchAgent"})
 		}
 	}
 	statePath := m.watchdogStatePath(home)
@@ -213,6 +251,14 @@ func (m *RunnerManager) repairWatchdogPlistBinary(host RunnerHost, home string, 
 	if raw, marshalErr := jsonMarshalIndentNewline(st); marshalErr == nil {
 		_ = host.WriteFile(statePath, raw, 0o600)
 	}
+	rec := RunnerReceipt{Action: "watchdog_repair", Actor: m.actor(), Mode: host.Mode(), User: host.User(), Changes: changes}
+	m.appendEvent(&rec, RunnerEvent{
+		Action:  "watchdog_repair",
+		Mode:    host.Mode(),
+		User:    host.User(),
+		Status:  "ok",
+		Message: fmt.Sprintf("Repaired %s plist binary (%s)", WatchdogLabel, binPath),
+	})
 	return true, nil
 }
 

@@ -245,6 +245,16 @@ func parseRunnerEnvFlags(items []string) (map[string]string, error) {
 	return env, nil
 }
 
+func resolveRunnerIDWithAll(positional []string, flagID string, all bool) (string, error) {
+	if all {
+		if len(positional) > 0 || strings.TrimSpace(flagID) != "" {
+			return "", errors.New("--all cannot be combined with a runner id")
+		}
+		return "", nil
+	}
+	return runnerPositionalID(positional, flagID)
+}
+
 func runnerTokenOptions(token string, fromStdin bool) TokenOptions {
 	return TokenOptions{
 		Token:     strings.TrimSpace(token),
@@ -619,10 +629,10 @@ func parseRunnerUpArgs(argv []string, cfgPath string) (UpOptions, *runnerCLIFlag
 	if err != nil {
 		return UpOptions{}, nil, err
 	}
-	if err := validateUpEnvMutation(env, unsetEnvFlags); err != nil {
+	if err := validateRunnerEnvMutation(env, unsetEnvFlags); err != nil {
 		return UpOptions{}, nil, err
 	}
-	if err := validateUpExtraPathMutation(extraPaths, unsetExtraPaths); err != nil {
+	if err := validateRunnerExtraPathMutation(extraPaths, unsetExtraPaths); err != nil {
 		return UpOptions{}, nil, err
 	}
 	return UpOptions{
@@ -741,8 +751,7 @@ func runRunnerPlan(argv []string) int {
 	return printRunnerReceipt(rec, *common.json, err, false)
 }
 
-func runRunnerAdd(argv []string) int {
-	cfgPath := preScanConfigFlag(argv)
+func parseRunnerAddArgs(argv []string, cfgPath string) (AddOptions, *runnerCLIFlags, error) {
 	fs := flag.NewFlagSet("aquarun runner add", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	common := addRunnerCommonFlags(fs, cfgPath)
@@ -772,41 +781,34 @@ func runRunnerAdd(argv []string) int {
 		flagTokenStdin     = fs.Bool("token-stdin", false, "Read runner registration token from stdin")
 		labels             stringList
 		extraPaths         stringList
-		unsetExtraPaths    stringList
 		envFlags           stringList
 		unsetEnvFlags      stringList
 	)
 	fs.Var(&labels, "labels", "Additional runner labels (comma-separated, repeatable)")
 	fs.Var(&extraPaths, "extra-path", "Additional PATH entry for the LaunchAgent (repeatable)")
-	fs.Var(&unsetExtraPaths, "unset-extra-path", "Remove PATH entry from an existing runner (repeatable)")
 	fs.Var(&envFlags, "env", "Environment variable KEY=VALUE for the runner (repeatable)")
-	fs.Var(&unsetEnvFlags, "unset-env", "Remove environment variable KEY from an existing runner (repeatable)")
+	fs.Var(&unsetEnvFlags, "unset-env", "Suppress ambient environment variable KEY (repeatable)")
 	positional, err := parseRunnerFlags(fs, argv)
 	if err != nil {
-		rc, ok := runnerParseError(fs, argv, err)
-		if !ok {
-			return rc
-		}
+		return AddOptions{}, nil, err
 	}
 	if len(positional) > 0 {
-		fmt.Fprintln(os.Stderr, "[aquarun] ERROR: unexpected positional arguments for add")
-		return 2
+		return AddOptions{}, nil, errors.New("unexpected positional arguments for add")
 	}
 	if *flagKeepAwake && *flagNoKeepAwake {
-		fmt.Fprintln(os.Stderr, "[aquarun] ERROR: --keep-awake and --no-keep-awake cannot both be set")
-		return 2
+		return AddOptions{}, nil, errors.New("--keep-awake and --no-keep-awake cannot both be set")
 	}
 	if *flagAquaWatchdog && *flagNoAquaWatchdog {
-		fmt.Fprintln(os.Stderr, "[aquarun] ERROR: --aqua-watchdog and --no-aqua-watchdog cannot both be set")
-		return 2
+		return AddOptions{}, nil, errors.New("--aqua-watchdog and --no-aqua-watchdog cannot both be set")
 	}
 	env, envErr := parseRunnerEnvFlags(envFlags)
 	if envErr != nil {
-		fmt.Fprintf(os.Stderr, "[aquarun] ERROR: %v\n", envErr)
-		return 2
+		return AddOptions{}, nil, envErr
 	}
-	mgr, _ := common.manager()
-	rec, err := mgr.Add(AddOptions{
+	if err := validateRunnerEnvMutation(env, unsetEnvFlags); err != nil {
+		return AddOptions{}, nil, err
+	}
+	return AddOptions{
 		ID:            *flagID,
 		URL:           *flagURL,
 		Name:          *flagName,
@@ -827,15 +829,29 @@ func runRunnerAdd(argv []string) int {
 		DisableUpdate: *flagDisableUpdate,
 		ExtraPaths:    extraPaths,
 		Env:           env,
+		UnsetEnv:      unsetEnvFlags,
 		TokenOptions:  runnerTokenOptions(*flagToken, *flagTokenStdin),
 		DryRun:        *flagDryRun,
 		Version:       *flagVersion,
-	})
+	}, common, nil
+}
+
+func runRunnerAdd(argv []string) int {
+	cfgPath := preScanConfigFlag(argv)
+	opts, common, err := parseRunnerAddArgs(argv, cfgPath)
+	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		fmt.Fprintf(os.Stderr, "[aquarun] ERROR: %v\n", err)
+		return 2
+	}
+	mgr, _ := common.manager()
+	rec, err := mgr.Add(opts)
 	return printRunnerReceipt(rec, *common.json, err, false)
 }
 
-func runRunnerAdopt(argv []string) int {
-	cfgPath := preScanConfigFlag(argv)
+func parseRunnerAdoptArgs(argv []string, cfgPath string) (AdoptOptions, bool, *runnerCLIFlags, error) {
 	fs := flag.NewFlagSet("aquarun runner adopt", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	common := addRunnerCommonFlags(fs, cfgPath)
@@ -853,63 +869,80 @@ func runRunnerAdopt(argv []string) int {
 		flagMinFreeDiskGB = fs.Int("min-free-disk-gb", 0, "Free disk GiB warning threshold for Pre-Job hook (default: 30)")
 		flagDryRun        = fs.Bool("dry-run", false, "Preview planned actions without changing host state")
 		extraPaths        stringList
+		unsetExtraPaths   stringList
 		envFlags          stringList
+		unsetEnvFlags     stringList
 	)
 	fs.Var(&extraPaths, "extra-path", "Additional PATH entry for the LaunchAgent (repeatable)")
+	fs.Var(&unsetExtraPaths, "unset-extra-path", "Remove PATH entry from the adopted runner (repeatable)")
 	fs.Var(&envFlags, "env", "Environment variable KEY=VALUE to merge into .env (repeatable)")
+	fs.Var(&unsetEnvFlags, "unset-env", "Remove environment variable KEY from the adopted runner (repeatable)")
 	positional, err := parseRunnerFlags(fs, argv)
 	if err != nil {
-		rc, ok := runnerParseError(fs, argv, err)
-		if !ok {
-			return rc
-		}
+		return AdoptOptions{}, false, nil, err
 	}
 	if len(positional) > 1 {
-		fmt.Fprintf(os.Stderr, "[aquarun] ERROR: unexpected extra arguments: %s\n", strings.Join(positional[1:], " "))
-		return 2
+		return AdoptOptions{}, false, nil, fmt.Errorf("unexpected extra arguments: %s", strings.Join(positional[1:], " "))
 	}
 	if *flagScan && (*flagAll || len(positional) > 0) {
-		fmt.Fprintln(os.Stderr, "[aquarun] ERROR: --scan cannot be combined with a directory or --all-discovered")
-		return 2
+		return AdoptOptions{}, false, nil, errors.New("--scan cannot be combined with a directory or --all-discovered")
 	}
 	if *flagAll && len(positional) > 0 {
-		fmt.Fprintln(os.Stderr, "[aquarun] ERROR: --all-discovered does not take a runner directory")
-		return 2
+		return AdoptOptions{}, false, nil, errors.New("--all-discovered does not take a runner directory")
 	}
 	if !*flagScan && !*flagAll && len(positional) == 0 {
-		fmt.Fprintln(os.Stderr, "[aquarun] ERROR: provide --scan, --all-discovered, or a runner directory")
-		return 2
+		return AdoptOptions{}, false, nil, errors.New("provide --scan, --all-discovered, or a runner directory")
 	}
 	env, envErr := parseRunnerEnvFlags(envFlags)
 	if envErr != nil {
-		fmt.Fprintf(os.Stderr, "[aquarun] ERROR: %v\n", envErr)
-		return 2
+		return AdoptOptions{}, false, nil, envErr
 	}
-	mgr, _ := common.manager()
-	if *flagScan {
-		rec, err := mgr.ScanLegacyRunners()
-		return printRunnerReceipt(rec, *common.json, err, false)
+	if err := validateRunnerEnvMutation(env, unsetEnvFlags); err != nil {
+		return AdoptOptions{}, false, nil, err
+	}
+	if err := validateRunnerExtraPathMutation(extraPaths, unsetExtraPaths); err != nil {
+		return AdoptOptions{}, false, nil, err
 	}
 	dir := ""
 	if len(positional) == 1 {
 		dir = positional[0]
 	}
-	rec, err := mgr.Adopt(AdoptOptions{
-		Dir:           dir,
-		AllDiscovered: *flagAll,
-		ID:            *flagID,
-		SessionType:   *flagSession,
-		QoS:           *flagQoS,
-		ExtraPaths:    extraPaths,
-		Env:           env,
-		WaitSec:       *flagWait,
-		Force:         *flagForce,
-		NoStart:       *flagNoStart,
-		NoIsolateDirs: *flagNoIsolateDirs,
-		NoJobHooks:    *flagNoJobHooks,
-		MinFreeDiskGB: *flagMinFreeDiskGB,
-		DryRun:        *flagDryRun,
-	})
+	return AdoptOptions{
+		Dir:             dir,
+		AllDiscovered:   *flagAll,
+		ID:              *flagID,
+		SessionType:     *flagSession,
+		QoS:             *flagQoS,
+		ExtraPaths:      extraPaths,
+		UnsetExtraPaths: unsetExtraPaths,
+		Env:             env,
+		UnsetEnv:        unsetEnvFlags,
+		WaitSec:         *flagWait,
+		Force:           *flagForce,
+		NoStart:         *flagNoStart,
+		NoIsolateDirs:   *flagNoIsolateDirs,
+		NoJobHooks:      *flagNoJobHooks,
+		MinFreeDiskGB:   *flagMinFreeDiskGB,
+		DryRun:          *flagDryRun,
+	}, *flagScan, common, nil
+}
+
+func runRunnerAdopt(argv []string) int {
+	cfgPath := preScanConfigFlag(argv)
+	opts, scan, common, err := parseRunnerAdoptArgs(argv, cfgPath)
+	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		fmt.Fprintf(os.Stderr, "[aquarun] ERROR: %v\n", err)
+		return 2
+	}
+	mgr, _ := common.manager()
+	if scan {
+		rec, err := mgr.ScanLegacyRunners()
+		return printRunnerReceipt(rec, *common.json, err, false)
+	}
+	rec, err := mgr.Adopt(opts)
 	return printRunnerReceipt(rec, *common.json, err, false)
 }
 
@@ -1039,14 +1072,10 @@ func runRunnerStart(argv []string) int {
 			return rc
 		}
 	}
-	id := ""
-	if !*flagAll {
-		var idErr error
-		id, idErr = runnerPositionalID(positional, *flagID)
-		if idErr != nil {
-			fmt.Fprintf(os.Stderr, "[aquarun] ERROR: %v\n", idErr)
-			return 2
-		}
+	id, idErr := resolveRunnerIDWithAll(positional, *flagID, *flagAll)
+	if idErr != nil {
+		fmt.Fprintf(os.Stderr, "[aquarun] ERROR: %v\n", idErr)
+		return 2
 	}
 	mgr, _ := common.manager()
 	rec, err := mgr.Start(id, *flagAll, *flagDryRun)
@@ -1084,14 +1113,10 @@ func runRunnerStopOrRestart(argv []string, restart bool) int {
 			return rc
 		}
 	}
-	id := ""
-	if !*flagAll {
-		var idErr error
-		id, idErr = runnerPositionalID(positional, *flagID)
-		if idErr != nil {
-			fmt.Fprintf(os.Stderr, "[aquarun] ERROR: %v\n", idErr)
-			return 2
-		}
+	id, idErr := resolveRunnerIDWithAll(positional, *flagID, *flagAll)
+	if idErr != nil {
+		fmt.Fprintf(os.Stderr, "[aquarun] ERROR: %v\n", idErr)
+		return 2
 	}
 	mgr, _ := common.manager()
 	var rec RunnerReceipt
@@ -1211,16 +1236,9 @@ func runRunnerUpdate(argv []string) int {
 			return rc
 		}
 	}
-	id := ""
-	if !*flagAll {
-		var idErr error
-		id, idErr = runnerPositionalID(positional, *flagID)
-		if idErr != nil {
-			fmt.Fprintf(os.Stderr, "[aquarun] ERROR: %v\n", idErr)
-			return 2
-		}
-	} else if len(positional) > 0 || strings.TrimSpace(*flagID) != "" {
-		fmt.Fprintln(os.Stderr, "[aquarun] ERROR: --all cannot be combined with a runner id")
+	id, idErr := resolveRunnerIDWithAll(positional, *flagID, *flagAll)
+	if idErr != nil {
+		fmt.Fprintf(os.Stderr, "[aquarun] ERROR: %v\n", idErr)
 		return 2
 	}
 	mgr, _ := common.manager()

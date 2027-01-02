@@ -36,23 +36,24 @@ type DiscoveredRunner struct {
 }
 
 type AdoptOptions struct {
-	Dir           string
-	AllDiscovered bool
-	ID            string
-	SessionType   string
-	QoS           string
-	Mode          string
-	User          string
-	ExtraPaths    []string
-	Env           map[string]string
-	UnsetEnv      []string
-	NoIsolateDirs bool
-	NoJobHooks    bool
-	MinFreeDiskGB int
-	WaitSec       int
-	Force         bool
-	NoStart       bool
-	DryRun        bool
+	Dir             string
+	AllDiscovered   bool
+	ID              string
+	SessionType     string
+	QoS             string
+	Mode            string
+	User            string
+	ExtraPaths      []string
+	UnsetExtraPaths []string
+	Env             map[string]string
+	UnsetEnv        []string
+	NoIsolateDirs   bool
+	NoJobHooks      bool
+	MinFreeDiskGB   int
+	WaitSec         int
+	Force           bool
+	NoStart         bool
+	DryRun          bool
 }
 
 type DetachOptions struct {
@@ -767,6 +768,12 @@ func (m *RunnerManager) adoptOne(entry runnerHostEntry, opts AdoptOptions, dir s
 	if opts.MinFreeDiskGB < 0 {
 		return failRunnerReceipt(rec, fmt.Errorf("invalid --min-free-disk-gb %d (expected >= 0)", opts.MinFreeDiskGB), 2)
 	}
+	if err := validateRunnerEnvMutation(opts.Env, opts.UnsetEnv); err != nil {
+		return failRunnerReceipt(rec, err, 2)
+	}
+	if err := validateRunnerExtraPathMutation(opts.ExtraPaths, opts.UnsetExtraPaths); err != nil {
+		return failRunnerReceipt(rec, err, 2)
+	}
 	minFreeGB := NormalizeHookMinFreeDiskGB(opts.MinFreeDiskGB)
 
 	aquaReady, aquaDetail := host.AquaSessionReady()
@@ -1088,6 +1095,7 @@ func (m *RunnerManager) adoptOne(entry runnerHostEntry, opts AdoptOptions, dir s
 	}
 	syncChanges, syncErr := syncRunnerConfigArtifacts(host, home, record, runnerSyncOptions{
 		RemoveEnvKeys:       opts.UnsetEnv,
+		RemoveExtraPaths:    cleanExtraPaths(opts.UnsetExtraPaths),
 		RecordDotEnvChange:  existingEnv != "" || len(persistedEnv) > 0 || len(opts.UnsetEnv) > 0 || !opts.NoIsolateDirs || !opts.NoJobHooks,
 		RecordDotPathChange: true,
 	})

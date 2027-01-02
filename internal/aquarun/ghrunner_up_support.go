@@ -317,26 +317,28 @@ func (m *RunnerManager) applyUpWatchdog(rec *RunnerReceipt, opts UpOptions) {
 	rec.KeepAwakeActive = wdRec.KeepAwakeActive
 }
 
-func validateUpEnvMutation(env map[string]string, unsetEnv []string) error {
+func validateRunnerEnvMutation(env map[string]string, unsetEnv []string) error {
+	setKeys := make(map[string]bool, len(env))
 	for rawKey := range env {
 		k := strings.TrimSpace(rawKey)
 		if !validDotEnvKey(k) {
 			return fmt.Errorf("invalid --env key %q", rawKey)
 		}
+		setKeys[k] = true
 	}
 	for _, rawKey := range unsetEnv {
 		k := strings.TrimSpace(rawKey)
 		if !validDotEnvKey(k) {
 			return fmt.Errorf("invalid --unset-env key %q", rawKey)
 		}
-		if _, both := env[k]; both {
+		if setKeys[k] {
 			return fmt.Errorf("env key %q cannot be passed to both --env and --unset-env", k)
 		}
 	}
 	return nil
 }
 
-func validateUpExtraPathMutation(addPaths, unsetPaths []string) error {
+func validateRunnerExtraPathMutation(addPaths, unsetPaths []string) error {
 	added := make(map[string]bool, len(addPaths))
 	for _, raw := range addPaths {
 		if p := strings.TrimSpace(raw); p != "" {
@@ -372,7 +374,9 @@ func (m *RunnerManager) reconcileUpExistingConfig(matched RunnerView, target Git
 	}
 	loc, warnings, err := m.locateRunnerOn(matched.ID, matched.Mode, matched.User)
 	if err != nil {
-		return false, rec, nil
+		rec.Warnings = append(rec.Warnings, warnings...)
+		failRec, failErr := failRunnerReceipt(rec, err, 1)
+		return true, failRec, failErr
 	}
 	m.fillLocatedReceipt(&rec, loc, warnings)
 	diskPrevRecord := loc.record

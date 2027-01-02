@@ -519,15 +519,17 @@ func resolveConfiguredHookPaths(host RunnerHost, home string, rec RunnerRecord) 
 	if host == nil {
 		return startPath, completePath, false
 	}
+	startSet := false
+	completeSet := false
 	if rawEnv, err := host.ReadFile(filepath.Join(rec.Dir, ".env")); err == nil {
 		dotEnv := ParseDotEnv(string(rawEnv))
 		if v := strings.TrimSpace(dotEnv[EnvHookJobStarted]); v != "" {
 			startPath = v
-			configured = true
+			startSet = true
 		}
 		if v := strings.TrimSpace(dotEnv[EnvHookJobCompleted]); v != "" {
 			completePath = v
-			configured = true
+			completeSet = true
 		}
 	}
 	if rawPlist, err := host.ReadFile(RunnerPlistPath(home, rec.ID)); err == nil {
@@ -535,21 +537,22 @@ func resolveConfiguredHookPaths(host RunnerHost, home string, rec RunnerRecord) 
 			if dict, ok := parsed.(map[string]any); ok {
 				if rawEnv, ok := dict["EnvironmentVariables"].(map[string]any); ok {
 					if v, ok := rawEnv[EnvHookJobStarted].(string); ok && strings.TrimSpace(v) != "" {
-						if !configured {
+						if !startSet {
 							startPath = strings.TrimSpace(v)
 						}
-						configured = true
+						startSet = true
 					}
 					if v, ok := rawEnv[EnvHookJobCompleted].(string); ok && strings.TrimSpace(v) != "" {
-						if !configured {
+						if !completeSet {
 							completePath = strings.TrimSpace(v)
 						}
-						configured = true
+						completeSet = true
 					}
 				}
 			}
 		}
 	}
+	configured = startSet || completeSet
 	if !configured {
 		sExists, _, _ := host.PathExists(startPath)
 		cExists, _, _ := host.PathExists(completePath)

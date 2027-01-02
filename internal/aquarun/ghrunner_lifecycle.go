@@ -1001,6 +1001,9 @@ func (m *RunnerManager) Add(opts AddOptions) (RunnerReceipt, error) {
 	if opts.MinFreeDiskGB < 0 {
 		return failRunnerReceipt(rec, fmt.Errorf("invalid --min-free-disk-gb %d (expected >= 0)", opts.MinFreeDiskGB), 2)
 	}
+	if err := validateRunnerEnvMutation(opts.Env, opts.UnsetEnv); err != nil {
+		return failRunnerReceipt(rec, err, 2)
+	}
 	minFreeGB := NormalizeHookMinFreeDiskGB(opts.MinFreeDiskGB)
 	name := strings.TrimSpace(opts.Name)
 	if name == "" {
@@ -1456,12 +1459,15 @@ func (m *RunnerManager) forEachRunner(rec RunnerReceipt, fn func(mode, user, id 
 }
 
 func (m *RunnerManager) Start(id string, all bool, dryRun bool) (RunnerReceipt, error) {
+	id = strings.TrimSpace(id)
 	if all {
+		if id != "" {
+			return failRunnerReceipt(RunnerReceipt{Action: "start", DryRun: dryRun, Actor: m.actor()}, errors.New("runner id cannot be combined with --all"), 2)
+		}
 		return m.forEachRunner(RunnerReceipt{Action: "start", DryRun: dryRun, Actor: m.actor()}, func(mode, user, rid string) (RunnerReceipt, error) {
 			return m.startRunnerOn(rid, mode, user, dryRun)
 		})
 	}
-	id = strings.TrimSpace(id)
 	if id == "" {
 		return failRunnerReceipt(RunnerReceipt{Action: "start", DryRun: dryRun, Actor: m.actor()}, errors.New("runner id is required (or use --all)"), 2)
 	}
@@ -1595,12 +1601,15 @@ func (m *RunnerManager) startRunnerOn(id, mode, user string, dryRun bool) (Runne
 }
 
 func (m *RunnerManager) Stop(id string, all bool, waitSec int, force bool, dryRun bool) (RunnerReceipt, error) {
+	id = strings.TrimSpace(id)
 	if all {
+		if id != "" {
+			return failRunnerReceipt(RunnerReceipt{Action: "stop", DryRun: dryRun, Actor: m.actor()}, errors.New("runner id cannot be combined with --all"), 2)
+		}
 		return m.forEachRunner(RunnerReceipt{Action: "stop", DryRun: dryRun, Actor: m.actor()}, func(mode, user, rid string) (RunnerReceipt, error) {
 			return m.stopRunnerOn(rid, mode, user, waitSec, force, dryRun)
 		})
 	}
-	id = strings.TrimSpace(id)
 	if id == "" {
 		return failRunnerReceipt(RunnerReceipt{Action: "stop", DryRun: dryRun, Actor: m.actor()}, errors.New("runner id is required (or use --all)"), 2)
 	}
@@ -1716,12 +1725,15 @@ func (m *RunnerManager) stopRunnerOn(id, mode, user string, waitSec int, force, 
 }
 
 func (m *RunnerManager) Restart(id string, all bool, waitSec int, force bool, dryRun bool) (RunnerReceipt, error) {
+	id = strings.TrimSpace(id)
 	if all {
+		if id != "" {
+			return failRunnerReceipt(RunnerReceipt{Action: "restart", DryRun: dryRun, Actor: m.actor()}, errors.New("runner id cannot be combined with --all"), 2)
+		}
 		return m.forEachRunner(RunnerReceipt{Action: "restart", DryRun: dryRun, Actor: m.actor()}, func(mode, user, rid string) (RunnerReceipt, error) {
 			return m.restartRunnerOn(rid, mode, user, waitSec, force, dryRun)
 		})
 	}
-	id = strings.TrimSpace(id)
 	if id == "" {
 		return failRunnerReceipt(RunnerReceipt{Action: "restart", DryRun: dryRun, Actor: m.actor()}, errors.New("runner id is required (or use --all)"), 2)
 	}

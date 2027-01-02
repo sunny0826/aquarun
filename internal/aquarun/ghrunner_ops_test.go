@@ -714,3 +714,103 @@ func TestRunnerUIOverviewIncludesDoctorChecks(t *testing.T) {
 		t.Fatalf("expected power sleep WARN in overview doctor_checks, got %+v", ov.DoctorChecks)
 	}
 }
+
+func TestDoctorChecksAllOffscreenUsersAndRespectsHostMode(t *testing.T) {
+	local := newFakeHost(RunnerModeHost, "xd", 501, "/Users/xd")
+	off1 := newFakeHost(RunnerModeOffscreen, "e2e", 502, "/Users/e2e")
+	off2 := newFakeHost(RunnerModeOffscreen, "e2e2", 503, "/Users/e2e2")
+	off2.aquaReady = false
+	off2.aquaDetail = "screen locked"
+
+	off1.runFn = func(cmd string, stdin []byte) ([]byte, error) {
+		if strings.Contains(cmd, "com.apple.screensaver") {
+			return []byte("0\n"), nil
+		}
+		return []byte("ok"), nil
+	}
+	off2ScreensaverFixed := false
+	off2.runFn = func(cmd string, stdin []byte) ([]byte, error) {
+		if strings.Contains(cmd, "write com.apple.screensaver") {
+			off2ScreensaverFixed = true
+			return []byte("ok"), nil
+		}
+		if strings.Contains(cmd, "read com.apple.screensaver") {
+			if off2ScreensaverFixed {
+				return []byte("0\n"), nil
+			}
+			return []byte("does not exist"), errors.New("exit status 1")
+		}
+		return []byte("ok"), nil
+	}
+
+	cfg := DefaultConfig()
+	cfg.User = "e2e"
+	cfg.OffscreenUsers = []OffscreenUserConfig{{User: "e2e2"}}
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	if err := SaveConfig(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeHost: local}, nil)
+	mgr.ConfigPath = cfgPath
+	mgr.Config = cfg
+	mgr.WatchdogHost = local
+	mgr.PMSetFn = func() (string, error) { return "AC Power:\n sleep 0\n", nil }
+	mgr.DiskFreeFn = func(string) (uint64, error) { return 50 << 30, nil }
+	mgr.HostFactory = nil
+	mgr.HostFactoryForUser = func(mode, user string) (RunnerHost, error) {
+		if mode == RunnerModeHost {
+			return local, nil
+		}
+		switch user {
+		case "e2e":
+			return off1, nil
+		case "e2e2":
+			return off2, nil
+		default:
+			return nil, errors.New("unknown user " + user)
+		}
+	}
+
+	report, err := mgr.Doctor()
+	if err != nil {
+		t.Fatalf("Doctor failed: %v", err)
+	}
+	sessChk := findDoctorCheck(report.Checks, "Offscreen session")
+	if sessChk == nil || sessChk.Status != "WARN" || !strings.Contains(sessChk.Detail, "e2e2") {
+		t.Fatalf("Doctor must inspect second offscreen user e2e2 session: %+v", report.Checks)
+	}
+	ssChk := findDoctorCheck(report.Checks, "Offscreen screensaver")
+	if ssChk == nil || ssChk.Status != "WARN" || !strings.Contains(ssChk.Detail, "e2e2") {
+		t.Fatalf("Doctor must inspect second offscreen user e2e2 screensaver: %+v", report.Checks)
+	}
+
+	fixReport, err := mgr.DoctorFix()
+	if err != nil {
+		t.Fatalf("DoctorFix failed: %v", err)
+	}
+	if !off2ScreensaverFixed {
+		t.Fatalf("DoctorFix must disable screensaver for second offscreen user e2e2: fixed=%v", fixReport.Fixed)
+	}
+	ssAfter := findDoctorCheck(fixReport.Checks, "Offscreen screensaver")
+	if ssAfter == nil || ssAfter.Status != "PASS" {
+		t.Fatalf("expected Offscreen screensaver PASS after DoctorFix: %+v", ssAfter)
+	}
+
+	hostOnlyMgr := *mgr
+	hostOnlyMgr.FlagMode = RunnerModeHost
+	hostOnlyMgr.HostFactoryForUser = func(mode, user string) (RunnerHost, error) {
+		if mode == RunnerModeHost {
+			return local, nil
+		}
+		t.Fatalf("Doctor --mode host must not probe offscreen user %q", user)
+		return nil, errors.New("unexpected offscreen probe")
+	}
+	hostReport, err := hostOnlyMgr.Doctor()
+	if err != nil {
+		t.Fatalf("Doctor --mode host failed: %v", err)
+	}
+	if findDoctorCheck(hostReport.Checks, "Offscreen session") != nil || findDoctorCheck(hostReport.Checks, "Offscreen screensaver") != nil {
+		t.Fatalf("Doctor --mode host must not emit offscreen checks: %+v", hostReport.Checks)
+	}
+}
