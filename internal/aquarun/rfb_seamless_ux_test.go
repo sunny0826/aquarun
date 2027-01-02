@@ -1475,16 +1475,21 @@ func TestRFBKeepaliveKeychainFailureTimestampAndConcurrentCloseAll(t *testing.T)
 		}
 	})
 
-	t.Run("concurrent_close_all_during_connect_closes_orphan_session", func(t *testing.T) {
+	t.Run("concurrent_close_all_during_connect_closes_orphan_and_skips_later_users", func(t *testing.T) {
 		inConnect := make(chan struct{})
 		releaseConnect := make(chan struct{})
 		orphanSess := newFakeRFBSession()
+		var secondDialed atomic.Bool
 
 		mgr := NewRFBKeepaliveManager(nil)
 		mgr.HasKeychainFn = func(string) bool { return true }
 		mgr.ReadKeychainFn = func(string) (string, error) { return "secret", nil }
 		mgr.IsLockedFn = func(string) bool { return true }
-		mgr.ConnectFn = func(_ context.Context, _ RFBClientOptions) (RFBKeepaliveSession, bool, error) {
+		mgr.ConnectFn = func(_ context.Context, opts RFBClientOptions) (RFBKeepaliveSession, bool, error) {
+			if opts.User == "offscreen_race_2" {
+				secondDialed.Store(true)
+				return newFakeRFBSession(), true, nil
+			}
 			close(inConnect)
 			<-releaseConnect
 			return orphanSess, true, nil
@@ -1492,7 +1497,7 @@ func TestRFBKeepaliveKeychainFailureTimestampAndConcurrentCloseAll(t *testing.T)
 
 		done := make(chan map[string]HeadlessKeepaliveStatus, 1)
 		go func() {
-			done <- mgr.EnsureUsers(context.Background(), []string{"offscreen_race"})
+			done <- mgr.EnsureUsers(context.Background(), []string{"offscreen_race_1", "offscreen_race_2"})
 		}()
 
 		<-inConnect
@@ -1500,11 +1505,59 @@ func TestRFBKeepaliveKeychainFailureTimestampAndConcurrentCloseAll(t *testing.T)
 		close(releaseConnect)
 
 		st := <-done
-		if _, ok := st["offscreen_race"]; ok {
-			t.Fatalf("closed entry must not reappear in status map: %+v", st)
+		if len(st) != 0 {
+			t.Fatalf("stale EnsureUsers after CloseAll must return empty status, got %+v", st)
 		}
 		if orphanSess.closed.Load() != 1 {
 			t.Fatalf("expected orphaned session to be closed once, got %d", orphanSess.closed.Load())
+		}
+		if secondDialed.Load() {
+			t.Fatal("stale EnsureUsers must not connect subsequent users after CloseAll")
+		}
+	})
+
+	t.Run("concurrent_close_all_during_has_keychain_aborts_stale_round_but_allows_next", func(t *testing.T) {
+		srv := startMockAppleRFBServer(t, "offscreen_close_kc", "Pass!99", true, true)
+		inHasKeychain := make(chan struct{})
+		releaseHasKeychain := make(chan struct{})
+		var firstPass atomic.Bool
+		firstPass.Store(true)
+
+		mgr := NewRFBKeepaliveManager(nil)
+		mgr.Addr = srv.addr()
+		mgr.HasKeychainFn = func(string) bool {
+			if firstPass.CompareAndSwap(true, false) {
+				close(inHasKeychain)
+				<-releaseHasKeychain
+			}
+			return true
+		}
+		mgr.ReadKeychainFn = func(string) (string, error) { return "Pass!99", nil }
+		mgr.IsLockedFn = func(string) bool { return srv.locked.Load() }
+
+		done := make(chan map[string]HeadlessKeepaliveStatus, 1)
+		go func() {
+			done <- mgr.EnsureUsers(context.Background(), []string{"offscreen_close_kc"})
+		}()
+
+		<-inHasKeychain
+		mgr.CloseAll()
+		close(releaseHasKeychain)
+
+		if st := <-done; len(st) != 0 {
+			t.Fatalf("aborted EnsureUsers after CloseAll must return empty status, got %+v", st)
+		}
+		if srv.dialCount.Load() != 0 || srv.gotReturn.Load() {
+			t.Fatalf("stale EnsureUsers must not dial or unlock after CloseAll: dials=%d return=%t", srv.dialCount.Load(), srv.gotReturn.Load())
+		}
+
+		mgr.ConnectFn = func(_ context.Context, _ RFBClientOptions) (RFBKeepaliveSession, bool, error) {
+			return newFakeRFBSession(), false, nil
+		}
+		defer mgr.CloseAll()
+		nextSt := mgr.EnsureUsers(context.Background(), []string{"offscreen_close_kc"})
+		if !nextSt["offscreen_close_kc"].Active {
+			t.Fatalf("new EnsureUsers round after CloseAll must succeed, got %+v", nextSt)
 		}
 	})
 }
@@ -1578,6 +1631,39 @@ func TestHeadlessWatchdogUnlockWaitAndDoctorFixFailFast(t *testing.T) {
 		)
 		if ok || wakes != 1 || sleeps != 0 {
 			t.Fatalf("expected single wake and immediate auth fail-fast, got ok=%t wakes=%d sleeps=%d", ok, wakes, sleeps)
+		}
+	})
+
+	t.Run("stops_at_deadline_without_post_deadline_probe_and_clamps_final_sleep", func(t *testing.T) {
+		start := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+		now := start
+		checks := 0
+		unlocked, errMsg, authFailed := waitForHeadlessWatchdogUnlock(headlessUnlockWaitOptions{
+			User:             "e2e",
+			AttemptStartedAt: start,
+			Timeout:          time.Second,
+			PollInterval:     500 * time.Millisecond,
+			IsReady: func() bool {
+				checks++
+				now = now.Add(100 * time.Millisecond)
+				return now.Sub(start) >= 1100*time.Millisecond
+			},
+			ReadFailure: func(string, time.Time) (HeadlessKeepaliveStatus, bool) {
+				return HeadlessKeepaliveStatus{}, false
+			},
+			Sleep: func(d time.Duration) {
+				now = now.Add(d)
+			},
+			Now: func() time.Time { return now },
+		})
+		if unlocked || authFailed || errMsg != "" {
+			t.Fatalf("expected clean timeout without late success, got unlocked=%t authFailed=%t err=%q", unlocked, authFailed, errMsg)
+		}
+		if checks != 2 {
+			t.Fatalf("expected exactly 2 checks before 1s deadline, got %d", checks)
+		}
+		if elapsed := now.Sub(start); elapsed != time.Second {
+			t.Fatalf("expected clamped elapsed duration 1s, got %s", elapsed)
 		}
 	})
 }

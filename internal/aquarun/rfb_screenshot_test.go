@@ -354,12 +354,12 @@ func TestRunScreenshotCLIContracts(t *testing.T) {
 		}
 	}
 	screenshotHasKeychainFn = func(string) bool { return false }
-	rc, out, _ = captureStdoutStderr(t, func() int { return RunScreenshot([]string{"--user", "e2e", "--display", "bad", "--json"}) })
+	rc, out, _ = captureStdoutStderr(t, func() int { return RunScreenshot([]string{"--user", "offscreen_shot", "--display", "bad", "--json"}) })
 	if rc != 2 || !strings.Contains(out, "invalid display selector") {
 		t.Fatalf("expected exit 2 on invalid display selector, got rc=%d out=%q", rc, out)
 	}
 
-	rc, out, _ = captureStdoutStderr(t, func() int { return RunScreenshot([]string{"--user", "e2e", "--json"}) })
+	rc, out, _ = captureStdoutStderr(t, func() int { return RunScreenshot([]string{"--user", "offscreen_shot", "--json"}) })
 	if rc != 2 || !strings.Contains(out, "aquarun connect --save-keychain") {
 		t.Fatalf("expected exit 2 with save-keychain guidance, got rc=%d out=%q", rc, out)
 	}
@@ -388,7 +388,9 @@ func TestRunScreenshotCLIContracts(t *testing.T) {
 	if err := os.WriteFile(outFile, []byte("old-private"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	rc, out, _ = captureStdoutStderr(t, func() int { return RunScreenshot([]string{"--user", "e2e", "--display", "main", "--json", outFile}) })
+	rc, out, _ = captureStdoutStderr(t, func() int {
+		return RunScreenshot([]string{"--user", "offscreen_shot", "--display", "main", "--json", outFile})
+	})
 	if rc != 0 {
 		t.Fatalf("expected exit 0, got rc=%d out=%q", rc, out)
 	}

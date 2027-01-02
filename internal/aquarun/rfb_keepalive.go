@@ -52,6 +52,7 @@ type rfbKeepaliveEntry struct {
 type RFBKeepaliveManager struct {
 	mu             sync.Mutex
 	entries        map[string]*rfbKeepaliveEntry
+	generation     uint64
 	Addr           string
 	HasKeychainFn  func(user string) bool
 	ReadKeychainFn func(user string) (string, error)
@@ -293,6 +294,7 @@ func (m *RFBKeepaliveManager) EnsureUsers(ctx context.Context, users []string) m
 	}
 
 	m.mu.Lock()
+	gen := m.generation
 	if m.entries == nil {
 		m.entries = map[string]*rfbKeepaliveEntry{}
 	}
@@ -311,6 +313,10 @@ func (m *RFBKeepaliveManager) EnsureUsers(ctx context.Context, users []string) m
 	for _, user := range ordered {
 		if !m.hasKeychain(user) {
 			m.mu.Lock()
+			if m.generation != gen {
+				m.mu.Unlock()
+				return nil
+			}
 			if entry, ok := m.entries[user]; ok {
 				if entry.session != nil {
 					_ = entry.session.Close()
@@ -322,6 +328,10 @@ func (m *RFBKeepaliveManager) EnsureUsers(ctx context.Context, users []string) m
 		}
 
 		m.mu.Lock()
+		if m.generation != gen {
+			m.mu.Unlock()
+			return nil
+		}
 		entry, ok := m.entries[user]
 		if !ok {
 			entry = &rfbKeepaliveEntry{}
@@ -336,6 +346,12 @@ func (m *RFBKeepaliveManager) EnsureUsers(ctx context.Context, users []string) m
 		m.mu.Unlock()
 
 		if sess != nil && sess.Alive() && m.isSessionUnlocked(user) {
+			m.mu.Lock()
+			stale := m.generation != gen
+			m.mu.Unlock()
+			if stale {
+				return nil
+			}
 			statuses[user] = activeSt
 			continue
 		}
@@ -343,6 +359,10 @@ func (m *RFBKeepaliveManager) EnsureUsers(ctx context.Context, users []string) m
 		if sess != nil {
 			_ = sess.Close()
 			m.mu.Lock()
+			if m.generation != gen {
+				m.mu.Unlock()
+				return nil
+			}
 			if cur, exists := m.entries[user]; exists && cur.session == sess {
 				cur.session = nil
 			}
@@ -363,6 +383,10 @@ func (m *RFBKeepaliveManager) EnsureUsers(ctx context.Context, users []string) m
 		if readErr != nil {
 			doneNow := m.now()
 			m.mu.Lock()
+			if m.generation != gen {
+				m.mu.Unlock()
+				return nil
+			}
 			cur, exists := m.entries[user]
 			if !exists {
 				m.mu.Unlock()
@@ -372,6 +396,13 @@ func (m *RFBKeepaliveManager) EnsureUsers(ctx context.Context, users []string) m
 			m.mu.Unlock()
 			m.logf("headless RFB keychain read failed for %s: %v", user, readErr)
 			continue
+		}
+
+		m.mu.Lock()
+		stale := m.generation != gen
+		m.mu.Unlock()
+		if stale {
+			return nil
 		}
 
 		addr := strings.TrimSpace(m.Addr)
@@ -387,6 +418,10 @@ func (m *RFBKeepaliveManager) EnsureUsers(ctx context.Context, users []string) m
 		doneNow := m.now()
 		if err != nil {
 			m.mu.Lock()
+			if m.generation != gen {
+				m.mu.Unlock()
+				return nil
+			}
 			cur, exists := m.entries[user]
 			if !exists {
 				m.mu.Unlock()
@@ -400,10 +435,14 @@ func (m *RFBKeepaliveManager) EnsureUsers(ctx context.Context, users []string) m
 		}
 
 		m.mu.Lock()
+		stale = m.generation != gen
 		cur, exists := m.entries[user]
-		if !exists {
+		if stale || !exists {
 			m.mu.Unlock()
 			_ = newSess.Close()
+			if stale {
+				return nil
+			}
 			continue
 		}
 		cur.session = newSess
@@ -431,6 +470,7 @@ func (m *RFBKeepaliveManager) EnsureUsers(ctx context.Context, users []string) m
 func (m *RFBKeepaliveManager) CloseAll() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.generation++
 	for u, entry := range m.entries {
 		if entry.session != nil {
 			_ = entry.session.Close()

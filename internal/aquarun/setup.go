@@ -470,7 +470,7 @@ func waitForHeadlessWatchdogUnlock(opts headlessUnlockWaitOptions) (bool, string
 	deadline := nowFn().Add(opts.Timeout)
 	lastReportedKey := ""
 	lastErrMsg := ""
-	for {
+	for nowFn().Before(deadline) {
 		if opts.IsReady != nil && opts.IsReady() {
 			return true, "", false
 		}
@@ -487,11 +487,17 @@ func waitForHeadlessWatchdogUnlock(opts headlessUnlockWaitOptions) (bool, string
 				}
 			}
 		}
-		if !nowFn().Before(deadline) {
-			return false, lastErrMsg, false
+		remaining := deadline.Sub(nowFn())
+		if remaining <= 0 {
+			break
 		}
-		sleepFn(poll)
+		wait := poll
+		if remaining < wait {
+			wait = remaining
+		}
+		sleepFn(wait)
 	}
+	return false, lastErrMsg, false
 }
 
 func RunConnect(argv []string) int {
