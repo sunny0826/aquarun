@@ -107,7 +107,7 @@ func waitForWatchdogHeadlessUnlock(
 		}
 		if readFailure != nil {
 			if hs, failed := readFailure(user, attemptStartedAt); failed {
-				if hs.State == HeadlessStateAuthErr || isDefinitiveHeadlessAuthError(hs.LastError) {
+				if isDefinitiveHeadlessFailure(hs) {
 					return true, fmt.Errorf("%w for user %q and headless unlock failed: %s; re-run 'aquarun connect --save-keychain' or unlock with 'aquarun connect'", errOffscreenScreenLocked, user, hs.LastError)
 				}
 				return false, nil
@@ -142,10 +142,6 @@ func unlockOffscreenHeadless(ctx context.Context, opts RFBClientOptions) (bool, 
 	}
 	defer client.Close()
 	return client.UnlockIfLocked(ctx, opts)
-}
-
-func defaultOffscreenPreflight(user string) error {
-	return defaultOffscreenPreflightWithAdmission(user, MemoryAdmissionCritical)
 }
 
 func defaultOffscreenPreflightWithAdmission(user, memoryAdmission string) error {
@@ -227,19 +223,30 @@ func (p *offscreenPrep) Release() {
 	}
 }
 
-func prepareOffscreenRun(user string, uid int, sharedRoot string, timeout int, skipLock, skipPreflight bool, preflight func(string) error) (*offscreenPrep, int, error) {
-	return prepareOffscreenRunWithAdmission(user, uid, sharedRoot, timeout, MemoryAdmissionCritical, skipLock, skipPreflight, preflight)
+type offscreenPrepOptions struct {
+	User            string
+	UID             int
+	SharedRoot      string
+	Timeout         int
+	MemoryAdmission string
+	SkipLock        bool
+	SkipPreflight   bool
+	Preflight       func(string) error
 }
 
-func prepareOffscreenRunWithAdmission(user string, uid int, sharedRoot string, timeout int, memoryAdmission string, skipLock, skipPreflight bool, preflight func(string) error) (*offscreenPrep, int, error) {
+func prepareOffscreenRun(opts offscreenPrepOptions) (*offscreenPrep, int, error) {
+	memoryAdmission := opts.MemoryAdmission
+	if strings.TrimSpace(memoryAdmission) == "" {
+		memoryAdmission = MemoryAdmissionCritical
+	}
 	prep := &offscreenPrep{}
-	if !skipLock {
+	if !opts.SkipLock {
 		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 		lock, lockErr := AcquireGUILock(ctx, GUILockOptions{
-			SharedRoot: sharedRoot,
-			User:       user,
-			UID:        uid,
-			Timeout:    time.Duration(timeout) * time.Second,
+			SharedRoot: opts.SharedRoot,
+			User:       opts.User,
+			UID:        opts.UID,
+			Timeout:    time.Duration(opts.Timeout) * time.Second,
 		})
 		stop()
 		if lockErr != nil {
@@ -256,13 +263,14 @@ func prepareOffscreenRunWithAdmission(user string, uid int, sharedRoot string, t
 		}
 		prep.release = func() { _ = lock.Release() }
 	}
-	if !skipPreflight {
+	if !opts.SkipPreflight {
+		preflight := opts.Preflight
 		if preflight == nil {
 			preflight = func(u string) error {
 				return defaultOffscreenPreflightWithAdmission(u, memoryAdmission)
 			}
 		}
-		if err := preflight(user); err != nil {
+		if err := preflight(opts.User); err != nil {
 			prep.Release()
 			return nil, 1, err
 		}

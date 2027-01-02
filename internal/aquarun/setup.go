@@ -145,6 +145,11 @@ func RunInit(argv []string) int {
 		})
 	}
 
+	if err := ValidateUsername(user); err != nil {
+		fmt.Fprintf(os.Stderr, "[aquarun] ERROR: invalid target user %q: %v\n", user, err)
+		return 2
+	}
+
 	fmt.Printf("== aquarun init (target user: %s) ==\n", user)
 
 	uid, err := ResolveTargetUID(user, LookupUserID, os.Getuid())
@@ -267,7 +272,7 @@ func RunInit(argv []string) int {
 		fmt.Println("[6/6] Skipped AI coding agent integration (--skip-agent)")
 	}
 
-	raw, ioregErr := exec.Command("ioreg", "-n", "Root", "-d1", "-a").Output()
+	raw, ioregErr := readIoregConsoleXML()
 	if ioregErr != nil || ParseConsoleSession(raw, uid, user, CurrentUsername()) != nil {
 		if *flagNoConnect {
 			fmt.Println("\nNext step: run 'aquarun connect' to open the secondary virtual desktop.")
@@ -398,10 +403,6 @@ func defaultEnsureHeadlessWatchdog(cfgPath, user, sshKey string, out io.Writer) 
 	return 0, nil
 }
 
-func readHeadlessAuthFailure(user string) (string, bool) {
-	return readHeadlessAuthFailureSince(user, time.Time{})
-}
-
 func readHeadlessFailureSince(user string, since time.Time) (HeadlessKeepaliveStatus, bool) {
 	home, err := os.UserHomeDir()
 	if err != nil || strings.TrimSpace(home) == "" {
@@ -434,16 +435,74 @@ func readHeadlessFailureSince(user string, since time.Time) (HeadlessKeepaliveSt
 	return hs, true
 }
 
-func readHeadlessAuthFailureSince(user string, since time.Time) (string, bool) {
-	hs, ok := readHeadlessFailureSince(user, since)
-	if !ok || hs.State != HeadlessStateAuthErr {
-		return "", false
-	}
-	return hs.LastError, true
-}
-
 func isDefinitiveHeadlessAuthError(msg string) bool {
 	return strings.Contains(msg, "SecurityResult=") || strings.Contains(msg, "SessionSelect Command 2 status=")
+}
+
+func isDefinitiveHeadlessFailure(hs HeadlessKeepaliveStatus) bool {
+	return hs.State == HeadlessStateAuthErr || isDefinitiveHeadlessAuthError(hs.LastError)
+}
+
+type headlessUnlockWaitOptions struct {
+	User               string
+	AttemptStartedAt   time.Time
+	Timeout            time.Duration
+	PollInterval       time.Duration
+	IsReady            func() bool
+	ReadFailure        func(user string, since time.Time) (HeadlessKeepaliveStatus, bool)
+	OnTransientFailure func(hs HeadlessKeepaliveStatus)
+	Sleep              func(time.Duration)
+	Now                func() time.Time
+}
+
+func waitForHeadlessWatchdogUnlock(opts headlessUnlockWaitOptions) (bool, string, bool) {
+	nowFn := opts.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	sleepFn := opts.Sleep
+	if sleepFn == nil {
+		sleepFn = time.Sleep
+	}
+	poll := opts.PollInterval
+	if poll <= 0 {
+		poll = 500 * time.Millisecond
+	}
+	readFail := opts.ReadFailure
+	if readFail == nil {
+		readFail = readHeadlessFailureSince
+	}
+	deadline := nowFn().Add(opts.Timeout)
+	lastReportedKey := ""
+	lastErrMsg := ""
+	for nowFn().Before(deadline) {
+		if opts.IsReady != nil && opts.IsReady() {
+			return true, "", false
+		}
+		if hs, failed := readFail(opts.User, opts.AttemptStartedAt); failed {
+			if isDefinitiveHeadlessFailure(hs) {
+				return false, hs.LastError, true
+			}
+			lastErrMsg = hs.LastError
+			key := hs.LastErrorAt + "|" + hs.LastError
+			if key != lastReportedKey {
+				lastReportedKey = key
+				if opts.OnTransientFailure != nil {
+					opts.OnTransientFailure(hs)
+				}
+			}
+		}
+		remaining := deadline.Sub(nowFn())
+		if remaining <= 0 {
+			break
+		}
+		wait := poll
+		if remaining < wait {
+			wait = remaining
+		}
+		sleepFn(wait)
+	}
+	return false, lastErrMsg, false
 }
 
 func RunConnect(argv []string) int {
@@ -552,7 +611,7 @@ func connectVirtualDesktopWithOptions(opts connectOptions, out io.Writer) int {
 	hasKeychain := HasOffscreenKeychainPassword(user)
 
 	if !opts.Force && !opts.Window {
-		if raw, err := exec.Command("ioreg", "-n", "Root", "-d1", "-a").Output(); err == nil {
+		if raw, err := readIoregConsoleXML(); err == nil {
 			if ParseConsoleSession(raw, uid, user, caller) == nil {
 				_ = EnsureOffscreenScreensaverDisabled(user, sshKey)
 				if hasKeychain && opts.SaveKeychain {
@@ -580,31 +639,30 @@ func connectVirtualDesktopWithOptions(opts connectOptions, out io.Writer) int {
 			if opts.WaitSeconds <= 0 {
 				return 0
 			}
-			deadline := time.Now().Add(time.Duration(opts.WaitSeconds) * time.Second)
-			lastReportedKey := ""
-			lastErrMsg := ""
-			for time.Now().Before(deadline) {
-				if raw, iErr := exec.Command("ioreg", "-n", "Root", "-d1", "-a").Output(); iErr == nil {
-					if ParseConsoleSession(raw, uid, user, caller) == nil {
-						if _, gErr := sshRun(user, sshKey, fmt.Sprintf("launchctl print gui/%d >/dev/null 2>&1", uid), nil); gErr == nil {
-							fmt.Fprintf(out, "[aquarun] Connected headlessly (zero windows)! user=%s uid=%d Aqua session is ready.\n", user, uid)
-							return 0
-						}
+			unlocked, lastErrMsg, authFailed := waitForHeadlessWatchdogUnlock(headlessUnlockWaitOptions{
+				User:             user,
+				AttemptStartedAt: attemptStartedAt,
+				Timeout:          time.Duration(opts.WaitSeconds) * time.Second,
+				PollInterval:     500 * time.Millisecond,
+				IsReady: func() bool {
+					raw, iErr := readIoregConsoleXML()
+					if iErr != nil || ParseConsoleSession(raw, uid, user, caller) != nil {
+						return false
 					}
-				}
-				if hs, failed := readHeadlessFailureSince(user, attemptStartedAt); failed {
-					if hs.State == HeadlessStateAuthErr || isDefinitiveHeadlessAuthError(hs.LastError) {
-						fmt.Fprintf(os.Stderr, "[aquarun] ERROR: headless RFB auth failed for %q (%s). Re-run 'aquarun connect --save-keychain' or use 'aquarun connect --window'.\n", user, hs.LastError)
-						return 1
-					}
-					lastErrMsg = hs.LastError
-					key := hs.LastErrorAt + "|" + hs.LastError
-					if key != lastReportedKey {
-						lastReportedKey = key
-						fmt.Fprintf(out, "[aquarun] WARN: headless connect attempt %d for %q failed (%s); waiting for watchdog retry (or press Ctrl+C and run 'aquarun connect --window')\n", hs.ConsecutiveFailures, user, hs.LastError)
-					}
-				}
-				time.Sleep(500 * time.Millisecond)
+					_, gErr := sshRun(user, sshKey, fmt.Sprintf("launchctl print gui/%d >/dev/null 2>&1", uid), nil)
+					return gErr == nil
+				},
+				OnTransientFailure: func(hs HeadlessKeepaliveStatus) {
+					fmt.Fprintf(out, "[aquarun] WARN: headless connect attempt %d for %q failed (%s); waiting for watchdog retry (or press Ctrl+C and run 'aquarun connect --window')\n", hs.ConsecutiveFailures, user, hs.LastError)
+				},
+			})
+			if unlocked {
+				fmt.Fprintf(out, "[aquarun] Connected headlessly (zero windows)! user=%s uid=%d Aqua session is ready.\n", user, uid)
+				return 0
+			}
+			if authFailed {
+				fmt.Fprintf(os.Stderr, "[aquarun] ERROR: headless RFB auth failed for %q (%s). Re-run 'aquarun connect --save-keychain' or use 'aquarun connect --window'.\n", user, lastErrMsg)
+				return 1
 			}
 			if lastErrMsg != "" {
 				fmt.Fprintf(os.Stderr, "[aquarun] Timed out waiting for headless unlock of %s (last error: %s); check 'aquarun status' or fall back to 'aquarun connect --window'.\n", user, lastErrMsg)
@@ -651,7 +709,7 @@ func connectVirtualDesktopWithOptions(opts connectOptions, out io.Writer) int {
 	fmt.Fprintf(out, "[aquarun] Waiting up to %ds for %s (uid=%d) Aqua session...\n", opts.WaitSeconds, user, uid)
 	deadline := time.Now().Add(time.Duration(opts.WaitSeconds) * time.Second)
 	for time.Now().Before(deadline) {
-		if raw, err := exec.Command("ioreg", "-n", "Root", "-d1", "-a").Output(); err == nil {
+		if raw, err := readIoregConsoleXML(); err == nil {
 			if ParseConsoleSession(raw, uid, user, caller) == nil {
 				if _, gErr := sshRun(user, sshKey, fmt.Sprintf("launchctl print gui/%d >/dev/null 2>&1", uid), nil); gErr == nil {
 					if !opts.KeepWindow && !opts.Force {

@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -37,7 +38,13 @@ func TestRunAutoForegroundAppliesExtraPaths(t *testing.T) {
 
 	t.Setenv("HOME", fakeHome)
 	t.Setenv("AQUARUN_USER", "")
+	t.Setenv("AQUARUN_MEMORY_ADMISSION", "")
 	t.Setenv("GITHUB_OUTPUT", ghOutput)
+	origReadMemoryPressure := readMemoryPressureFn
+	readMemoryPressureFn = func() (MemoryPressureSnapshot, error) {
+		return MemoryPressureSnapshot{Level: MemoryPressureNormal, Label: "normal"}, nil
+	}
+	t.Cleanup(func() { readMemoryPressureFn = origReadMemoryPressure })
 	if err := os.WriteFile(ghOutput, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -449,5 +456,220 @@ func TestAutoPrepFailureOutcome(t *testing.T) {
 				t.Fatalf("expected reason to include %q, got %q", tc.err.Error(), reason)
 			}
 		})
+	}
+}
+
+func TestRunAutoWritesSingleGitHubOutputModeOnPreflightFailure(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("darwin-only offscreen path")
+	}
+	origCheck := checkOffscreenSessionFn
+	origPrep := prepareOffscreenRunFn
+	t.Cleanup(func() {
+		checkOffscreenSessionFn = origCheck
+		prepareOffscreenRunFn = origPrep
+	})
+
+	checkOffscreenSessionFn = func(user, sshKey string) (int, []string, error) {
+		return 599, nil, nil
+	}
+
+	cases := []struct {
+		name      string
+		extraArgs []string
+		prepRC    int
+		prepErr   error
+		wantRC    int
+		wantLines []string
+	}{
+		{
+			name:      "preflight_fallback_foreground_single_line",
+			extraArgs: []string{"--fallback-foreground"},
+			prepRC:    1,
+			prepErr:   errOffscreenScreenLocked,
+			wantRC:    0,
+			wantLines: []string{"mode=foreground"},
+		},
+		{
+			name:      "preflight_unavailable_single_line",
+			prepRC:    1,
+			prepErr:   errOffscreenScreenLocked,
+			wantRC:    DefaultUnavailableExitCode,
+			wantLines: []string{"mode=unavailable"},
+		},
+		{
+			name:      "lock_timeout_emits_no_stale_mode",
+			extraArgs: []string{"--fallback-foreground"},
+			prepRC:    124,
+			prepErr:   nil,
+			wantRC:    124,
+			wantLines: nil,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tmp := t.TempDir()
+			ghOut := filepath.Join(tmp, "github_output")
+			if err := os.WriteFile(ghOut, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("AQUARUN_USER", "")
+			t.Setenv("AQUARUN_SSH_KEY", "")
+			t.Setenv("AQUARUN_SHARED_ROOT", "")
+			t.Setenv("AQUARUN_MEMORY_ADMISSION", "")
+			t.Setenv("GITHUB_OUTPUT", ghOut)
+
+			prepareOffscreenRunFn = func(offscreenPrepOptions) (*offscreenPrep, int, error) {
+				return nil, tc.prepRC, tc.prepErr
+			}
+
+			args := append([]string{"--config", filepath.Join(tmp, "missing.json"), "--user", "offscreen"}, tc.extraArgs...)
+			args = append(args, "--", "/bin/sh", "-c", "exit 0")
+			rc := RunAuto(args)
+			if rc != tc.wantRC {
+				t.Fatalf("RunAuto rc=%d, want %d", rc, tc.wantRC)
+			}
+			raw, err := os.ReadFile(ghOut)
+			if err != nil {
+				t.Fatal(err)
+			}
+			trimmed := strings.TrimSpace(string(raw))
+			var gotLines []string
+			if trimmed != "" {
+				gotLines = strings.Split(trimmed, "\n")
+			}
+			if len(gotLines) != len(tc.wantLines) {
+				t.Fatalf("GITHUB_OUTPUT lines=%q, want %q", gotLines, tc.wantLines)
+			}
+			for i := range tc.wantLines {
+				if gotLines[i] != tc.wantLines[i] {
+					t.Fatalf("GITHUB_OUTPUT[%d]=%q, want %q", i, gotLines[i], tc.wantLines[i])
+				}
+			}
+		})
+	}
+}
+
+func TestRunAutoOffscreenRunsSingleSessionCheckAndForwardsTypedSpec(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("darwin-only offscreen path")
+	}
+	origCheck := checkOffscreenSessionFn
+	origPrep := prepareOffscreenRunFn
+	origExec := executeOffscreenCommandFn
+	t.Cleanup(func() {
+		checkOffscreenSessionFn = origCheck
+		prepareOffscreenRunFn = origPrep
+		executeOffscreenCommandFn = origExec
+	})
+
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "config.json")
+	if err := SaveConfig(cfgPath, Config{
+		User:          "e2e",
+		SSHKey:        filepath.Join(tmp, "id_e2e"),
+		SharedRoot:    filepath.Join(tmp, "shared"),
+		Timeout:       90,
+		PreservePaths: []string{".build"},
+		Excludes:      []string{"*.tmp"},
+		ExtraPaths:    []string{"/opt/cfg/bin"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ghOut := filepath.Join(tmp, "github_output")
+	if err := os.WriteFile(ghOut, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AQUARUN_USER", "")
+	t.Setenv("AQUARUN_SSH_KEY", "")
+	t.Setenv("AQUARUN_SHARED_ROOT", "")
+	t.Setenv("AQUARUN_TIMEOUT", "")
+	t.Setenv("AQUARUN_MEMORY_ADMISSION", "")
+	t.Setenv("GITHUB_OUTPUT", ghOut)
+
+	checkCalls := 0
+	checkOffscreenSessionFn = func(user, sshKey string) (int, []string, error) {
+		checkCalls++
+		return 512, nil, nil
+	}
+	releaseCalls := 0
+	prepareOffscreenRunFn = func(opts offscreenPrepOptions) (*offscreenPrep, int, error) {
+		return &offscreenPrep{release: func() { releaseCalls++ }}, 0, nil
+	}
+	var gotSpec offscreenCommandSpec
+	executeOffscreenCommandFn = func(spec offscreenCommandSpec) int {
+		gotSpec = spec
+		return 0
+	}
+
+	rc := RunAuto([]string{
+		"--config", cfgPath,
+		"--preserve-path", "DerivedData",
+		"--sync-back", "artifacts",
+		"--exclude", "*.log",
+		"--extra-path", "/opt/cli/bin",
+		"--env", "FOO=bar",
+		"--no-mise",
+		"--", "swift", "test",
+	})
+	if rc != 0 {
+		t.Fatalf("RunAuto rc=%d, want 0", rc)
+	}
+	if checkCalls != 1 {
+		t.Fatalf("expected exactly 1 CheckOffscreenSession call, got %d", checkCalls)
+	}
+	if releaseCalls != 1 {
+		t.Fatalf("expected prep.Release exactly once, got %d", releaseCalls)
+	}
+	if gotSpec.UID != 512 || !gotSpec.NoMise || len(gotSpec.PreservePaths) != 2 || len(gotSpec.SyncBackPaths) != 1 || len(gotSpec.Excludes) != 2 || len(gotSpec.ExtraPaths) != 2 || len(gotSpec.Command) != 2 {
+		t.Fatalf("unexpected forwarded spec: %+v", gotSpec)
+	}
+	rawOut, _ := os.ReadFile(ghOut)
+	if strings.TrimSpace(string(rawOut)) != "mode=offscreen" {
+		t.Fatalf("expected single mode=offscreen in GITHUB_OUTPUT, got %q", string(rawOut))
+	}
+}
+
+func TestRunCommandValidatesUsageBeforeSessionCheck(t *testing.T) {
+	origCheck := checkOffscreenSessionFn
+	t.Cleanup(func() { checkOffscreenSessionFn = origCheck })
+
+	checkCalls := 0
+	checkOffscreenSessionFn = func(user, sshKey string) (int, []string, error) {
+		checkCalls++
+		return 512, nil, nil
+	}
+
+	tmp := t.TempDir()
+	missingCfg := filepath.Join(tmp, "missing.json")
+	cases := [][]string{
+		{"--config", missingCfg},
+		{"--config", missingCfg, "--memory-admission", "bogus", "--", "echo", "hi"},
+		{"--config", missingCfg, "--preserve-path", "../evil", "--", "echo", "hi"},
+		{"--config", missingCfg, "--stage-asset", "INVALID", "--", "echo", "hi"},
+		{"--config", missingCfg, "--stage-asset", "FOO=", "--", "echo", "hi"},
+	}
+	for _, argv := range cases {
+		if rc := runCommand(argv); rc != 2 {
+			t.Fatalf("runCommand(%v) rc=%d, want 2", argv, rc)
+		}
+	}
+	marker := filepath.Join(tmp, "should-not-run")
+	autoCases := [][]string{
+		{"--config", missingCfg, "--fallback-foreground", "--stage-asset", "INVALID", "--", "/bin/sh", "-c", "touch " + ShellQuote(marker)},
+		{"--config", missingCfg, "--fallback-foreground", "--stage-asset", "FOO=", "--", "/bin/sh", "-c", "touch " + ShellQuote(marker)},
+		{"--config", missingCfg, "--user", "offscreen", "--fallback-foreground", "--stage-asset", "=path", "--", "/bin/sh", "-c", "touch " + ShellQuote(marker)},
+	}
+	for _, argv := range autoCases {
+		if rc := RunAuto(argv); rc != 2 {
+			t.Fatalf("RunAuto(%v) rc=%d, want 2", argv, rc)
+		}
+	}
+	if fileExists(marker) {
+		t.Fatal("RunAuto must reject malformed --stage-asset before running foreground command")
+	}
+	if checkCalls != 0 {
+		t.Fatalf("expected usage validation to fail before CheckOffscreenSession, got %d calls", checkCalls)
 	}
 }

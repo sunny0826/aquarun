@@ -25,7 +25,13 @@ const (
 	xcodeFirstLaunchLicensePending
 )
 
+type xcodeFirstLaunchProbe struct {
+	Status xcodeFirstLaunchStatus
+	Check  DoctorCheck
+}
+
 var (
+	probeXcodeFirstLaunchFn         = defaultProbeXcodeFirstLaunch
 	checkXcodeFirstLaunchFn         = defaultCheckXcodeFirstLaunch
 	checkXcodeLicenseAcceptedFn     = defaultCheckXcodeLicenseAccepted
 	privilegedXcodeRunFirstLaunchFn = defaultRunXcodeFirstLaunch
@@ -36,39 +42,62 @@ func isXcodeAppDeveloperDir(devDir string) bool {
 	return strings.HasSuffix(trimmed, ".app/Contents/Developer")
 }
 
-func evaluateXcodeFirstLaunchCheck(devDir string, firstLaunchErr error, firstLaunchOut string) (DoctorCheck, bool) {
+func evaluateXcodeFirstLaunchProbe(devDir string, firstLaunchErr error, firstLaunchOut string, licenseAccepted bool) xcodeFirstLaunchProbe {
 	if !isXcodeAppDeveloperDir(devDir) {
-		return DoctorCheck{}, false
+		return xcodeFirstLaunchProbe{Status: xcodeFirstLaunchNotApplicable}
 	}
 	if firstLaunchErr == nil {
-		return DoctorCheck{
-			Name:   "Xcode first launch",
-			Status: "PASS",
-			Detail: "system components installed",
-		}, true
+		return xcodeFirstLaunchProbe{
+			Status: xcodeFirstLaunchReady,
+			Check: DoctorCheck{
+				Name:   "Xcode first launch",
+				Status: "PASS",
+				Detail: "system components installed",
+			},
+		}
 	}
-	licensePending := isXcodeLicensePendingError(firstLaunchOut, firstLaunchErr)
+	outMentionsLicense := strings.Contains(strings.ToLower(firstLaunchOut), "license")
+	if !licenseAccepted || outMentionsLicense {
+		detail := "Xcode license agreement not accepted (required for XCUITest)"
+		if outMentionsLicense {
+			if line := strings.TrimSpace(firstLine(firstLaunchOut)); line != "" {
+				detail = line
+			}
+		}
+		return xcodeFirstLaunchProbe{
+			Status: xcodeFirstLaunchLicensePending,
+			Check: DoctorCheck{
+				Name:   "Xcode first launch",
+				Status: "WARN",
+				Detail: detail,
+				Fix:    "sudo xcodebuild -license && sudo xcodebuild -runFirstLaunch",
+			},
+		}
+	}
 	detail := "system components pending (needed for XCUITest)"
 	var exitErr *exec.ExitError
 	if errors.As(firstLaunchErr, &exitErr) {
-		if licensePending {
-			detail = fmt.Sprintf("pending (exit %d; system components or license required for XCUITest)", exitErr.ExitCode())
-		} else {
-			detail = fmt.Sprintf("pending (exit %d; system components required for XCUITest)", exitErr.ExitCode())
-		}
+		detail = fmt.Sprintf("pending (exit %d; system components required for XCUITest)", exitErr.ExitCode())
 	} else if line := strings.TrimSpace(firstLine(firstLaunchOut)); line != "" {
 		detail = line
 	}
-	fix := "sudo xcodebuild -runFirstLaunch"
-	if licensePending && strings.Contains(strings.ToLower(firstLaunchOut), "license") {
-		fix = "sudo xcodebuild -license && sudo xcodebuild -runFirstLaunch"
+	return xcodeFirstLaunchProbe{
+		Status: xcodeFirstLaunchComponentsPending,
+		Check: DoctorCheck{
+			Name:   "Xcode first launch",
+			Status: "WARN",
+			Detail: detail,
+			Fix:    "sudo xcodebuild -runFirstLaunch",
+		},
 	}
-	return DoctorCheck{
-		Name:   "Xcode first launch",
-		Status: "WARN",
-		Detail: detail,
-		Fix:    fix,
-	}, true
+}
+
+func evaluateXcodeFirstLaunchCheck(devDir string, firstLaunchErr error, firstLaunchOut string) (DoctorCheck, bool) {
+	probe := evaluateXcodeFirstLaunchProbe(devDir, firstLaunchErr, firstLaunchOut, true)
+	if probe.Status == xcodeFirstLaunchNotApplicable {
+		return DoctorCheck{}, false
+	}
+	return probe.Check, true
 }
 
 func defaultCheckXcodeLicenseAccepted() bool {
@@ -80,51 +109,53 @@ func defaultCheckXcodeLicenseAccepted() bool {
 	return exec.CommandContext(ctx, xcodebuildPath, "-license", "check").Run() == nil
 }
 
-func defaultCheckXcodeFirstLaunch() (DoctorCheck, bool) {
-	if runtime.GOOS != "darwin" {
-		return DoctorCheck{}, false
+func probeXcodeFirstLaunchWith(
+	selectDevDir func() (string, error),
+	checkFirstLaunch func() (string, error),
+	checkLicenseAccepted func() bool,
+) xcodeFirstLaunchProbe {
+	devDir, devErr := selectDevDir()
+	if devErr != nil || !isXcodeAppDeveloperDir(devDir) {
+		return xcodeFirstLaunchProbe{Status: xcodeFirstLaunchNotApplicable}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	devOut, devErr := exec.CommandContext(ctx, xcodeSelectPath, "-p").Output()
-	cancel()
-	if devErr != nil {
-		return DoctorCheck{}, false
+	flOut, flErr := checkFirstLaunch()
+	if flErr == nil {
+		return evaluateXcodeFirstLaunchProbe(devDir, nil, "", true)
 	}
-	devDir := strings.TrimSpace(string(devOut))
-	if !isXcodeAppDeveloperDir(devDir) {
-		return DoctorCheck{}, false
-	}
-	flCtx, flCancel := context.WithTimeout(context.Background(), 10*time.Second)
-	flOut, flErr := exec.CommandContext(flCtx, xcodebuildPath, "-checkFirstLaunchStatus").CombinedOutput()
-	flCancel()
-	if flErr != nil && !checkXcodeLicenseAcceptedFn() {
-		return DoctorCheck{
-			Name:   "Xcode first launch",
-			Status: "WARN",
-			Detail: "Xcode license agreement not accepted (required for XCUITest)",
-			Fix:    "sudo xcodebuild -license && sudo xcodebuild -runFirstLaunch",
-		}, true
-	}
-	return evaluateXcodeFirstLaunchCheck(devDir, flErr, string(flOut))
+	return evaluateXcodeFirstLaunchProbe(devDir, flErr, flOut, checkLicenseAccepted())
 }
 
-func isXcodeLicensePendingCheck(chk DoctorCheck) bool {
-	lower := strings.ToLower(chk.Detail)
-	return strings.Contains(lower, "license") || strings.Contains(lower, "exit 69")
+func defaultProbeXcodeFirstLaunch() xcodeFirstLaunchProbe {
+	if runtime.GOOS != "darwin" {
+		return xcodeFirstLaunchProbe{Status: xcodeFirstLaunchNotApplicable}
+	}
+	return probeXcodeFirstLaunchWith(
+		func() (string, error) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			out, err := exec.CommandContext(ctx, xcodeSelectPath, "-p").Output()
+			return strings.TrimSpace(string(out)), err
+		},
+		func() (string, error) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			out, err := exec.CommandContext(ctx, xcodebuildPath, "-checkFirstLaunchStatus").CombinedOutput()
+			return string(out), err
+		},
+		checkXcodeLicenseAcceptedFn,
+	)
+}
+
+func defaultCheckXcodeFirstLaunch() (DoctorCheck, bool) {
+	probe := probeXcodeFirstLaunchFn()
+	if probe.Status == xcodeFirstLaunchNotApplicable {
+		return DoctorCheck{}, false
+	}
+	return probe.Check, true
 }
 
 func inspectXcodeFirstLaunch() xcodeFirstLaunchStatus {
-	chk, ok := checkXcodeFirstLaunchFn()
-	if !ok {
-		return xcodeFirstLaunchNotApplicable
-	}
-	if chk.Status == "PASS" {
-		return xcodeFirstLaunchReady
-	}
-	if isXcodeLicensePendingCheck(chk) || !checkXcodeLicenseAcceptedFn() {
-		return xcodeFirstLaunchLicensePending
-	}
-	return xcodeFirstLaunchComponentsPending
+	return probeXcodeFirstLaunchFn().Status
 }
 
 func defaultRunXcodeFirstLaunch() (string, error) {

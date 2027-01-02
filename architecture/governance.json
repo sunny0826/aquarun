@@ -108,6 +108,21 @@
       "enforced_by": "TestGovernanceInternalSkillsBoundary"
     },
     {
+      "id": "GOV-012",
+      "name": "rfb_preauth_no_credentials_and_single_dh_handshake",
+      "enforced_by": "TestGovernanceRFBPreAuthNoCredentials"
+    },
+    {
+      "id": "GOV-013",
+      "name": "rfb_screenshot_readonly_transport_boundary",
+      "enforced_by": "TestGovernanceRFBScreenshotReadOnlyBoundary"
+    },
+    {
+      "id": "GOV-014",
+      "name": "rfb_headless_unlock_must_acquire_unlock_lock",
+      "enforced_by": "TestGovernanceRFBUnlockMustAcquireLock"
+    },
+    {
       "id": "ARCH-001",
       "name": "topology_bidirectional_verification",
       "enforced_by": "TestTopologyBidirectionalVerification"

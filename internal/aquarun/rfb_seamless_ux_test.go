@@ -37,6 +37,9 @@ type mockRFBServer struct {
 	gotClick         atomic.Bool
 	gotReturn        atomic.Bool
 	gotClearField    atomic.Bool
+	shiftDown        atomic.Bool
+	shiftDownSeen    atomic.Bool
+	shiftUpSeen      atomic.Bool
 	dialCount        atomic.Int32
 	mu               sync.Mutex
 	clickX           uint16
@@ -327,26 +330,7 @@ func (s *mockRFBServer) handleConn(conn net.Conn) error {
 			return err
 		}
 		encMode := cipher.NewCBCEncrypter(encBlk, recIV[:])
-		baseLen := 2 + len(s.displayInfoFBU)
-		rem := (baseLen + 20) % 16
-		fillLen := 0
-		if rem != 0 {
-			fillLen = 16 - rem
-		}
-		plain := make([]byte, baseLen+fillLen+20)
-		binary.BigEndian.PutUint16(plain[0:2], uint16(len(s.displayInfoFBU)))
-		copy(plain[2:], s.displayInfoFBU)
-		mac := sha1.New()
-		var zeroSeq [4]byte
-		mac.Write(zeroSeq[:])
-		mac.Write(plain[:baseLen+fillLen])
-		copy(plain[baseLen+fillLen:], mac.Sum(nil))
-		ct := make([]byte, len(plain))
-		encMode.CryptBlocks(ct, plain)
-		frame := make([]byte, 2+len(ct))
-		binary.BigEndian.PutUint16(frame[0:2], uint16(len(ct)))
-		copy(frame[2:], ct)
-		if _, err := conn.Write(frame); err != nil {
+		if err := writeTestEncryptedRFBStream(conn, encMode, s.displayInfoFBU, len(s.displayInfoFBU)); err != nil {
 			return err
 		}
 	}
@@ -418,6 +402,13 @@ func (s *mockRFBServer) handleConn(conn net.Conn) error {
 				keysym := binary.BigEndian.Uint32(dec[2:6])
 				if keysym == rfbKeysymCommandL {
 					cmdDown = down
+				} else if keysym == rfbKeysymShiftL {
+					s.shiftDown.Store(down)
+					if down {
+						s.shiftDownSeen.Store(true)
+					} else {
+						s.shiftUpSeen.Store(true)
+					}
 				} else if down {
 					if keysym == rfbKeysymReturn {
 						s.gotReturn.Store(true)
@@ -971,12 +962,12 @@ func (h failingKickstartHost) LaunchctlKickstart(label string) error {
 func TestHeadlessReviewRegressions(t *testing.T) {
 	t.Run("structured_plist_lock_parsing", func(t *testing.T) {
 		unlockedXML := []byte(`<plist version="1.0"><dict><key>IOConsoleUsers</key><array><dict><key>kCGSSessionUserIDKey</key><integer>502</integer><key>kCGSSessionUserNameKey</key><string>e2e</string><key>kCGSessionLoginDoneKey</key><true/><key>CGSSessionScreenIsLocked</key><false/></dict></array></dict></plist>`)
-		if parseIoregUserLocked(unlockedXML, "e2e") {
-			t.Fatal("locked=false with loginDone=true must not be classified as locked")
+		if locked, err := parseIoregUserLockState(unlockedXML, "e2e"); err != nil || locked {
+			t.Fatalf("locked=false with loginDone=true must not be classified as locked: locked=%t err=%v", locked, err)
 		}
 		lockedXML := []byte(`<plist version="1.0"><dict><key>IOConsoleUsers</key><array><dict><key>kCGSSessionUserIDKey</key><integer>502</integer><key>kCGSSessionUserNameKey</key><string>e2e</string><key>kCGSessionLoginDoneKey</key><true/><key>CGSSessionScreenIsLocked</key><true/></dict></array></dict></plist>`)
-		if !parseIoregUserLocked(lockedXML, "e2e") {
-			t.Fatal("locked=true must be classified as locked")
+		if locked, err := parseIoregUserLockState(lockedXML, "e2e"); err != nil || !locked {
+			t.Fatalf("locked=true must be classified as locked: locked=%t err=%v", locked, err)
 		}
 	})
 
@@ -1140,15 +1131,15 @@ func TestHeadlessReviewRegressions(t *testing.T) {
 			}
 			now = now.Add(2 * time.Minute)
 		}
-		if _, failed := readHeadlessAuthFailure("probe"); !failed {
-			t.Fatal("expected circuit breaker auth_failed state")
+		if hs, failed := readHeadlessFailureSince("probe", time.Time{}); !failed || hs.State != HeadlessStateAuthErr {
+			t.Fatalf("expected circuit breaker auth_failed state, got failed=%t hs=%+v", failed, hs)
 		}
-		if _, failed := readHeadlessAuthFailureSince("probe", now.Add(time.Second)); failed {
-			t.Fatal("readHeadlessAuthFailureSince must ignore errors older than attempt start")
+		if _, failed := readHeadlessFailureSince("probe", now.Add(time.Second)); failed {
+			t.Fatal("readHeadlessFailureSince must ignore errors older than attempt start")
 		}
 		k.ResetBackoff()
 		k.ConnectFn = func(context.Context, RFBClientOptions) (RFBKeepaliveSession, bool, error) {
-			if _, failed := readHeadlessAuthFailure("probe"); failed {
+			if hs, failed := readHeadlessFailureSince("probe", time.Time{}); failed && hs.State == HeadlessStateAuthErr {
 				t.Error("stale auth_failed persisted during retry dial")
 			}
 			return newFakeRFBSession(), true, nil
@@ -1238,6 +1229,441 @@ func TestHeadlessReviewRegressions(t *testing.T) {
 		}
 		if len(rec.Changes) == 0 {
 			t.Fatalf("expected recorded kickstart change on failed restart, got %+v", rec)
+		}
+	})
+}
+
+func TestHeadlessRFBRejectsInvalidBannerAndDHBeforeCredentials(t *testing.T) {
+	validPrime := new(big.Int).Lsh(big.NewInt(1), 511)
+	validPrime.Add(validPrime, big.NewInt(1))
+	validPrimeBytes := make([]byte, 64)
+	validPrime.FillBytes(validPrimeBytes)
+
+	primeMinusOne := new(big.Int).Sub(validPrime, big.NewInt(1))
+	primeMinusOneBytes := make([]byte, 64)
+	primeMinusOne.FillBytes(primeMinusOneBytes)
+
+	oneBytes := make([]byte, 64)
+	oneBytes[len(oneBytes)-1] = 1
+
+	sendType30DHHeader := func(c net.Conn, gen, keyLen uint16) bool {
+		if _, err := c.Write([]byte("RFB 003.889\n")); err != nil {
+			return false
+		}
+		var ver [12]byte
+		if _, err := io.ReadFull(c, ver[:]); err != nil {
+			return false
+		}
+		if _, err := c.Write([]byte{1, 30}); err != nil {
+			return false
+		}
+		var chosen [1]byte
+		if _, err := io.ReadFull(c, chosen[:]); err != nil {
+			return false
+		}
+		var hdr [4]byte
+		binary.BigEndian.PutUint16(hdr[0:2], gen)
+		binary.BigEndian.PutUint16(hdr[2:4], keyLen)
+		_, err := c.Write(hdr[:])
+		return err == nil
+	}
+
+	cases := []struct {
+		name      string
+		wantSub   string
+		handshake func(c net.Conn)
+	}{
+		{
+			name:    "non_apple_banner",
+			wantSub: "RFB 003.889",
+			handshake: func(c net.Conn) {
+				_, _ = c.Write([]byte("RFB 003.008\n"))
+			},
+		},
+		{
+			name:    "generator_lt_2",
+			wantSub: "generator",
+			handshake: func(c net.Conn) {
+				_ = sendType30DHHeader(c, 1, 64)
+			},
+		},
+		{
+			name:    "zero_prime",
+			wantSub: "prime",
+			handshake: func(c net.Conn) {
+				if sendType30DHHeader(c, 5, 64) {
+					_, _ = c.Write(make([]byte, 128))
+				}
+			},
+		},
+		{
+			name:    "server_pub_zero",
+			wantSub: "server public key",
+			handshake: func(c net.Conn) {
+				if sendType30DHHeader(c, 5, 64) {
+					_, _ = c.Write(validPrimeBytes)
+					_, _ = c.Write(make([]byte, 64))
+				}
+			},
+		},
+		{
+			name:    "server_pub_one",
+			wantSub: "server public key",
+			handshake: func(c net.Conn) {
+				if sendType30DHHeader(c, 5, 64) {
+					_, _ = c.Write(validPrimeBytes)
+					_, _ = c.Write(oneBytes)
+				}
+			},
+		},
+		{
+			name:    "server_pub_prime_minus_one",
+			wantSub: "server public key",
+			handshake: func(c net.Conn) {
+				if sendType30DHHeader(c, 5, 64) {
+					_, _ = c.Write(validPrimeBytes)
+					_, _ = c.Write(primeMinusOneBytes)
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var extraBytes atomic.Int32
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var wg sync.WaitGroup
+			t.Cleanup(func() {
+				_ = ln.Close()
+				wg.Wait()
+			})
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for {
+					conn, aErr := ln.Accept()
+					if aErr != nil {
+						return
+					}
+					wg.Add(1)
+					go func(c net.Conn) {
+						defer wg.Done()
+						defer c.Close()
+						_ = c.SetDeadline(time.Now().Add(2 * time.Second))
+						tc.handshake(c)
+						var trailing [1]byte
+						if n, _ := c.Read(trailing[:]); n > 0 {
+							extraBytes.Add(int32(n))
+						}
+					}(conn)
+				}
+			}()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			if _, err := DialHeadlessRFB(ctx, RFBClientOptions{
+				Addr:     ln.Addr().String(),
+				User:     "e2e",
+				Password: "TopSecretPassword!42",
+			}); err == nil || !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("DialHeadlessRFB expected %q error, got %v", tc.wantSub, err)
+			}
+			if _, err := CaptureHeadlessRFBScreenshot(ctx, RFBScreenshotOptions{
+				Addr:     ln.Addr().String(),
+				User:     "e2e",
+				Password: "TopSecretPassword!42",
+			}); err == nil || !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("CaptureHeadlessRFBScreenshot expected %q error, got %v", tc.wantSub, err)
+			}
+			_ = ln.Close()
+			wg.Wait()
+			if got := extraBytes.Load(); got != 0 {
+				t.Fatalf("client transmitted %d byte(s) after invalid DH/banner challenge", got)
+			}
+		})
+	}
+}
+
+func TestHeadlessRFBUnlockReleasesShiftOnCancel(t *testing.T) {
+	srv := startMockAppleRFBServer(t, "e2e", "A!", true, true)
+	dialCtx, dialCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer dialCancel()
+	client, err := DialHeadlessRFB(dialCtx, RFBClientOptions{
+		Addr:     srv.addr(),
+		User:     "e2e",
+		Password: "A!",
+	})
+	if err != nil {
+		t.Fatalf("DialHeadlessRFB: %v", err)
+	}
+	defer client.Close()
+
+	unlockCtx, cancelUnlock := context.WithCancel(context.Background())
+	defer cancelUnlock()
+	go func() {
+		deadline := time.Now().Add(3 * time.Second)
+		for !srv.shiftDownSeen.Load() && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+		cancelUnlock()
+	}()
+
+	_, err = client.UnlockIfLocked(unlockCtx, RFBClientOptions{
+		User:           "e2e",
+		Password:       "A!",
+		ClickHoldoff:   time.Millisecond,
+		PostClickDelay: time.Millisecond,
+		KeyDelay:       40 * time.Millisecond,
+		UnlockWait:     time.Second,
+		IsLockedFn:     func(string) bool { return true },
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	waitDeadline := time.Now().Add(2 * time.Second)
+	for !srv.shiftUpSeen.Load() && time.Now().Before(waitDeadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !srv.shiftDownSeen.Load() || !srv.shiftUpSeen.Load() || srv.shiftDown.Load() {
+		t.Fatalf("expected ShiftL to be released on cancel: downSeen=%t upSeen=%t down=%t", srv.shiftDownSeen.Load(), srv.shiftUpSeen.Load(), srv.shiftDown.Load())
+	}
+}
+
+func TestRFBKeepaliveKeychainFailureTimestampAndConcurrentCloseAll(t *testing.T) {
+	t.Run("multi_user_keychain_failure_records_completion_timestamp", func(t *testing.T) {
+		var mu sync.Mutex
+		curTime := time.Date(2026, 12, 31, 9, 0, 0, 0, time.UTC)
+		base := curTime
+
+		mgr := NewRFBKeepaliveManager(nil)
+		mgr.NowFn = func() time.Time {
+			mu.Lock()
+			defer mu.Unlock()
+			return curTime
+		}
+		mgr.HasKeychainFn = func(string) bool { return true }
+		mgr.IsLockedFn = func(string) bool { return true }
+		mgr.ReadKeychainFn = func(user string) (string, error) {
+			mu.Lock()
+			curTime = curTime.Add(time.Second)
+			mu.Unlock()
+			if user == "offscreen_badkc" {
+				return "", errors.New("keychain locked")
+			}
+			return "secret", nil
+		}
+		mgr.ConnectFn = func(_ context.Context, _ RFBClientOptions) (RFBKeepaliveSession, bool, error) {
+			mu.Lock()
+			curTime = curTime.Add(12 * time.Second)
+			mu.Unlock()
+			return newFakeRFBSession(), true, nil
+		}
+		defer mgr.CloseAll()
+
+		st := mgr.EnsureUsers(context.Background(), []string{"offscreen_slow", "offscreen_badkc"})
+		bad := st["offscreen_badkc"]
+		gotTS, err := time.Parse(time.RFC3339Nano, bad.LastErrorAt)
+		if err != nil {
+			t.Fatalf("parse LastErrorAt %q: %v", bad.LastErrorAt, err)
+		}
+		wantTS := base.Add(14 * time.Second)
+		if !gotTS.Equal(wantTS) {
+			t.Fatalf("expected keychain failure LastErrorAt=%s, got %s", wantTS, gotTS)
+		}
+	})
+
+	t.Run("concurrent_close_all_during_connect_closes_orphan_and_skips_later_users", func(t *testing.T) {
+		inConnect := make(chan struct{})
+		releaseConnect := make(chan struct{})
+		orphanSess := newFakeRFBSession()
+		var secondDialed atomic.Bool
+
+		mgr := NewRFBKeepaliveManager(nil)
+		mgr.HasKeychainFn = func(string) bool { return true }
+		mgr.ReadKeychainFn = func(string) (string, error) { return "secret", nil }
+		mgr.IsLockedFn = func(string) bool { return true }
+		mgr.ConnectFn = func(_ context.Context, opts RFBClientOptions) (RFBKeepaliveSession, bool, error) {
+			if opts.User == "offscreen_race_2" {
+				secondDialed.Store(true)
+				return newFakeRFBSession(), true, nil
+			}
+			close(inConnect)
+			<-releaseConnect
+			return orphanSess, true, nil
+		}
+
+		done := make(chan map[string]HeadlessKeepaliveStatus, 1)
+		go func() {
+			done <- mgr.EnsureUsers(context.Background(), []string{"offscreen_race_1", "offscreen_race_2"})
+		}()
+
+		<-inConnect
+		mgr.CloseAll()
+		close(releaseConnect)
+
+		st := <-done
+		if len(st) != 0 {
+			t.Fatalf("stale EnsureUsers after CloseAll must return empty status, got %+v", st)
+		}
+		if orphanSess.closed.Load() != 1 {
+			t.Fatalf("expected orphaned session to be closed once, got %d", orphanSess.closed.Load())
+		}
+		if secondDialed.Load() {
+			t.Fatal("stale EnsureUsers must not connect subsequent users after CloseAll")
+		}
+	})
+
+	t.Run("concurrent_close_all_during_has_keychain_aborts_stale_round_but_allows_next", func(t *testing.T) {
+		srv := startMockAppleRFBServer(t, "offscreen_close_kc", "Pass!99", true, true)
+		inHasKeychain := make(chan struct{})
+		releaseHasKeychain := make(chan struct{})
+		var firstPass atomic.Bool
+		firstPass.Store(true)
+
+		mgr := NewRFBKeepaliveManager(nil)
+		mgr.Addr = srv.addr()
+		mgr.HasKeychainFn = func(string) bool {
+			if firstPass.CompareAndSwap(true, false) {
+				close(inHasKeychain)
+				<-releaseHasKeychain
+			}
+			return true
+		}
+		mgr.ReadKeychainFn = func(string) (string, error) { return "Pass!99", nil }
+		mgr.IsLockedFn = func(string) bool { return srv.locked.Load() }
+
+		done := make(chan map[string]HeadlessKeepaliveStatus, 1)
+		go func() {
+			done <- mgr.EnsureUsers(context.Background(), []string{"offscreen_close_kc"})
+		}()
+
+		<-inHasKeychain
+		mgr.CloseAll()
+		close(releaseHasKeychain)
+
+		if st := <-done; len(st) != 0 {
+			t.Fatalf("aborted EnsureUsers after CloseAll must return empty status, got %+v", st)
+		}
+		if srv.dialCount.Load() != 0 || srv.gotReturn.Load() {
+			t.Fatalf("stale EnsureUsers must not dial or unlock after CloseAll: dials=%d return=%t", srv.dialCount.Load(), srv.gotReturn.Load())
+		}
+
+		mgr.ConnectFn = func(_ context.Context, _ RFBClientOptions) (RFBKeepaliveSession, bool, error) {
+			return newFakeRFBSession(), false, nil
+		}
+		defer mgr.CloseAll()
+		nextSt := mgr.EnsureUsers(context.Background(), []string{"offscreen_close_kc"})
+		if !nextSt["offscreen_close_kc"].Active {
+			t.Fatalf("new EnsureUsers round after CloseAll must succeed, got %+v", nextSt)
+		}
+	})
+}
+
+func TestHeadlessWatchdogUnlockWaitAndDoctorFixFailFast(t *testing.T) {
+	t.Run("fails_fast_on_definitive_auth_error_without_sleeping", func(t *testing.T) {
+		now := time.Date(2026, 12, 31, 11, 0, 0, 0, time.UTC)
+		sleeps := 0
+		unlocked, errMsg, authFailed := waitForHeadlessWatchdogUnlock(headlessUnlockWaitOptions{
+			User:             "e2e",
+			AttemptStartedAt: now,
+			Timeout:          10 * time.Second,
+			PollInterval:     500 * time.Millisecond,
+			IsReady:          func() bool { return false },
+			ReadFailure: func(string, time.Time) (HeadlessKeepaliveStatus, bool) {
+				return HeadlessKeepaliveStatus{
+					State:     HeadlessStateError,
+					LastError: "RFB authentication or unlock failed: SecurityResult=1",
+				}, true
+			},
+			Sleep: func(d time.Duration) {
+				sleeps++
+				now = now.Add(d)
+			},
+			Now: func() time.Time { return now },
+		})
+		if unlocked || !authFailed || !strings.Contains(errMsg, "SecurityResult=1") || sleeps != 0 {
+			t.Fatalf("expected immediate auth fail-fast, got unlocked=%t authFailed=%t sleeps=%d err=%q", unlocked, authFailed, sleeps, errMsg)
+		}
+	})
+
+	t.Run("runner_doctor_skips_unmanaged_user_and_fails_fast_on_auth_error", func(t *testing.T) {
+		ws := &WatchdogStatus{
+			Running:             true,
+			PID:                 4242,
+			BinaryVersion:       Version,
+			AquaWatchdogEnabled: true,
+			HeadlessUsers:       []string{"managed_offscreen"},
+		}
+		wakes := 0
+		if tryRunnerDoctorHeadlessUnlock(
+			"unmanaged_user",
+			ws,
+			func() bool { return false },
+			func(int) error { wakes++; return nil },
+			nil,
+			func(time.Duration) {},
+			time.Now,
+		) || wakes != 0 {
+			t.Fatalf("unmanaged user must not signal watchdog, wakes=%d", wakes)
+		}
+
+		sleeps := 0
+		now := time.Date(2026, 12, 31, 11, 5, 0, 0, time.UTC)
+		ok := tryRunnerDoctorHeadlessUnlock(
+			"managed_offscreen",
+			ws,
+			func() bool { return false },
+			func(int) error { wakes++; return nil },
+			func(string, time.Time) (HeadlessKeepaliveStatus, bool) {
+				return HeadlessKeepaliveStatus{
+					State:     HeadlessStateAuthErr,
+					LastError: "RFB authentication or unlock failed: SessionSelect Command 2 status=1",
+				}, true
+			},
+			func(d time.Duration) {
+				sleeps++
+				now = now.Add(d)
+			},
+			func() time.Time { return now },
+		)
+		if ok || wakes != 1 || sleeps != 0 {
+			t.Fatalf("expected single wake and immediate auth fail-fast, got ok=%t wakes=%d sleeps=%d", ok, wakes, sleeps)
+		}
+	})
+
+	t.Run("stops_at_deadline_without_post_deadline_probe_and_clamps_final_sleep", func(t *testing.T) {
+		start := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+		now := start
+		checks := 0
+		unlocked, errMsg, authFailed := waitForHeadlessWatchdogUnlock(headlessUnlockWaitOptions{
+			User:             "e2e",
+			AttemptStartedAt: start,
+			Timeout:          time.Second,
+			PollInterval:     500 * time.Millisecond,
+			IsReady: func() bool {
+				checks++
+				now = now.Add(100 * time.Millisecond)
+				return now.Sub(start) >= 1100*time.Millisecond
+			},
+			ReadFailure: func(string, time.Time) (HeadlessKeepaliveStatus, bool) {
+				return HeadlessKeepaliveStatus{}, false
+			},
+			Sleep: func(d time.Duration) {
+				now = now.Add(d)
+			},
+			Now: func() time.Time { return now },
+		})
+		if unlocked || authFailed || errMsg != "" {
+			t.Fatalf("expected clean timeout without late success, got unlocked=%t authFailed=%t err=%q", unlocked, authFailed, errMsg)
+		}
+		if checks != 2 {
+			t.Fatalf("expected exactly 2 checks before 1s deadline, got %d", checks)
+		}
+		if elapsed := now.Sub(start); elapsed != time.Second {
+			t.Fatalf("expected clamped elapsed duration 1s, got %s", elapsed)
 		}
 	})
 }
