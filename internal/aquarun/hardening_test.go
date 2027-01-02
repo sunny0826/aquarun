@@ -342,8 +342,8 @@ func TestContractSyncBackAdmissionJitterAndRFBCanary(t *testing.T) {
 				}(conn)
 			}
 		}()
-		if _, err := ProbeRFBProtocolCanary(context.Background(), driftedLn.Addr().String()); err == nil || !strings.Contains(err.Error(), "security type 30") {
-			t.Fatalf("expected missing type 30 error, got %v", err)
+		if _, err := ProbeRFBProtocolCanary(context.Background(), driftedLn.Addr().String()); !errors.Is(err, ErrRFBCanarySecurityType) {
+			t.Fatalf("expected ErrRFBCanarySecurityType, got %v", err)
 		}
 		if chk := CheckRFBProtocolCanary(driftedLn.Addr().String()); chk.Status != "WARN" {
 			t.Fatalf("expected WARN for drifted RFB server, got %+v", chk)
@@ -375,8 +375,8 @@ func TestContractSyncBackAdmissionJitterAndRFBCanary(t *testing.T) {
 				}(conn)
 			}
 		}()
-		if _, err := ProbeRFBProtocolCanary(context.Background(), badDHLn.Addr().String()); err == nil || !strings.Contains(err.Error(), "DH key length") {
-			t.Fatalf("expected invalid DH key length error, got %v", err)
+		if _, err := ProbeRFBProtocolCanary(context.Background(), badDHLn.Addr().String()); !errors.Is(err, ErrRFBCanaryDHParams) {
+			t.Fatalf("expected ErrRFBCanaryDHParams for invalid DH key length, got %v", err)
 		}
 	})
 }

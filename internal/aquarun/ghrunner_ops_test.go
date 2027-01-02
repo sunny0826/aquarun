@@ -182,8 +182,8 @@ func TestRunnerUpdateCheckDryRunAndApply(t *testing.T) {
 	if copyCall == nil {
 		t.Fatalf("missing runsvc.sh sync call: %+v", host.runs)
 	}
-	if !strings.Contains(string(host.files[RunnerPlistPath(home, "alpha")]), RunnerLabelForID("alpha")) {
-		t.Fatal("plist was not re-rendered")
+	if plistDict := parsePlistDictForTest(t, host.files[RunnerPlistPath(home, "alpha")]); plistDict["Label"] != RunnerLabelForID("alpha") {
+		t.Fatalf("plist was not re-rendered with expected label: %+v", plistDict)
 	}
 	if !host.launchd[RunnerLabelForID("alpha")].Loaded {
 		t.Fatal("runner was not restarted")

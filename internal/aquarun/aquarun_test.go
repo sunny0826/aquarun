@@ -90,8 +90,8 @@ func TestParseConsoleSessionMatchesSecondaryVirtualDisplay(t *testing.T) {
   </array>
 </dict>
 </plist>`)
-	if err := ParseConsoleSession(locked, 502, "e2e", "alice"); err == nil || !strings.Contains(err.Error(), "locked") {
-		t.Fatalf("expected locked error, got %v", err)
+	if err := ParseConsoleSession(locked, 502, "e2e", "alice"); !errors.Is(err, ErrConsoleSessionLocked) {
+		t.Fatalf("expected ErrConsoleSessionLocked, got %v", err)
 	}
 
 	if err := ParseConsoleSession(unlocked, 503, "other", "alice"); err == nil || !strings.Contains(err.Error(), "no active GUI session") {
@@ -428,7 +428,11 @@ func TestConfigMutationAndChecksumParsing(t *testing.T) {
 	}
 
 	rcJSON, outJSON := FormatDoctorJSON([]DoctorCheck{{Name: "macOS host", Status: "PASS", Detail: "darwin/arm64"}})
-	if rcJSON != 0 || !strings.Contains(outJSON, `"ok": true`) {
+	var docPayload struct {
+		OK     bool          `json:"ok"`
+		Checks []DoctorCheck `json:"checks"`
+	}
+	if rcJSON != 0 || json.Unmarshal([]byte(outJSON), &docPayload) != nil || !docPayload.OK || len(docPayload.Checks) != 1 || docPayload.Checks[0].Status != "PASS" {
 		t.Fatalf("unexpected doctor JSON: rc=%d out=%s", rcJSON, outJSON)
 	}
 }

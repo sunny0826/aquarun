@@ -287,20 +287,28 @@ func TestAddRegistersHooksAndHistoryMergesOffscreenEvents(t *testing.T) {
 		t.Fatalf("add hooked runner failed: err=%v rec=%+v", err, rec)
 	}
 	dir := RunnerInstallDir(home, "hooked")
-	startScript := string(host.files[RunnerStartHookScriptPath(dir)])
-	completeScript := string(host.files[RunnerCompleteHookScriptPath(dir)])
-	if !strings.Contains(startScript, "runner hook start") || !strings.Contains(completeScript, "|| true\nexit 0\n") {
-		t.Fatalf("unexpected hook scripts:\nstart=%q\ncomplete=%q", startScript, completeScript)
+	startBin, startOK := ParseRunnerHookBinary(host.files[RunnerStartHookScriptPath(dir)])
+	completeBin, completeOK := ParseRunnerHookBinary(host.files[RunnerCompleteHookScriptPath(dir)])
+	if !startOK || startBin != "/usr/local/bin/aquarun" || !completeOK || completeBin != "/usr/local/bin/aquarun" {
+		t.Fatalf("unexpected hook binaries: start=(%q,%t) complete=(%q,%t)", startBin, startOK, completeBin, completeOK)
 	}
-	envContent := string(host.files[filepath.Join(dir, ".env")])
-	for _, want := range []string{
-		EnvHookJobStarted + "=" + RunnerStartHookScriptPath(dir),
-		EnvHookJobCompleted + "=" + RunnerCompleteHookScriptPath(dir),
-		EnvAquarunRunnerID + "=hooked",
-	} {
-		if !strings.Contains(envContent, want) {
-			t.Fatalf(".env missing %q:\n%s", want, envContent)
-		}
+	failStubDir := t.TempDir()
+	failStub := filepath.Join(failStubDir, "aquarun-fail")
+	if err := os.WriteFile(failStub, []byte("#!/bin/sh\nexit 17\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	completeScriptFile := filepath.Join(failStubDir, "job-completed.sh")
+	if err := os.WriteFile(completeScriptFile, RenderRunnerCompleteHookScript(failStub, "hooked", dir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if out, runErr := exec.Command("/bin/sh", completeScriptFile).CombinedOutput(); runErr != nil {
+		t.Fatalf("complete hook must swallow failing binary exit status and exit 0: err=%v out=%q", runErr, string(out))
+	}
+	dotEnv := ParseDotEnv(string(host.files[filepath.Join(dir, ".env")]))
+	if dotEnv[EnvHookJobStarted] != RunnerStartHookScriptPath(dir) ||
+		dotEnv[EnvHookJobCompleted] != RunnerCompleteHookScriptPath(dir) ||
+		dotEnv[EnvAquarunRunnerID] != "hooked" {
+		t.Fatalf(".env missing hook registrations: %+v", dotEnv)
 	}
 
 	optOut, err := mgr.Add(AddOptions{
@@ -313,8 +321,9 @@ func TestAddRegistersHooksAndHistoryMergesOffscreenEvents(t *testing.T) {
 		t.Fatalf("add no-hooks failed: err=%v rec=%+v", err, optOut)
 	}
 	dir2 := RunnerInstallDir(home, "nohooks")
-	if host.hasFile(RunnerStartHookScriptPath(dir2)) || strings.Contains(string(host.files[filepath.Join(dir2, ".env")]), EnvHookJobStarted) {
-		t.Fatalf("--no-job-hooks must not register hook scripts or env")
+	dotEnv2 := ParseDotEnv(string(host.files[filepath.Join(dir2, ".env")]))
+	if host.hasFile(RunnerStartHookScriptPath(dir2)) || dotEnv2[EnvHookJobStarted] != "" || dotEnv2[EnvHookJobCompleted] != "" {
+		t.Fatalf("--no-job-hooks must not register hook scripts or env: %+v", dotEnv2)
 	}
 
 	remoteEventsPath := filepath.Join(home, ".local", "share", "aquarun", "runner-events.jsonl")

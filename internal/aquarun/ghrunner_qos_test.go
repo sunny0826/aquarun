@@ -136,11 +136,9 @@ func contractRunnerUpQoSIdempotentUpdateAndObservability(t *testing.T) {
 	if len(host.bootouts) != 1 || len(host.bootstrapped) != 1 {
 		t.Fatalf("expected 1 restart on qos change, got bootouts=%d bootstrapped=%d", len(host.bootouts), len(host.bootstrapped))
 	}
-	plistText := string(host.files[plistPath])
-	for _, want := range []string{"<string>Background</string>", "<key>Nice</key>", "<integer>5</integer>", "<key>LowPriorityBackgroundIO</key>"} {
-		if !strings.Contains(plistText, want) {
-			t.Fatalf("updated plist missing %q:\n%s", want, plistText)
-		}
+	plistDict := parsePlistDictForTest(t, host.files[plistPath])
+	if plistDict["ProcessType"] != "Background" || plistDict["Nice"] != int64(5) || plistDict["LowPriorityBackgroundIO"] != true {
+		t.Fatalf("updated plist missing expected utility QoS keys: %+v", plistDict)
 	}
 	recOnDisk, err := ReadRunnerRecord(host, home, "demo")
 	if err != nil || recOnDisk.QoS != RunnerQoSUtility {
@@ -149,8 +147,9 @@ func contractRunnerUpQoSIdempotentUpdateAndObservability(t *testing.T) {
 	if !host.hasFile(RunnerStartHookScriptPath(dir)) || !host.hasFile(RunnerCompleteHookScriptPath(dir)) {
 		t.Fatal("upgrading pre-v0.4 runner via up must backfill missing hook scripts")
 	}
-	if envText := string(host.files[filepath.Join(dir, ".env")]); !strings.Contains(envText, EnvHookJobStarted) || !strings.Contains(envText, EnvHookJobCompleted) {
-		t.Fatalf("upgrading pre-v0.4 runner must register hooks in .env: %q", envText)
+	dotEnv := ParseDotEnv(string(host.files[filepath.Join(dir, ".env")]))
+	if dotEnv[EnvHookJobStarted] != RunnerStartHookScriptPath(dir) || dotEnv[EnvHookJobCompleted] != RunnerCompleteHookScriptPath(dir) {
+		t.Fatalf("upgrading pre-v0.4 runner must register hooks in .env: %+v", dotEnv)
 	}
 
 	second, err := mgr.Up(UpOptions{URL: "acme/demo", ID: "demo", QoS: RunnerQoSUtility, WaitOnlineSec: 0})

@@ -311,10 +311,21 @@ func contractRunScreenshotCLIContracts(t *testing.T) {
 		screenshotCaptureFn = origCap
 	})
 
+	decodeScreenshotErr := func(raw string) ScreenshotReceipt {
+		var rec ScreenshotReceipt
+		if err := json.Unmarshal([]byte(raw), &rec); err != nil {
+			t.Fatalf("decode screenshot JSON receipt: %v (%q)", err, raw)
+		}
+		if rec.OK {
+			t.Fatalf("expected failed screenshot receipt, got %+v", rec)
+		}
+		return rec
+	}
+
 	screenshotGOOS = func() string { return "linux" }
 	rc, out, _ := captureTestStdio(t, func() int { return RunScreenshot([]string{"--json"}) })
-	if rc != 2 || !strings.Contains(out, "requires macOS") {
-		t.Fatalf("expected exit 2 on non-darwin, got rc=%d out=%q", rc, out)
+	if rec := decodeScreenshotErr(out); rc != 2 || !strings.Contains(rec.Error, "requires macOS") {
+		t.Fatalf("expected exit 2 on non-darwin, got rc=%d rec=%+v", rc, rec)
 	}
 
 	screenshotGOOS = func() string { return "darwin" }
@@ -331,13 +342,13 @@ func contractRunScreenshotCLIContracts(t *testing.T) {
 	}
 	screenshotHasKeychainFn = func(string) bool { return false }
 	rc, out, _ = captureTestStdio(t, func() int { return RunScreenshot([]string{"--user", "offscreen_shot", "--display", "bad", "--json"}) })
-	if rc != 2 || !strings.Contains(out, "invalid display selector") {
-		t.Fatalf("expected exit 2 on invalid display selector, got rc=%d out=%q", rc, out)
+	if rec := decodeScreenshotErr(out); rc != 2 || !strings.Contains(rec.Error, "invalid display selector") {
+		t.Fatalf("expected exit 2 on invalid display selector, got rc=%d rec=%+v", rc, rec)
 	}
 
 	rc, out, _ = captureTestStdio(t, func() int { return RunScreenshot([]string{"--user", "offscreen_shot", "--json"}) })
-	if rc != 2 || !strings.Contains(out, "aquarun connect --save-keychain") {
-		t.Fatalf("expected exit 2 with save-keychain guidance, got rc=%d out=%q", rc, out)
+	if rec := decodeScreenshotErr(out); rc != 2 || !strings.Contains(rec.Error, "aquarun connect --save-keychain") {
+		t.Fatalf("expected exit 2 with save-keychain guidance, got rc=%d rec=%+v", rc, rec)
 	}
 
 	screenshotHasKeychainFn = func(string) bool { return true }

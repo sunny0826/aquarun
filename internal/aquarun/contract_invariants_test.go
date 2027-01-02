@@ -328,8 +328,14 @@ func TestContractGUILockIgnoresTmpdirAndRetainsInode(t *testing.T) {
 	if meta.PID != os.Getpid() || meta.User != "e2e" || meta.UID != 501 || meta.AcquiredAt == "" {
 		t.Fatalf("unexpected lock meta: %+v", meta)
 	}
-	if strings.Contains(string(raw), "command") || strings.Contains(string(raw), "args") {
-		t.Fatalf("lock meta must not record command arguments: %s", raw)
+	var rawObj map[string]any
+	if err := json.Unmarshal(raw, &rawObj); err != nil {
+		t.Fatalf("parse lock meta map: %v", err)
+	}
+	for _, forbidden := range []string{"command", "args"} {
+		if _, exists := rawObj[forbidden]; exists {
+			t.Fatalf("lock meta must not record %q: %s", forbidden, raw)
+		}
 	}
 
 	var status bytes.Buffer
@@ -1019,7 +1025,7 @@ func TestContractRunnerPlistDefaults(t *testing.T) {
 	}
 	pathValue, _ := env["PATH"].(string)
 	for _, want := range []string{"/opt/homebrew/bin", "/usr/bin", "/bin"} {
-		if !strings.Contains(pathValue, want) {
+		if !slices.Contains(filepath.SplitList(pathValue), want) {
 			t.Fatalf("PATH %q missing %q", pathValue, want)
 		}
 	}
@@ -1090,11 +1096,11 @@ func TestContractRunnerPlistDefaults(t *testing.T) {
 	if strings.Contains(rawCustom, "\x00") {
 		t.Fatal("plist must not contain NUL bytes")
 	}
-	if got := BuildRunnerLaunchAgentPlist(RunnerPlistSpec{ID: "x", RunnerDir: runnerDir, SessionType: "Aqua"}); !strings.Contains(string(got), "<string>Aqua</string>") {
-		t.Fatal("explicit Aqua session type not preserved")
+	if got := parsePlistDictForTest(t, BuildRunnerLaunchAgentPlist(RunnerPlistSpec{ID: "x", RunnerDir: runnerDir, SessionType: "Aqua"})); got["LimitLoadToSessionType"] != RunnerSessionAqua {
+		t.Fatalf("explicit Aqua session type not preserved: %v", got["LimitLoadToSessionType"])
 	}
-	if got := BuildRunnerLaunchAgentPlist(RunnerPlistSpec{ID: "x", RunnerDir: runnerDir, SessionType: "weird"}); !strings.Contains(string(got), "<string>Aqua</string>") {
-		t.Fatal("unknown session type must normalize to Aqua")
+	if got := parsePlistDictForTest(t, BuildRunnerLaunchAgentPlist(RunnerPlistSpec{ID: "x", RunnerDir: runnerDir, SessionType: "weird"})); got["LimitLoadToSessionType"] != RunnerSessionAqua {
+		t.Fatalf("unknown session type must normalize to Aqua: %v", got["LimitLoadToSessionType"])
 	}
 
 	notLoaded := ParseLaunchctlPrint("Could not find service \"local.aquarun.runner.demo\" in domain")

@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -1209,16 +1210,22 @@ func TestRunnerManagerAddDryRunAndSuccess(t *testing.T) {
 	if record.CreatedAt != "2026-01-02T03:04:05Z" {
 		t.Fatalf("unexpected CreatedAt %q", record.CreatedAt)
 	}
-	dotPath := string(host.files[filepath.Join(dir, ".path")])
+	dotPathEntries := filepath.SplitList(strings.TrimSpace(string(host.files[filepath.Join(dir, ".path")])))
 	for _, want := range []string{"/opt/custom/bin", "/usr/bin", "/bin"} {
-		if !strings.Contains(dotPath, want) {
-			t.Fatalf("unexpected .path content %q: missing %q", dotPath, want)
+		if !slices.Contains(dotPathEntries, want) {
+			t.Fatalf("unexpected .path entries %v: missing %q", dotPathEntries, want)
 		}
 	}
-	envContent := string(host.files[filepath.Join(dir, ".env")])
-	for _, want := range []string{"FOO=bar", "TMPDIR=" + RunnerSocketSafeTmpDir(home, dir), "RUNNER_TEMP=" + RunnerIsolatedTmpDir(dir), "XDG_CACHE_HOME=" + RunnerIsolatedCacheDir(dir)} {
-		if !strings.Contains(envContent, want) {
-			t.Fatalf("unexpected .env content %q: missing %q", envContent, want)
+	dotEnv := ParseDotEnv(string(host.files[filepath.Join(dir, ".env")]))
+	wantDotEnv := map[string]string{
+		"FOO":            "bar",
+		"TMPDIR":         RunnerSocketSafeTmpDir(home, dir),
+		"RUNNER_TEMP":    RunnerIsolatedTmpDir(dir),
+		"XDG_CACHE_HOME": RunnerIsolatedCacheDir(dir),
+	}
+	for k, want := range wantDotEnv {
+		if dotEnv[k] != want {
+			t.Fatalf(".env[%q]=%q want %q (all=%+v)", k, dotEnv[k], want, dotEnv)
 		}
 	}
 	if host.perms[filepath.Join(dir, ".env")] != 0o600 {
@@ -1231,11 +1238,16 @@ func TestRunnerManagerAddDryRunAndSuccess(t *testing.T) {
 	if host.perms[plistPath] != 0o644 {
 		t.Fatalf("plist perm=%o, want 0644", host.perms[plistPath])
 	}
-	plistStr := string(plistRaw)
-	for _, want := range []string{"local.aquarun.runner.demo", "/opt/custom/bin", "FOO", "bar", "Interactive", "ExitTimeOut"} {
-		if !strings.Contains(plistStr, want) {
-			t.Fatalf("plist missing %q:\n%s", want, plistStr)
-		}
+	plistDict := parsePlistDictForTest(t, plistRaw)
+	plistEnv := parsePlistEnvMapForTest(t, plistRaw)
+	if plistDict["Label"] != "local.aquarun.runner.demo" || plistDict["ProcessType"] != "Interactive" {
+		t.Fatalf("unexpected plist header: %+v", plistDict)
+	}
+	if _, hasExitTimeout := plistDict["ExitTimeOut"]; !hasExitTimeout {
+		t.Fatalf("plist missing ExitTimeOut: %+v", plistDict)
+	}
+	if plistEnv["FOO"] != "bar" || !slices.Contains(filepath.SplitList(plistEnv["PATH"]), "/opt/custom/bin") {
+		t.Fatalf("unexpected plist env: %+v", plistEnv)
 	}
 	if len(host.bootstrapped) != 1 || host.bootstrapped[0] != plistPath {
 		t.Fatalf("unexpected bootstrap calls: %+v", host.bootstrapped)
@@ -1695,8 +1707,9 @@ func TestRunnerManagerStopRestartStartBusyAndForce(t *testing.T) {
 	if !ok {
 		t.Fatal("restart did not rewrite plist")
 	}
-	if !strings.Contains(string(plistRaw), "/opt/new/bin") || !strings.Contains(string(plistRaw), "NEW_VAR") {
-		t.Fatalf("restart plist missing refreshed env: %s", plistRaw)
+	plistEnv := parsePlistEnvMapForTest(t, plistRaw)
+	if !slices.Contains(filepath.SplitList(plistEnv["PATH"]), "/opt/new/bin") || plistEnv["NEW_VAR"] != "fresh" {
+		t.Fatalf("restart plist missing refreshed env: %+v", plistEnv)
 	}
 	if len(host.bootstrapped) == 0 || host.bootstrapped[len(host.bootstrapped)-1] != plistPath {
 		t.Fatalf("expected bootstrap of %s after restart, got %+v", plistPath, host.bootstrapped)

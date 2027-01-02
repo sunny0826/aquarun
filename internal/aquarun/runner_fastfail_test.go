@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -445,28 +446,22 @@ func TestRunInAquaSessionPassesExitFileToWorker(t *testing.T) {
 	if err != nil || rc != 0 {
 		t.Fatalf("expected rc 0, got rc=%d err=%v", rc, err)
 	}
-	parsed, err := parsePlistXML([]byte(plistText))
-	if err != nil {
-		t.Fatalf("parse worker plist: %v", err)
-	}
-	dict, ok := parsed.(map[string]any)
+	plistDict := parsePlistDictForTest(t, []byte(plistText))
+	rawArgs, ok := plistDict["ProgramArguments"].([]any)
 	if !ok {
-		t.Fatalf("expected plist root dict, got %T", parsed)
+		t.Fatalf("plist missing ProgramArguments: %+v", plistDict)
 	}
-	rawArgs, ok := dict["ProgramArguments"].([]any)
-	if !ok || len(rawArgs) != 4 {
-		t.Fatalf("expected 4 ProgramArguments entries, got %#v", dict["ProgramArguments"])
-	}
-	gotArgs := make([]string, len(rawArgs))
-	for i, item := range rawArgs {
-		s, ok := item.(string)
+	progArgs := make([]string, 0, len(rawArgs))
+	for _, a := range rawArgs {
+		s, ok := a.(string)
 		if !ok {
-			t.Fatalf("ProgramArguments[%d] is %T, want string", i, item)
+			t.Fatalf("non-string ProgramArguments entry %T in %+v", a, rawArgs)
 		}
-		gotArgs[i] = s
+		progArgs = append(progArgs, s)
 	}
-	if gotArgs[1] != "_exec" || gotArgs[2] != filepath.Join(runDir, "job.json") || gotArgs[3] != filepath.Join(runDir, "exit_code") {
-		t.Fatalf("unexpected ProgramArguments: %v", gotArgs)
+	wantSuffix := []string{"_exec", filepath.Join(runDir, "job.json"), filepath.Join(runDir, "exit_code")}
+	if len(progArgs) != 4 || !slices.Equal(progArgs[1:], wantSuffix) {
+		t.Fatalf("unexpected worker ProgramArguments %v, want trailing %v", progArgs, wantSuffix)
 	}
 }
 
