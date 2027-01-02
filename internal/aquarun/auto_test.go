@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -447,6 +448,98 @@ func TestAutoPrepFailureOutcome(t *testing.T) {
 			}
 			if tc.wantMode != "" && tc.err != nil && !strings.Contains(reason, tc.err.Error()) {
 				t.Fatalf("expected reason to include %q, got %q", tc.err.Error(), reason)
+			}
+		})
+	}
+}
+
+func TestRunAutoWritesSingleGitHubOutputModeOnPreflightFailure(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("darwin-only offscreen path")
+	}
+	origCheck := checkOffscreenSessionFn
+	origPrep := prepareOffscreenRunFn
+	t.Cleanup(func() {
+		checkOffscreenSessionFn = origCheck
+		prepareOffscreenRunFn = origPrep
+	})
+
+	checkOffscreenSessionFn = func(user, sshKey string) (int, []string, error) {
+		return 599, nil, nil
+	}
+
+	cases := []struct {
+		name      string
+		extraArgs []string
+		prepRC    int
+		prepErr   error
+		wantRC    int
+		wantLines []string
+	}{
+		{
+			name:      "preflight_fallback_foreground_single_line",
+			extraArgs: []string{"--fallback-foreground"},
+			prepRC:    1,
+			prepErr:   errOffscreenScreenLocked,
+			wantRC:    0,
+			wantLines: []string{"mode=foreground"},
+		},
+		{
+			name:      "preflight_unavailable_single_line",
+			prepRC:    1,
+			prepErr:   errOffscreenScreenLocked,
+			wantRC:    DefaultUnavailableExitCode,
+			wantLines: []string{"mode=unavailable"},
+		},
+		{
+			name:      "lock_timeout_emits_no_stale_mode",
+			extraArgs: []string{"--fallback-foreground"},
+			prepRC:    124,
+			prepErr:   nil,
+			wantRC:    124,
+			wantLines: nil,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tmp := t.TempDir()
+			ghOut := filepath.Join(tmp, "github_output")
+			if err := os.WriteFile(ghOut, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("AQUARUN_USER", "")
+			t.Setenv("AQUARUN_SSH_KEY", "")
+			t.Setenv("AQUARUN_SHARED_ROOT", "")
+			t.Setenv("AQUARUN_MEMORY_ADMISSION", "")
+			t.Setenv("GITHUB_OUTPUT", ghOut)
+
+			prepareOffscreenRunFn = func(string, int, string, int, string, bool, bool, func(string) error) (*offscreenPrep, int, error) {
+				return nil, tc.prepRC, tc.prepErr
+			}
+
+			args := append([]string{"--config", filepath.Join(tmp, "missing.json"), "--user", "offscreen"}, tc.extraArgs...)
+			args = append(args, "--", "/bin/sh", "-c", "exit 0")
+			rc := RunAuto(args)
+			if rc != tc.wantRC {
+				t.Fatalf("RunAuto rc=%d, want %d", rc, tc.wantRC)
+			}
+			raw, err := os.ReadFile(ghOut)
+			if err != nil {
+				t.Fatal(err)
+			}
+			trimmed := strings.TrimSpace(string(raw))
+			var gotLines []string
+			if trimmed != "" {
+				gotLines = strings.Split(trimmed, "\n")
+			}
+			if len(gotLines) != len(tc.wantLines) {
+				t.Fatalf("GITHUB_OUTPUT lines=%q, want %q", gotLines, tc.wantLines)
+			}
+			for i := range tc.wantLines {
+				if gotLines[i] != tc.wantLines[i] {
+					t.Fatalf("GITHUB_OUTPUT[%d]=%q, want %q", i, gotLines[i], tc.wantLines[i])
+				}
 			}
 		})
 	}

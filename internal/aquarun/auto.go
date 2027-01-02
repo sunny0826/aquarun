@@ -13,6 +13,11 @@ import (
 
 const DefaultUnavailableExitCode = 75
 
+var (
+	checkOffscreenSessionFn = CheckOffscreenSession
+	prepareOffscreenRunFn   = prepareOffscreenRunWithAdmission
+)
+
 type AutoDecision struct {
 	Mode   string
 	UID    int
@@ -215,7 +220,7 @@ func RunAuto(argv []string) int {
 	decision, warnings := ResolveAutoMode(
 		runtime.GOOS,
 		configured,
-		func() (int, []string, error) { return CheckOffscreenSession(effectiveUser, sshKey) },
+		func() (int, []string, error) { return checkOffscreenSessionFn(effectiveUser, sshKey) },
 		*flagFallbackFG,
 	)
 	for _, w := range warnings {
@@ -226,12 +231,9 @@ func RunAuto(argv []string) int {
 			decision = AutoDecision{Mode: "unavailable", Reason: firstLine(err.Error())}
 		}
 	}
-	writeGitHubOutputMode(decision.Mode)
 
-	runFG := func(reason string, rewriteOutput bool) int {
-		if rewriteOutput {
-			writeGitHubOutputMode("foreground")
-		}
+	runFG := func(reason string) int {
+		writeGitHubOutputMode("foreground")
 		fgEnv := map[string]string{}
 		for _, item := range envFlags {
 			if k, v, ok := strings.Cut(item, "="); ok {
@@ -255,17 +257,18 @@ func RunAuto(argv []string) int {
 
 	switch decision.Mode {
 	case "foreground":
-		return runFG(decision.Reason, false)
+		return runFG(decision.Reason)
 	case "unavailable":
+		writeGitHubOutputMode("unavailable")
 		fmt.Fprintf(os.Stderr, "[aquarun] mode=unavailable (%s); refusing to hijack primary desktop (exit %d)\n", decision.Reason, *flagUnavailableExit)
 		return *flagUnavailableExit
 	default:
-		prep, prepRC, prepErr := prepareOffscreenRunWithAdmission(effectiveUser, decision.UID, ExpandHome(*flagSharedRoot), *flagTimeout, memoryAdmission, *flagNoGUILock, false, nil)
+		prep, prepRC, prepErr := prepareOffscreenRunFn(effectiveUser, decision.UID, ExpandHome(*flagSharedRoot), *flagTimeout, memoryAdmission, *flagNoGUILock, false, nil)
 		if prepErr != nil || prepRC != 0 {
 			mode, rc, reason := autoPrepFailureOutcome(prepErr, prepRC, *flagFallbackFG, *flagUnavailableExit)
 			switch mode {
 			case "foreground":
-				return runFG(reason, true)
+				return runFG(reason)
 			case "unavailable":
 				writeGitHubOutputMode("unavailable")
 				fmt.Fprintf(os.Stderr, "[aquarun] mode=unavailable (%s); refusing to hijack primary desktop (exit %d)\n", reason, rc)
@@ -278,6 +281,7 @@ func RunAuto(argv []string) int {
 			}
 		}
 		defer prep.Release()
+		writeGitHubOutputMode("offscreen")
 		forward := []string{
 			"--config", cfgPath,
 			"--user", effectiveUser,
