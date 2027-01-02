@@ -13,7 +13,6 @@ import (
 	"io"
 	"math/big"
 	"net"
-	"os/exec"
 	"strings"
 	"sync"
 	"time"
@@ -286,36 +285,19 @@ func offscreenLockState(user string) (bool, error) {
 	if u == "" {
 		return false, errors.New("offscreen user is empty")
 	}
-	out, err := exec.Command("ioreg", "-n", "Root", "-d1", "-a").Output()
+	out, err := readIoregConsoleXML()
 	if err != nil {
-		return false, fmt.Errorf("query ioreg console users: %w", err)
+		return false, err
 	}
 	return parseIoregUserLockState(out, u)
 }
 
-func parseIoregUserLocked(raw []byte, user string) bool {
-	locked, err := parseIoregUserLockState(raw, user)
-	return err == nil && locked
-}
-
 func parseIoregUserLockState(raw []byte, user string) (bool, error) {
-	root, err := parsePlistXML(raw)
+	users, err := parseIoregConsoleUsers(raw)
 	if err != nil {
-		return false, fmt.Errorf("parse ioreg plist: %w", err)
+		return false, err
 	}
-	if arr, ok := root.([]any); ok && len(arr) == 1 {
-		root = arr[0]
-	}
-	dict, ok := root.(map[string]any)
-	if !ok {
-		return false, errors.New("cannot determine macOS desktop sessions from ioreg")
-	}
-	users, _ := dict["IOConsoleUsers"].([]any)
-	for _, entry := range users {
-		s, ok := entry.(map[string]any)
-		if !ok {
-			continue
-		}
+	for _, s := range users {
 		if name, ok := s["kCGSSessionUserNameKey"].(string); ok && name == user {
 			locked, _ := s["CGSSessionScreenIsLocked"].(bool)
 			return locked, nil

@@ -203,11 +203,8 @@ func TestParseIoregUserLockState(t *testing.T) {
 	if _, err := parseIoregUserLockState(unlocked, "other"); err == nil {
 		t.Fatalf("expected error when user is absent from console sessions")
 	}
-	if _, err := parseIoregUserLockState([]byte("not xml"), "e2e"); err == nil {
-		t.Fatalf("expected error for malformed ioreg output")
-	}
-	if parseIoregUserLocked([]byte("not xml"), "e2e") {
-		t.Fatalf("expected bool helper to stay false on parse failure")
+	if locked, err := parseIoregUserLockState([]byte("not xml"), "e2e"); err == nil || locked {
+		t.Fatalf("expected malformed ioreg output to return locked=false with error, got locked=%t err=%v", locked, err)
 	}
 }
 

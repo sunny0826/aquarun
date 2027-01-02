@@ -1127,7 +1127,43 @@ func (m *RunnerManager) Doctor(_ ...DoctorOptions) (RunnerDoctorReport, error) {
 	return report, nil
 }
 
+func tryRunnerDoctorHeadlessUnlock(
+	user string,
+	ws *WatchdogStatus,
+	isReady func() bool,
+	signalWake func(int) error,
+	readFailure func(string, time.Time) (HeadlessKeepaliveStatus, bool),
+	sleep func(time.Duration),
+	now func() time.Time,
+) bool {
+	if !watchdogSupportsSIGUSR1(ws) || !watchdogManagesOffscreenUser(ws, user) {
+		return false
+	}
+	if now == nil {
+		now = time.Now
+	}
+	attemptStartedAt := now().UTC()
+	if err := signalWake(ws.PID); err != nil {
+		return false
+	}
+	unlocked, _, _ := waitForHeadlessWatchdogUnlock(headlessUnlockWaitOptions{
+		User:             user,
+		AttemptStartedAt: attemptStartedAt,
+		Timeout:          10 * time.Second,
+		PollInterval:     500 * time.Millisecond,
+		IsReady:          isReady,
+		ReadFailure:      readFailure,
+		Sleep:            sleep,
+		Now:              now,
+	})
+	return unlocked
+}
+
 func (m *RunnerManager) DoctorFix() (RunnerDoctorReport, error) {
+	return m.doctorFix(false)
+}
+
+func (m *RunnerManager) doctorFix(skipHeadlessUnlock bool) (RunnerDoctorReport, error) {
 	var fixed []string
 	fixMgr := *m
 	if strings.TrimSpace(fixMgr.Actor) == "" {
@@ -1228,21 +1264,23 @@ func (m *RunnerManager) DoctorFix() (RunnerDoctorReport, error) {
 	}
 
 	isRealHost := fixMgr.HostFactory == nil && fixMgr.HostFactoryForUser == nil && fixMgr.WatchdogHost == nil
-	if isRealHost && (hasOffscreenAqua || configuredOffscreen) {
+	if !skipHeadlessUnlock && isRealHost && (hasOffscreenAqua || configuredOffscreen) {
 		user := strings.TrimSpace(fixMgr.offscreenUser())
 		if host, err := fixMgr.hostForMode(RunnerModeOffscreen); err == nil {
 			if ready, _ := host.AquaSessionReady(); !ready && HasOffscreenKeychainPassword(user) {
-				if ws := fixMgr.InspectWatchdogStatus(); watchdogSupportsSIGUSR1(ws) {
-					if signalRunningWatchdogWake(ws.PID) == nil {
-						deadline := time.Now().Add(10 * time.Second)
-						for time.Now().Before(deadline) {
-							if ok, _ := host.AquaSessionReady(); ok {
-								fixed = append(fixed, fmt.Sprintf("Unlocked offscreen Aqua session headlessly for %s", user))
-								break
-							}
-							fixMgr.sleep(500 * time.Millisecond)
-						}
-					}
+				if tryRunnerDoctorHeadlessUnlock(
+					user,
+					fixMgr.InspectWatchdogStatus(),
+					func() bool {
+						ok, _ := host.AquaSessionReady()
+						return ok
+					},
+					signalRunningWatchdogWake,
+					readHeadlessFailureSince,
+					fixMgr.sleep,
+					fixMgr.now,
+				) {
+					fixed = append(fixed, fmt.Sprintf("Unlocked offscreen Aqua session headlessly for %s", user))
 				}
 			}
 		}

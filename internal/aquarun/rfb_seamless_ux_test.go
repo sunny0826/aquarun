@@ -962,12 +962,12 @@ func (h failingKickstartHost) LaunchctlKickstart(label string) error {
 func TestHeadlessReviewRegressions(t *testing.T) {
 	t.Run("structured_plist_lock_parsing", func(t *testing.T) {
 		unlockedXML := []byte(`<plist version="1.0"><dict><key>IOConsoleUsers</key><array><dict><key>kCGSSessionUserIDKey</key><integer>502</integer><key>kCGSSessionUserNameKey</key><string>e2e</string><key>kCGSessionLoginDoneKey</key><true/><key>CGSSessionScreenIsLocked</key><false/></dict></array></dict></plist>`)
-		if parseIoregUserLocked(unlockedXML, "e2e") {
-			t.Fatal("locked=false with loginDone=true must not be classified as locked")
+		if locked, err := parseIoregUserLockState(unlockedXML, "e2e"); err != nil || locked {
+			t.Fatalf("locked=false with loginDone=true must not be classified as locked: locked=%t err=%v", locked, err)
 		}
 		lockedXML := []byte(`<plist version="1.0"><dict><key>IOConsoleUsers</key><array><dict><key>kCGSSessionUserIDKey</key><integer>502</integer><key>kCGSSessionUserNameKey</key><string>e2e</string><key>kCGSessionLoginDoneKey</key><true/><key>CGSSessionScreenIsLocked</key><true/></dict></array></dict></plist>`)
-		if !parseIoregUserLocked(lockedXML, "e2e") {
-			t.Fatal("locked=true must be classified as locked")
+		if locked, err := parseIoregUserLockState(lockedXML, "e2e"); err != nil || !locked {
+			t.Fatalf("locked=true must be classified as locked: locked=%t err=%v", locked, err)
 		}
 	})
 
@@ -1131,15 +1131,15 @@ func TestHeadlessReviewRegressions(t *testing.T) {
 			}
 			now = now.Add(2 * time.Minute)
 		}
-		if _, failed := readHeadlessAuthFailure("probe"); !failed {
-			t.Fatal("expected circuit breaker auth_failed state")
+		if hs, failed := readHeadlessFailureSince("probe", time.Time{}); !failed || hs.State != HeadlessStateAuthErr {
+			t.Fatalf("expected circuit breaker auth_failed state, got failed=%t hs=%+v", failed, hs)
 		}
-		if _, failed := readHeadlessAuthFailureSince("probe", now.Add(time.Second)); failed {
-			t.Fatal("readHeadlessAuthFailureSince must ignore errors older than attempt start")
+		if _, failed := readHeadlessFailureSince("probe", now.Add(time.Second)); failed {
+			t.Fatal("readHeadlessFailureSince must ignore errors older than attempt start")
 		}
 		k.ResetBackoff()
 		k.ConnectFn = func(context.Context, RFBClientOptions) (RFBKeepaliveSession, bool, error) {
-			if _, failed := readHeadlessAuthFailure("probe"); failed {
+			if hs, failed := readHeadlessFailureSince("probe", time.Time{}); failed && hs.State == HeadlessStateAuthErr {
 				t.Error("stale auth_failed persisted during retry dial")
 			}
 			return newFakeRFBSession(), true, nil
@@ -1505,6 +1505,79 @@ func TestRFBKeepaliveKeychainFailureTimestampAndConcurrentCloseAll(t *testing.T)
 		}
 		if orphanSess.closed.Load() != 1 {
 			t.Fatalf("expected orphaned session to be closed once, got %d", orphanSess.closed.Load())
+		}
+	})
+}
+
+func TestHeadlessWatchdogUnlockWaitAndDoctorFixFailFast(t *testing.T) {
+	t.Run("fails_fast_on_definitive_auth_error_without_sleeping", func(t *testing.T) {
+		now := time.Date(2026, 12, 31, 11, 0, 0, 0, time.UTC)
+		sleeps := 0
+		unlocked, errMsg, authFailed := waitForHeadlessWatchdogUnlock(headlessUnlockWaitOptions{
+			User:             "e2e",
+			AttemptStartedAt: now,
+			Timeout:          10 * time.Second,
+			PollInterval:     500 * time.Millisecond,
+			IsReady:          func() bool { return false },
+			ReadFailure: func(string, time.Time) (HeadlessKeepaliveStatus, bool) {
+				return HeadlessKeepaliveStatus{
+					State:     HeadlessStateError,
+					LastError: "RFB authentication or unlock failed: SecurityResult=1",
+				}, true
+			},
+			Sleep: func(d time.Duration) {
+				sleeps++
+				now = now.Add(d)
+			},
+			Now: func() time.Time { return now },
+		})
+		if unlocked || !authFailed || !strings.Contains(errMsg, "SecurityResult=1") || sleeps != 0 {
+			t.Fatalf("expected immediate auth fail-fast, got unlocked=%t authFailed=%t sleeps=%d err=%q", unlocked, authFailed, sleeps, errMsg)
+		}
+	})
+
+	t.Run("runner_doctor_skips_unmanaged_user_and_fails_fast_on_auth_error", func(t *testing.T) {
+		ws := &WatchdogStatus{
+			Running:             true,
+			PID:                 4242,
+			BinaryVersion:       Version,
+			AquaWatchdogEnabled: true,
+			HeadlessUsers:       []string{"managed_offscreen"},
+		}
+		wakes := 0
+		if tryRunnerDoctorHeadlessUnlock(
+			"unmanaged_user",
+			ws,
+			func() bool { return false },
+			func(int) error { wakes++; return nil },
+			nil,
+			func(time.Duration) {},
+			time.Now,
+		) || wakes != 0 {
+			t.Fatalf("unmanaged user must not signal watchdog, wakes=%d", wakes)
+		}
+
+		sleeps := 0
+		now := time.Date(2026, 12, 31, 11, 5, 0, 0, time.UTC)
+		ok := tryRunnerDoctorHeadlessUnlock(
+			"managed_offscreen",
+			ws,
+			func() bool { return false },
+			func(int) error { wakes++; return nil },
+			func(string, time.Time) (HeadlessKeepaliveStatus, bool) {
+				return HeadlessKeepaliveStatus{
+					State:     HeadlessStateAuthErr,
+					LastError: "RFB authentication or unlock failed: SessionSelect Command 2 status=1",
+				}, true
+			},
+			func(d time.Duration) {
+				sleeps++
+				now = now.Add(d)
+			},
+			func() time.Time { return now },
+		)
+		if ok || wakes != 1 || sleeps != 0 {
+			t.Fatalf("expected single wake and immediate auth fail-fast, got ok=%t wakes=%d sleeps=%d", ok, wakes, sleeps)
 		}
 	})
 }
