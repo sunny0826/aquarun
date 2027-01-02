@@ -443,3 +443,82 @@ func TestGovernanceRFBScreenshotReadOnlyBoundary(t *testing.T) {
 		t.Fatalf("RFB screenshot read-only boundary violated:\n  %s", strings.Join(violations, "\n  "))
 	}
 }
+
+func TestGovernanceRFBUnlockMustAcquireLock(t *testing.T) {
+	root := repoRoot(t)
+	dir := filepath.Join(root, "internal", "aquarun")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("read internal/aquarun: %v", err)
+	}
+	var violations []string
+	unlockCallers := 0
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		if name == "rfb_headless.go" {
+			continue
+		}
+		path := filepath.Join(dir, name)
+		fset := token.NewFileSet()
+		file, err := parser.ParseFile(fset, path, nil, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", name, err)
+		}
+		for _, decl := range file.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Body == nil {
+				continue
+			}
+			firstUnlockPos := token.NoPos
+			firstLockPos := token.NoPos
+			ast.Inspect(fn.Body, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				switch fun := call.Fun.(type) {
+				case *ast.Ident:
+					if fun.Name == "DialHeadlessRFB" {
+						if firstUnlockPos == token.NoPos || call.Pos() < firstUnlockPos {
+							firstUnlockPos = call.Pos()
+						}
+					}
+					if fun.Name == "AcquireRFBUnlockLock" {
+						if firstLockPos == token.NoPos || call.Pos() < firstLockPos {
+							firstLockPos = call.Pos()
+						}
+					}
+				case *ast.SelectorExpr:
+					if fun.Sel.Name == "UnlockIfLocked" {
+						if firstUnlockPos == token.NoPos || call.Pos() < firstUnlockPos {
+							firstUnlockPos = call.Pos()
+						}
+					}
+					if fun.Sel.Name == "acquireUnlockLock" {
+						if firstLockPos == token.NoPos || call.Pos() < firstLockPos {
+							firstLockPos = call.Pos()
+						}
+					}
+				}
+				return true
+			})
+			if firstUnlockPos == token.NoPos {
+				continue
+			}
+			unlockCallers++
+			if firstLockPos == token.NoPos || firstLockPos > firstUnlockPos {
+				pos := fset.Position(firstUnlockPos)
+				violations = append(violations, filepath.ToSlash(filepath.Join("internal/aquarun", name))+":"+pos.String()+" func "+fn.Name.Name+" invokes headless RFB unlock without first acquiring per-user RFBUnlockLock")
+			}
+		}
+	}
+	if unlockCallers < 2 {
+		t.Fatalf("expected at least 2 headless RFB unlock callers guarded by RFBUnlockLock, found %d", unlockCallers)
+	}
+	if len(violations) > 0 {
+		t.Fatalf("headless RFB unlock bypasses per-user unlock lock:\n  %s", strings.Join(violations, "\n  "))
+	}
+}

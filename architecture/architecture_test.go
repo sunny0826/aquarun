@@ -751,10 +751,10 @@ func TestTopologyBidirectionalVerification(t *testing.T) {
 		case "auth-failure-circuit-breaker":
 			mustContainFile(t, root, "internal/aquarun/rfb_keepalive.go", "maxRFBAuthFailures", "ErrRFBAuthFailed")
 		case "jittered-backoff":
-			mustContainFile(t, root, "internal/aquarun/rfb_keepalive.go", "rfbBackoffJitterPct", "rfbJitteredBackoff", "cryptoRandUnitFloat")
+			mustContainFile(t, root, "internal/aquarun/rfb_keepalive.go", `"crypto/rand"`, "rfbBackoffJitterPct", "rfbJitteredBackoff")
 		case "per-user-rfb-unlock-flock":
 			mustContainFile(t, root, "internal/aquarun/rfb_lock.go", "AcquireRFBUnlockLock", "syscall.LOCK_EX")
-			mustContainFile(t, root, "internal/aquarun/rfb_keepalive.go", "AcquireRFBUnlockLock")
+			TestGovernanceRFBUnlockMustAcquireLock(t)
 		default:
 			t.Fatalf("unmapped loopback_rfb_headless control %q", control)
 		}
@@ -784,10 +784,7 @@ func TestTopologyBidirectionalVerification(t *testing.T) {
 		case "rfb-type30-dh":
 			mustContainFile(t, root, "internal/aquarun/rfb_canary.go", "rfbSecurityTypeAppleDH", "ProbeRFBProtocolCanary")
 		case "no-credentials-sent":
-			canarySrc := mustRead(t, filepath.Join(root, "internal", "aquarun", "rfb_canary.go"))
-			if strings.Contains(canarySrc, "rfbSealARDCredentials") || strings.Contains(canarySrc, "ReadOffscreenKeychainPassword") {
-				t.Fatal("rfb_canary.go must not read or transmit credentials")
-			}
+			TestGovernanceRFBPreAuthNoCredentials(t)
 		}
 	}
 	for req, seen := range canaryRequired {
@@ -843,11 +840,7 @@ func TestTopologyBidirectionalVerification(t *testing.T) {
 		}
 	}
 	mustContainFile(t, root, "internal/aquarun/screenshot.go", "DefaultHeadlessRFBAddr", "ReadOffscreenKeychainPassword", "CaptureHeadlessRFBScreenshot")
-	mustContainFile(t, root, "internal/aquarun/rfb_screenshot.go", "dialHeadlessRFBReadOnly")
-	rfbShotText := mustRead(t, filepath.Join(root, "internal", "aquarun", "rfb_screenshot.go"))
-	if strings.Contains(rfbShotText, "sendEncryptedKey") || strings.Contains(rfbShotText, "sendEncryptedPointer") || strings.Contains(rfbShotText, "UnlockIfLocked") {
-		t.Fatal("rfb_screenshot.go must remain read-only and never inject keyboard or pointer events")
-	}
+	TestGovernanceRFBScreenshotReadOnlyBoundary(t)
 	if kc, ok := storage["offscreen_vnc_keychain"]; !ok || kc.Path != "keychain:aquarun.offscreen.vnc" {
 		t.Fatalf("unexpected offscreen_vnc_keychain storage contract: %+v", kc)
 	}
