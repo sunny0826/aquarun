@@ -588,7 +588,13 @@ func TestContractAutoModeNeverSilentlyHijacksForeground(t *testing.T) {
 	t.Setenv("AQUARUN_USER", "")
 	t.Setenv("AQUARUN_SSH_KEY", "")
 	t.Setenv("AQUARUN_SHARED_ROOT", "")
+	t.Setenv("AQUARUN_MEMORY_ADMISSION", "")
 	t.Setenv("GITHUB_OUTPUT", ghOut)
+	origReadMemoryPressure := readMemoryPressureFn
+	readMemoryPressureFn = func() (MemoryPressureSnapshot, error) {
+		return MemoryPressureSnapshot{Level: MemoryPressureNormal, Label: "normal"}, nil
+	}
+	t.Cleanup(func() { readMemoryPressureFn = origReadMemoryPressure })
 
 	rc := RunAuto([]string{"--config", missingCfg, "--", "/bin/sh", "-c", "exit 0"})
 	if rc != 0 {

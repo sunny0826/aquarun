@@ -38,7 +38,13 @@ func TestRunAutoForegroundAppliesExtraPaths(t *testing.T) {
 
 	t.Setenv("HOME", fakeHome)
 	t.Setenv("AQUARUN_USER", "")
+	t.Setenv("AQUARUN_MEMORY_ADMISSION", "")
 	t.Setenv("GITHUB_OUTPUT", ghOutput)
+	origReadMemoryPressure := readMemoryPressureFn
+	readMemoryPressureFn = func() (MemoryPressureSnapshot, error) {
+		return MemoryPressureSnapshot{Level: MemoryPressureNormal, Label: "normal"}, nil
+	}
+	t.Cleanup(func() { readMemoryPressureFn = origReadMemoryPressure })
 	if err := os.WriteFile(ghOutput, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}

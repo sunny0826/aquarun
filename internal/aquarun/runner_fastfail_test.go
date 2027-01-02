@@ -14,40 +14,51 @@ import (
 	"time"
 )
 
+func extractShellRedirectTarget(remoteCmd, prefix, stop string) string {
+	rest := strings.TrimPrefix(remoteCmd, prefix)
+	if idx := strings.Index(rest, stop); idx >= 0 {
+		rest = rest[:idx]
+	}
+	return strings.Trim(strings.TrimSpace(rest), "'")
+}
+
 func fakeWorkerSSHRun(t *testing.T, onBootstrap func(runDir string, plistCmd string)) sshRunFunc {
 	t.Helper()
+	var mu sync.Mutex
+	var lastPlistDir string
+	var lastPlistBody string
 	return func(user, sshKey, remoteCmd string, stdin []byte) ([]byte, error) {
 		if strings.Contains(remoteCmd, "echo READY") {
 			return []byte("READY\n"), nil
 		}
 		if strings.HasPrefix(remoteCmd, "cat > ") && strings.Contains(remoteCmd, "job.json") {
-			rest := strings.TrimPrefix(remoteCmd, "cat > ")
-			quoted := rest
-			if idx := strings.Index(rest, " && chmod"); idx >= 0 {
-				quoted = rest[:idx]
-			}
-			jobPath := strings.Trim(strings.TrimSpace(quoted), "'")
+			jobPath := extractShellRedirectTarget(remoteCmd, "cat > ", " && chmod")
 			return nil, os.WriteFile(jobPath, stdin, 0o644)
 		}
 		if strings.HasPrefix(remoteCmd, "cat > ") && strings.Contains(remoteCmd, ".plist") {
-			rest := strings.TrimPrefix(remoteCmd, "cat > ")
-			quoted := rest
-			if idx := strings.Index(rest, " && chmod"); idx >= 0 {
-				quoted = rest[:idx]
-			}
-			plistPath := strings.Trim(strings.TrimSpace(quoted), "'")
+			plistPath := extractShellRedirectTarget(remoteCmd, "cat > ", " && chmod")
 			if err := os.WriteFile(plistPath, stdin, 0o644); err != nil {
 				return nil, err
 			}
-			if onBootstrap != nil {
-				onBootstrap(filepath.Dir(plistPath), string(stdin))
+			mu.Lock()
+			lastPlistDir = filepath.Dir(plistPath)
+			lastPlistBody = string(stdin)
+			mu.Unlock()
+			return nil, nil
+		}
+		if strings.Contains(remoteCmd, "launchctl bootstrap") {
+			mu.Lock()
+			dir := lastPlistDir
+			body := lastPlistBody
+			mu.Unlock()
+			if onBootstrap != nil && dir != "" {
+				onBootstrap(dir, body)
 			}
 			return nil, nil
 		}
 		if strings.HasPrefix(remoteCmd, "mkdir -p ") {
-			fields := strings.Fields(remoteCmd)
-			if len(fields) >= 3 {
-				dir := strings.Trim(fields[2], "'")
+			dir := extractShellRedirectTarget(remoteCmd, "mkdir -p ", " && chmod")
+			if dir != "" {
 				return nil, os.MkdirAll(dir, 0o755)
 			}
 		}
@@ -318,14 +329,19 @@ func TestRunInAquaSessionFailsFastWhenGUISessionDomainGone(t *testing.T) {
 
 func TestRunInAquaSessionBoundsSlowProbeByDeadline(t *testing.T) {
 	sharedRoot := t.TempDir()
+	var mu sync.Mutex
 	var exitPath string
+	var probeCalled bool
 	var probeElapsed time.Duration
 	var lateWrite sync.WaitGroup
 	opts := baseFastFailRunOptions(sharedRoot, func(ctx context.Context, _, _ string, _ int, _ string) (LaunchdStatus, error) {
 		start := time.Now()
 		<-ctx.Done()
+		mu.Lock()
+		probeCalled = true
 		probeElapsed = time.Since(start)
 		path := exitPath
+		mu.Unlock()
 		lateWrite.Add(1)
 		go func() {
 			defer lateWrite.Done()
@@ -337,11 +353,13 @@ func TestRunInAquaSessionBoundsSlowProbeByDeadline(t *testing.T) {
 		return LaunchdStatus{}, ctx.Err()
 	})
 	opts.sshRunFn = fakeWorkerSSHRun(t, func(runDir string, _ string) {
+		mu.Lock()
 		exitPath = filepath.Join(runDir, "exit_code")
+		mu.Unlock()
 	})
 	opts.Timeout = 1
 	opts.probeInterval = 600 * time.Millisecond
-	opts.pollInterval = 0
+	opts.pollInterval = 10 * time.Millisecond
 
 	start := time.Now()
 	rc, err := RunInAquaSession(opts)
@@ -356,8 +374,15 @@ func TestRunInAquaSessionBoundsSlowProbeByDeadline(t *testing.T) {
 	if elapsed > 2*time.Second {
 		t.Fatalf("expected probe to be bounded by deadline, took %s", elapsed)
 	}
-	if probeElapsed >= opts.probeInterval {
-		t.Fatalf("expected probe budget to be shortened by remaining time, probe ran %s", probeElapsed)
+	mu.Lock()
+	called := probeCalled
+	gotProbeElapsed := probeElapsed
+	mu.Unlock()
+	if !called {
+		t.Fatal("expected slow worker probe to be invoked before timeout")
+	}
+	if gotProbeElapsed >= opts.probeInterval {
+		t.Fatalf("expected probe budget to be shortened by remaining time, probe ran %s", gotProbeElapsed)
 	}
 }
 
@@ -420,10 +445,28 @@ func TestRunInAquaSessionPassesExitFileToWorker(t *testing.T) {
 	if err != nil || rc != 0 {
 		t.Fatalf("expected rc 0, got rc=%d err=%v", rc, err)
 	}
-	for _, want := range []string{"<string>_exec</string>", "<string>" + filepath.Join(runDir, "job.json") + "</string>", "<string>" + filepath.Join(runDir, "exit_code") + "</string>"} {
-		if !strings.Contains(plistText, want) {
-			t.Fatalf("expected plist to contain %q, got:\n%s", want, plistText)
+	parsed, err := parsePlistXML([]byte(plistText))
+	if err != nil {
+		t.Fatalf("parse worker plist: %v", err)
+	}
+	dict, ok := parsed.(map[string]any)
+	if !ok {
+		t.Fatalf("expected plist root dict, got %T", parsed)
+	}
+	rawArgs, ok := dict["ProgramArguments"].([]any)
+	if !ok || len(rawArgs) != 4 {
+		t.Fatalf("expected 4 ProgramArguments entries, got %#v", dict["ProgramArguments"])
+	}
+	gotArgs := make([]string, len(rawArgs))
+	for i, item := range rawArgs {
+		s, ok := item.(string)
+		if !ok {
+			t.Fatalf("ProgramArguments[%d] is %T, want string", i, item)
 		}
+		gotArgs[i] = s
+	}
+	if gotArgs[1] != "_exec" || gotArgs[2] != filepath.Join(runDir, "job.json") || gotArgs[3] != filepath.Join(runDir, "exit_code") {
+		t.Fatalf("unexpected ProgramArguments: %v", gotArgs)
 	}
 }
 
