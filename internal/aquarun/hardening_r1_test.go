@@ -261,7 +261,7 @@ func TestHardeningR1Regressions(t *testing.T) {
 			"while [ $# -gt 0 ]; do\n" +
 			"  case \"$1\" in\n" +
 			"    -O) exit 1 ;;\n" +
-			"    *@127.0.0.1)\n" +
+			"    *@127.0.0.1|127.0.0.1)\n" +
 			"      shift\n" +
 			"      exec " + remoteShell + " -c \"$*\"\n" +
 			"      ;;\n" +
