@@ -107,7 +107,7 @@ func waitForWatchdogHeadlessUnlock(
 		}
 		if readFailure != nil {
 			if hs, failed := readFailure(user, attemptStartedAt); failed {
-				if hs.State == HeadlessStateAuthErr || isDefinitiveHeadlessAuthError(hs.LastError) {
+				if isDefinitiveHeadlessFailure(hs) {
 					return true, fmt.Errorf("%w for user %q and headless unlock failed: %s; re-run 'aquarun connect --save-keychain' or unlock with 'aquarun connect'", errOffscreenScreenLocked, user, hs.LastError)
 				}
 				return false, nil

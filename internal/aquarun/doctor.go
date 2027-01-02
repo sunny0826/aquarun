@@ -3,9 +3,9 @@ package aquarun
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -87,6 +87,7 @@ func RunDoctorFixWithConfig(cfgPath, user, sshKey, sharedRoot string, asJSON boo
 	var fixed []string
 	if runtime.GOOS == "darwin" {
 		home, _ := os.UserHomeDir()
+		headlessUnlockAttempted := false
 		uid, uidErr := ResolveTargetUID(user, LookupUserID, os.Getuid())
 		if uidErr == nil {
 			if _, sErr := sshRun(user, sshKey, "id -u", nil); sErr == nil {
@@ -100,16 +101,22 @@ func RunDoctorFixWithConfig(cfgPath, user, sshKey, sharedRoot string, asJSON boo
 					fixed = append(fixed, fmt.Sprintf("Pruned %d stale staged aquarun binary(ies) under %s", pruned, filepath.Join(sharedRoot, "bin")))
 				}
 			}
-			raw, err := exec.Command("ioreg", "-n", "Root", "-d1", "-a").Output()
+			raw, err := readIoregConsoleXML()
 			if (err != nil || ParseConsoleSession(raw, uid, user, CurrentUsername()) != nil) && HasOffscreenKeychainPassword(user) && tcpListening(5900) {
-				if _, wErr := wakeWatchdogRFBFn(cfgPath, user, sshKey, ioDiscardWriter{}); wErr == nil {
-					deadline := time.Now().Add(10 * time.Second)
-					for time.Now().Before(deadline) {
-						if r2, e2 := exec.Command("ioreg", "-n", "Root", "-d1", "-a").Output(); e2 == nil && ParseConsoleSession(r2, uid, user, CurrentUsername()) == nil {
-							fixed = append(fixed, fmt.Sprintf("Unlocked offscreen Aqua session headlessly for %s", user))
-							break
-						}
-						time.Sleep(500 * time.Millisecond)
+				headlessUnlockAttempted = true
+				attemptStartedAt := time.Now().UTC()
+				if _, wErr := wakeWatchdogRFBFn(cfgPath, user, sshKey, io.Discard); wErr == nil {
+					if unlocked, _, _ := waitForHeadlessWatchdogUnlock(headlessUnlockWaitOptions{
+						User:             user,
+						AttemptStartedAt: attemptStartedAt,
+						Timeout:          10 * time.Second,
+						PollInterval:     500 * time.Millisecond,
+						IsReady: func() bool {
+							r2, e2 := readIoregConsoleXML()
+							return e2 == nil && ParseConsoleSession(r2, uid, user, CurrentUsername()) == nil
+						},
+					}); unlocked {
+						fixed = append(fixed, fmt.Sprintf("Unlocked offscreen Aqua session headlessly for %s", user))
 					}
 				}
 			}
@@ -141,7 +148,7 @@ func RunDoctorFixWithConfig(cfgPath, user, sshKey, sharedRoot string, asJSON boo
 			}
 			wdStatus := mgr.InspectWatchdogStatus()
 			if summary, ok := quickLocalRunnerStatus(home); (ok && summary.Total > 0) || (wdStatus != nil && (wdStatus.Installed || wdStatus.Running)) {
-				if rpt, rErr := mgr.DoctorFix(); rErr == nil && len(rpt.Fixed) > 0 {
+				if rpt, rErr := mgr.doctorFix(headlessUnlockAttempted); rErr == nil && len(rpt.Fixed) > 0 {
 					fixed = append(fixed, rpt.Fixed...)
 				}
 			}
@@ -149,10 +156,6 @@ func RunDoctorFixWithConfig(cfgPath, user, sshKey, sharedRoot string, asJSON boo
 	}
 	return runDoctorInternal(user, sshKey, sharedRoot, asJSON, fixed)
 }
-
-type ioDiscardWriter struct{}
-
-func (ioDiscardWriter) Write(p []byte) (int, error) { return len(p), nil }
 
 func RunDoctor(user, sshKey, sharedRoot string) int {
 	return RunDoctorWithOptions(user, sshKey, sharedRoot, false)
@@ -227,7 +230,7 @@ func runDoctorInternal(user, sshKey, sharedRoot string, asJSON bool, fixed []str
 
 	aquaOK := false
 	if uidErr == nil {
-		raw, err := exec.Command("ioreg", "-n", "Root", "-d1", "-a").Output()
+		raw, err := readIoregConsoleXML()
 		if err == nil {
 			err = ParseConsoleSession(raw, uid, user, caller)
 		}

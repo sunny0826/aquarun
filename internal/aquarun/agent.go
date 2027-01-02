@@ -6,7 +6,6 @@ import (
 	"flag"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -227,7 +226,7 @@ func RunStatus(argv []string) int {
 		} else {
 			userOK = true
 			userDetail = fmt.Sprintf("%s (uid=%d)", user, uid)
-			if raw, err := exec.Command("ioreg", "-n", "Root", "-d1", "-a").Output(); err != nil {
+			if raw, err := readIoregConsoleXML(); err != nil {
 				sessionState = "unknown"
 			} else if pErr := ParseConsoleSession(raw, uid, user, CurrentUsername()); pErr != nil {
 				sessionState = fmt.Sprintf("offline (run '%s')", connectCmd)

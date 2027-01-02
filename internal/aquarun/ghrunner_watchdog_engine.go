@@ -159,7 +159,7 @@ func (e *WatchdogEngine) reloadManagerConfig() {
 	}
 }
 
-func (e *WatchdogEngine) reconcileHeadlessKeepalive() {
+func (e *WatchdogEngine) reconcileHeadlessKeepalive(headlessUsers []string) {
 	if e.RFBKeepalive == nil || !e.AquaWatchdog {
 		e.state.HeadlessKeepalive = nil
 		return
@@ -182,7 +182,7 @@ func (e *WatchdogEngine) reconcileHeadlessKeepalive() {
 	for u, st := range e.state.HeadlessKeepalive {
 		prevActive[u] = st.Active
 	}
-	nextKeepalive := e.RFBKeepalive.EnsureUsers(rfbCtx, e.offscreenKeepaliveUsers())
+	nextKeepalive := e.RFBKeepalive.EnsureUsers(rfbCtx, headlessUsers)
 	e.state.HeadlessKeepalive = nextKeepalive
 	for u, st := range nextKeepalive {
 		if st.Active && !prevActive[u] {
@@ -399,8 +399,12 @@ func (e *WatchdogEngine) Step() error {
 	now := e.now().UTC()
 	nowStr := now.Format(time.RFC3339)
 	e.reloadManagerConfig()
-	e.syncStateHeader(now)
-	e.reconcileHeadlessKeepalive()
+	var headlessUsers []string
+	if e.AquaWatchdog {
+		headlessUsers = e.offscreenKeepaliveUsers()
+	}
+	e.syncStateHeader(now, headlessUsers)
+	e.reconcileHeadlessKeepalive(headlessUsers)
 
 	var views []RunnerView
 	var cachedProbes map[string]watchdogProbeResult
@@ -538,7 +542,7 @@ func (e *WatchdogEngine) Shutdown() {
 	e.saveState()
 }
 
-func (e *WatchdogEngine) syncStateHeader(now time.Time) {
+func (e *WatchdogEngine) syncStateHeader(now time.Time, headlessUsers []string) {
 	intervalSec := int(e.Interval.Seconds())
 	if intervalSec <= 0 {
 		intervalSec = DefaultWatchdogIntervalSec
@@ -554,7 +558,7 @@ func (e *WatchdogEngine) syncStateHeader(now time.Time) {
 	e.state.AquaWatchdogEnabled = e.AquaWatchdog
 	e.state.NotifyCmd = strings.TrimSpace(e.NotifyCmd)
 	if e.AquaWatchdog {
-		e.state.HeadlessUsers = e.offscreenKeepaliveUsers()
+		e.state.HeadlessUsers = headlessUsers
 	} else {
 		e.state.HeadlessUsers = nil
 	}
@@ -562,7 +566,11 @@ func (e *WatchdogEngine) syncStateHeader(now time.Time) {
 
 func (e *WatchdogEngine) publishStartupState() {
 	e.reloadManagerConfig()
-	e.syncStateHeader(e.now())
+	var headlessUsers []string
+	if e.AquaWatchdog {
+		headlessUsers = e.offscreenKeepaliveUsers()
+	}
+	e.syncStateHeader(e.now(), headlessUsers)
 	e.saveState()
 }
 
