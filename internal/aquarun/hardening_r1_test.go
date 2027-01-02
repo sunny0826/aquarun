@@ -127,6 +127,12 @@ func TestHardeningR1Regressions(t *testing.T) {
 		if _, _, err := ensureSafeLocalSyncBackDir(repo, "direct"); err == nil {
 			t.Fatal("symlink target dir must be rejected")
 		}
+		if _, _, err := ensureSafeLocalSyncBackDir(repo, "../escape"); err == nil {
+			t.Fatal("parent traversal must be rejected directly by ensureSafeLocalSyncBackDir")
+		}
+		if _, _, err := ensureSafeLocalSyncBackDir(repo, ".."); err == nil {
+			t.Fatal("dot-dot traversal must be rejected directly by ensureSafeLocalSyncBackDir")
+		}
 		if _, err := os.Lstat(filepath.Join(outside, "out")); !os.IsNotExist(err) {
 			t.Fatalf("outside directory must not be created, err=%v", err)
 		}
