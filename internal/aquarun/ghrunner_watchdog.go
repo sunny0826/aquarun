@@ -50,6 +50,96 @@ type WatchdogRunnerState struct {
 	LastTransitionAt     string `json:"last_transition_at,omitempty"`
 }
 
+type watchdogControlMode uint8
+
+const (
+	watchdogControlNone watchdogControlMode = iota
+	watchdogControlDraining
+	watchdogControlPausedLocked
+	watchdogControlPendingAqua
+	watchdogControlManualExplicit
+	watchdogControlManualInferred
+)
+
+func (rs WatchdogRunnerState) controlMode() watchdogControlMode {
+	switch {
+	case rs.ExplicitManualStop:
+		return watchdogControlManualExplicit
+	case rs.ManualStopped:
+		return watchdogControlManualInferred
+	case rs.PendingDrain:
+		return watchdogControlDraining
+	case rs.PausedScreenLocked:
+		return watchdogControlPausedLocked
+	case rs.PendingAquaResume:
+		return watchdogControlPendingAqua
+	default:
+		return watchdogControlNone
+	}
+}
+
+func (rs *WatchdogRunnerState) setControlMode(mode watchdogControlMode) {
+	rs.PausedScreenLocked = false
+	rs.PendingAquaResume = false
+	rs.ManualStopped = false
+	rs.ExplicitManualStop = false
+	rs.PendingDrain = false
+	switch mode {
+	case watchdogControlDraining:
+		rs.PendingDrain = true
+	case watchdogControlPausedLocked:
+		rs.PausedScreenLocked = true
+	case watchdogControlPendingAqua:
+		rs.PendingAquaResume = true
+	case watchdogControlManualExplicit:
+		rs.ManualStopped = true
+		rs.ExplicitManualStop = true
+	case watchdogControlManualInferred:
+		rs.ManualStopped = true
+	}
+}
+
+type runnerStateSignals struct {
+	dirExists     bool
+	plistExists   bool
+	hookFatal     bool
+	printFailed   bool
+	launchd       LaunchdStatus
+	busy          bool
+	sessionType   string
+	aquaReady     bool
+	manualStopped bool
+	pausedLocked  bool
+}
+
+func classifyRunnerState(in runnerStateSignals) string {
+	switch {
+	case !in.dirExists:
+		return RunnerStateDegraded
+	case in.hookFatal && !in.busy:
+		return RunnerStateDegraded
+	case in.launchd.Running():
+		if in.busy {
+			return RunnerStateRunningBusy
+		}
+		return RunnerStateRunningIdle
+	case !in.plistExists:
+		return RunnerStateDegraded
+	case in.printFailed:
+		return RunnerStateDegraded
+	case in.launchd.Loaded && in.launchd.HasLastExit && in.launchd.LastExitCode != 0:
+		return RunnerStateDegraded
+	case in.sessionType == RunnerSessionAqua && !in.aquaReady && in.manualStopped:
+		return RunnerStateStopped
+	case in.sessionType == RunnerSessionAqua && !in.aquaReady && in.pausedLocked:
+		return RunnerStatePausedScreenLocked
+	case in.sessionType == RunnerSessionAqua && !in.aquaReady:
+		return RunnerStatePendingAqua
+	default:
+		return RunnerStateStopped
+	}
+}
+
 type WatchdogState struct {
 	PID                  int                                `json:"pid,omitempty"`
 	BinaryVersion        string                             `json:"binary_version,omitempty"`

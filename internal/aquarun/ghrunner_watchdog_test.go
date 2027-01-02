@@ -573,3 +573,247 @@ func TestWatchdogStateHostIsolationAndUserScopedLookup(t *testing.T) {
 		t.Fatalf("lookupWatchdogRunnerState missed exact user match: ok=%t rs=%+v", ok, rs)
 	}
 }
+
+func TestWatchdogLoadInitialStateClearsCrashedRuntimeFields(t *testing.T) {
+	home := t.TempDir()
+	statePath := WatchdogStatePath(home)
+	key := WatchdogRunnerKey(RunnerModeOffscreen, "e2e", "slot-a")
+	if err := WriteWatchdogState(statePath, WatchdogState{
+		PID:                  98765,
+		BinaryVersion:        "0.3.0",
+		KeepAwakeActive:      true,
+		CaffeinatePID:        54321,
+		HeadlessUsers:        []string{"e2e"},
+		HeadlessKeepalive:    map[string]HeadlessKeepaliveStatus{"e2e": {State: HeadlessStateAuthErr, LastError: "old crash"}},
+		LastTransitionReason: "runner slot-a: paused due to locked Aqua session",
+		Runners: map[string]WatchdogRunnerState{
+			key: {
+				ID:                 "slot-a",
+				Mode:               RunnerModeOffscreen,
+				User:               "e2e",
+				State:              RunnerStatePausedScreenLocked,
+				PausedScreenLocked: true,
+			},
+		},
+	}); err != nil {
+		t.Fatalf("WriteWatchdogState: %v", err)
+	}
+
+	engine := &WatchdogEngine{
+		Interval:         30 * time.Second,
+		KeepAwakeEnabled: true,
+		AquaWatchdog:     true,
+		StatePath:        statePath,
+		EventsPath:       filepath.Join(home, "events.jsonl"),
+		KeepAwake:        &fakeKeepAwake{},
+	}
+	engine.LoadInitialState()
+	engine.publishStartupState()
+
+	st, err := ReadWatchdogState(statePath)
+	if err != nil {
+		t.Fatalf("ReadWatchdogState: %v", err)
+	}
+	if st.KeepAwakeActive || st.CaffeinatePID != 0 || len(st.HeadlessKeepalive) != 0 {
+		t.Fatalf("startup state republished stale crashed runtime fields: %+v", st)
+	}
+	if st.PID != os.Getpid() || st.BinaryVersion != Version {
+		t.Fatalf("startup state missing live pid/version: %+v", st)
+	}
+	if !st.Runners[key].PausedScreenLocked {
+		t.Fatalf("LoadInitialState dropped tracked runner state: %+v", st.Runners)
+	}
+}
+
+func TestWatchdogStateTransitionEdgeCases(t *testing.T) {
+	t.Run("keep_awake_only_refreshes_and_prunes_stale_runners", func(t *testing.T) {
+		home := t.TempDir()
+		statePath := WatchdogStatePath(home)
+		staleKey := WatchdogRunnerKey(RunnerModeOffscreen, "e2e", "removed-slot")
+		if err := WriteWatchdogState(statePath, WatchdogState{
+			Runners: map[string]WatchdogRunnerState{
+				staleKey: {
+					ID:                 "removed-slot",
+					Mode:               RunnerModeOffscreen,
+					User:               "e2e",
+					State:              RunnerStatePausedScreenLocked,
+					PausedScreenLocked: true,
+				},
+			},
+		}); err != nil {
+			t.Fatalf("WriteWatchdogState: %v", err)
+		}
+		ka := &fakeKeepAwake{}
+		engine := &WatchdogEngine{
+			Interval:         30 * time.Second,
+			KeepAwakeEnabled: true,
+			AquaWatchdog:     false,
+			StatePath:        statePath,
+			EventsPath:       filepath.Join(home, "events.jsonl"),
+			KeepAwake:        ka,
+			ScanRunnersFn:    func() ([]RunnerView, []string, error) { return nil, nil, nil },
+		}
+		engine.LoadInitialState()
+		if err := engine.Step(); err != nil {
+			t.Fatalf("Step failed: %v", err)
+		}
+		if len(engine.State().Runners) != 0 {
+			t.Fatalf("keep-awake-only watchdog retained stale runners: %+v", engine.State().Runners)
+		}
+		if ka.Active() {
+			t.Fatal("keep-awake must stop when 0 runners remain")
+		}
+	})
+
+	t.Run("stop_error_and_busy_race_keep_exclusive_control_mode", func(t *testing.T) {
+		dir := t.TempDir()
+		statePath := filepath.Join(dir, "watchdog-state.json")
+		key := WatchdogRunnerKey(RunnerModeOffscreen, "e2e", "slot-b")
+		if err := WriteWatchdogState(statePath, WatchdogState{
+			Runners: map[string]WatchdogRunnerState{
+				key: {
+					ID:                 "slot-b",
+					Mode:               RunnerModeOffscreen,
+					User:               "e2e",
+					State:              RunnerStatePausedScreenLocked,
+					PausedScreenLocked: true,
+				},
+			},
+		}); err != nil {
+			t.Fatalf("WriteWatchdogState: %v", err)
+		}
+
+		stopErr := errors.New("ssh timeout")
+		engine := &WatchdogEngine{
+			Interval:     30 * time.Second,
+			AquaWatchdog: true,
+			StatePath:    statePath,
+			EventsPath:   filepath.Join(dir, "events.jsonl"),
+			KeepAwake:    &fakeKeepAwake{},
+			ScanRunnersFn: func() ([]RunnerView, []string, error) {
+				return []RunnerView{{
+					ID:          "slot-b",
+					Mode:        RunnerModeOffscreen,
+					User:        "e2e",
+					SessionType: RunnerSessionAqua,
+					State:       RunnerStateRunningIdle,
+				}}, nil, nil
+			},
+			AquaProbeFn: func(string, string) (bool, string) { return false, "locked" },
+			StopRunnerFn: func(string, string, string) (RunnerReceipt, error) {
+				return RunnerReceipt{OK: false}, stopErr
+			},
+			NotifyFn: func(RunnerView, string, string) error { return nil },
+		}
+		engine.LoadInitialState()
+		_ = engine.Step()
+		rs := engine.State().Runners[key]
+		if rs.State != RunnerStateRunningIdle || rs.PausedScreenLocked {
+			t.Fatalf("non-busy stop failure left stale paused state: %+v", rs)
+		}
+
+		stopErr = ErrRunnerBusy
+		_ = engine.Step()
+		rs = engine.State().Runners[key]
+		if !rs.PendingDrain || rs.PausedScreenLocked || rs.PendingAquaResume || rs.State != RunnerStateRunningBusy {
+			t.Fatalf("ErrRunnerBusy transition produced inconsistent flags: %+v", rs)
+		}
+		if !strings.Contains(engine.State().LastTransitionReason, "draining") {
+			t.Fatalf("ErrRunnerBusy must update global LastTransitionReason, got %q", engine.State().LastTransitionReason)
+		}
+	})
+
+	t.Run("transient_start_error_from_pending_aqua_retries_next_tick", func(t *testing.T) {
+		dir := t.TempDir()
+		attempts := 0
+		observedState := RunnerStatePendingAqua
+		engine := &WatchdogEngine{
+			Interval:     30 * time.Second,
+			AquaWatchdog: true,
+			StatePath:    filepath.Join(dir, "watchdog-state.json"),
+			EventsPath:   filepath.Join(dir, "events.jsonl"),
+			KeepAwake:    &fakeKeepAwake{},
+			ScanRunnersFn: func() ([]RunnerView, []string, error) {
+				return []RunnerView{{
+					ID:          "slot-c",
+					Mode:        RunnerModeOffscreen,
+					User:        "e2e",
+					SessionType: RunnerSessionAqua,
+					State:       observedState,
+				}}, nil, nil
+			},
+			AquaProbeFn: func(string, string) (bool, string) { return true, "unlocked" },
+			StartRunnerFn: func(string, string, string) (RunnerReceipt, error) {
+				attempts++
+				if attempts == 1 {
+					return RunnerReceipt{OK: false}, errors.New("transient bootstrap error")
+				}
+				observedState = RunnerStateRunningIdle
+				return RunnerReceipt{OK: true, Status: RunnerStateRunningIdle}, nil
+			},
+			NotifyFn: func(RunnerView, string, string) error { return nil },
+		}
+
+		_ = engine.Step()
+		key := WatchdogRunnerKey(RunnerModeOffscreen, "e2e", "slot-c")
+		if !engine.State().Runners[key].PendingAquaResume || engine.State().Runners[key].ManualStopped {
+			t.Fatalf("failed start from pending_aqua must keep PendingAquaResume: %+v", engine.State().Runners[key])
+		}
+
+		observedState = RunnerStateStopped
+		_ = engine.Step()
+		if attempts != 2 || engine.State().Runners[key].State != RunnerStateRunningIdle {
+			t.Fatalf("next unlocked tick must retry pending_aqua start instead of marking manual stop: attempts=%d rs=%+v", attempts, engine.State().Runners[key])
+		}
+	})
+
+	t.Run("inferred_manual_stop_stays_stopped_across_refresh_and_cache_ticks", func(t *testing.T) {
+		offHome := t.TempDir()
+		hostHome := t.TempDir()
+		offHost := newFakeHost(RunnerModeOffscreen, "e2e", 502, offHome)
+		localHost := newFakeHost(RunnerModeHost, "owner", 501, hostHome)
+		mgr, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeOffscreen: offHost, RunnerModeHost: localHost}, nil)
+		mgr.FlagMode = RunnerModeOffscreen
+		mgr.FlagUser = "e2e"
+		mgr.WatchdogHost = localHost
+		mgr.WatchdogStatePath = WatchdogStatePath(hostHome)
+
+		seedFakeRunner(t, offHost, offHome, RunnerRecord{
+			ID:          "inferred-slot",
+			Dir:         RunnerInstallDir(offHome, "inferred-slot"),
+			Mode:        RunnerModeOffscreen,
+			User:        "e2e",
+			SessionType: RunnerSessionAqua,
+			NoJobHooks:  true,
+		}, seedRunnerOptions{
+			createDir:   true,
+			createPlist: true,
+		})
+
+		engine := &WatchdogEngine{
+			Manager:      mgr,
+			Interval:     30 * time.Second,
+			AquaWatchdog: true,
+			StatePath:    mgr.WatchdogStatePath,
+			EventsPath:   mgr.EventsPath,
+			KeepAwake:    &fakeKeepAwake{},
+			NotifyFn:     func(RunnerView, string, string) error { return nil },
+		}
+
+		offHost.aquaReady = true
+		_ = engine.Step()
+		key := WatchdogRunnerKey(RunnerModeOffscreen, "e2e", "inferred-slot")
+		if !engine.State().Runners[key].ManualStopped {
+			t.Fatalf("expected inferred manual stop on unlocked stopped runner: %+v", engine.State().Runners[key])
+		}
+
+		offHost.aquaReady = false
+		offHost.aquaDetail = "locked"
+		for tick := 2; tick <= watchdogDescriptorRefreshInterval+2; tick++ {
+			_ = engine.Step()
+			if got := engine.State().Runners[key].State; got != RunnerStateStopped {
+				t.Fatalf("tick %d: inferred manual stop oscillated to %q instead of remaining stopped", tick, got)
+			}
+		}
+	})
+}

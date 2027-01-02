@@ -240,15 +240,16 @@ func (e *WatchdogEngine) buildLockedCachedView(entry runnerHostEntry, cr watchdo
 	user := entry.host.User()
 	key := WatchdogRunnerKey(entry.mode, user, rec.ID)
 	rs := e.state.Runners[key]
-	state := RunnerStatePendingAqua
-	switch {
-	case !cr.dirExists || !cr.plistExists:
-		state = RunnerStateDegraded
-	case rec.ManualStopped || rs.ManualStopped:
-		state = RunnerStateStopped
-	case rs.PausedScreenLocked:
-		state = RunnerStatePausedScreenLocked
-	}
+	sessionType := normalizeRunnerSessionTypeValue(rec.SessionType)
+	inferredManualStop := rs.ManualStopped && !rs.ExplicitManualStop
+	state := classifyRunnerState(runnerStateSignals{
+		dirExists:     cr.dirExists,
+		plistExists:   cr.plistExists,
+		sessionType:   sessionType,
+		aquaReady:     false,
+		manualStopped: rec.ManualStopped || inferredManualStop,
+		pausedLocked:  rs.PausedScreenLocked,
+	})
 	label := strings.TrimSpace(rec.Label)
 	if label == "" {
 		label = RunnerLabelForID(rec.ID)
@@ -258,7 +259,7 @@ func (e *WatchdogEngine) buildLockedCachedView(entry runnerHostEntry, cr watchdo
 		Dir:           rec.Dir,
 		Mode:          entry.mode,
 		User:          user,
-		SessionType:   normalizeRunnerSessionTypeValue(rec.SessionType),
+		SessionType:   sessionType,
 		QoS:           normalizeRunnerQoSValue(rec.QoS),
 		Label:         label,
 		State:         state,
@@ -277,30 +278,19 @@ func (e *WatchdogEngine) buildWatchdogView(entry runnerHostEntry, rec RunnerReco
 	}
 	sessionType := normalizeRunnerSessionTypeValue(rec.SessionType)
 	key := WatchdogRunnerKey(entry.mode, user, rec.ID)
-	pausedLocked := e.state.Runners[key].PausedScreenLocked
-	state := RunnerStateStopped
-	switch {
-	case !dirExists:
-		state = RunnerStateDegraded
-	case status.Running():
-		if busy {
-			state = RunnerStateRunningBusy
-		} else {
-			state = RunnerStateRunningIdle
-		}
-	case !plistExists:
-		state = RunnerStateDegraded
-	case printFailed:
-		state = RunnerStateDegraded
-	case status.Loaded && status.HasLastExit && status.LastExitCode != 0:
-		state = RunnerStateDegraded
-	case sessionType == RunnerSessionAqua && !aquaReady && rec.ManualStopped:
-		state = RunnerStateStopped
-	case sessionType == RunnerSessionAqua && !aquaReady && pausedLocked:
-		state = RunnerStatePausedScreenLocked
-	case sessionType == RunnerSessionAqua && !aquaReady:
-		state = RunnerStatePendingAqua
-	}
+	rs := e.state.Runners[key]
+	inferredManualStop := rs.ManualStopped && !rs.ExplicitManualStop
+	state := classifyRunnerState(runnerStateSignals{
+		dirExists:     dirExists,
+		plistExists:   plistExists,
+		printFailed:   printFailed,
+		launchd:       status,
+		busy:          busy,
+		sessionType:   sessionType,
+		aquaReady:     aquaReady,
+		manualStopped: rec.ManualStopped || inferredManualStop,
+		pausedLocked:  rs.PausedScreenLocked,
+	})
 	return RunnerView{
 		ID:            rec.ID,
 		Dir:           rec.Dir,
