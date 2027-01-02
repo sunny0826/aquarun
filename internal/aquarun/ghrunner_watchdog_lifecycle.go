@@ -174,6 +174,17 @@ func watchdogSpecFromExistingPlist(raw []byte, home string, ws *WatchdogStatus) 
 	return spec, true
 }
 
+func writeWatchdogStateToHost(host RunnerHost, statePath string, st WatchdogState) error {
+	raw, err := jsonMarshalIndentNewline(st)
+	if err != nil {
+		return fmt.Errorf("encode watchdog state: %w", err)
+	}
+	if err := host.WriteFile(statePath, raw, 0o600); err != nil {
+		return fmt.Errorf("write watchdog state: %w", err)
+	}
+	return nil
+}
+
 func (m *RunnerManager) prepareWatchdogReceipt(action string, dryRun bool) (RunnerReceipt, RunnerHost, string, error) {
 	rec := RunnerReceipt{Action: action, DryRun: dryRun, Actor: m.actor()}
 	host, ok := m.watchdogHost()
@@ -239,8 +250,8 @@ func (m *RunnerManager) syncWatchdogLaunchAgent(host RunnerHost, home string, sp
 		st.HeadlessUsers = nil
 		st.HeadlessKeepalive = nil
 	}
-	if raw, marshalErr := jsonMarshalIndentNewline(st); marshalErr == nil {
-		_ = host.WriteFile(statePath, raw, 0o600)
+	if err := writeWatchdogStateToHost(host, statePath, st); err != nil {
+		return false, changes, err
 	}
 
 	if shouldStart {
@@ -432,8 +443,9 @@ func (m *RunnerManager) WatchdogStop(dryRun bool) (RunnerReceipt, error) {
 	st.HeadlessUsers = nil
 	st.HeadlessKeepalive = nil
 	st.UpdatedAt = m.now().UTC().Format(time.RFC3339)
-	if raw, marshalErr := jsonMarshalIndentNewline(st); marshalErr == nil {
-		_ = host.WriteFile(statePath, raw, 0o600)
+	if err := writeWatchdogStateToHost(host, statePath, st); err != nil {
+		rec.Changes = changes
+		return m.failWithEvent(rec, err, 1)
 	}
 	ws := m.InspectWatchdogStatus()
 	rec.Watchdog = ws

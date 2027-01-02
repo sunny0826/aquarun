@@ -475,10 +475,10 @@ func TestWatchdogPartialHostRefreshPreservesOffscreenState(t *testing.T) {
 
 	offFail := false
 	offFactoryCalls := 0
+	hostFactoryCalls := 0
 	mgr := &RunnerManager{
 		ConfigPath:        filepath.Join(t.TempDir(), "missing-config.json"),
 		Config:            DefaultConfig(),
-		FlagMode:          RunnerModeOffscreen,
 		FlagUser:          "e2e",
 		EventsPath:        filepath.Join(t.TempDir(), "events.jsonl"),
 		WatchdogHost:      localHost,
@@ -492,8 +492,14 @@ func TestWatchdogPartialHostRefreshPreservesOffscreenState(t *testing.T) {
 				}
 				return offHost, nil
 			}
+			hostFactoryCalls++
 			return localHost, nil
 		},
+	}
+
+	entries, _, err := mgr.collectHosts()
+	if err != nil || len(entries) != 2 {
+		t.Fatalf("partial refresh test requires both host and offscreen targets, got entries=%d err=%v", len(entries), err)
 	}
 
 	ka := &fakeKeepAwake{}
@@ -524,19 +530,21 @@ func TestWatchdogPartialHostRefreshPreservesOffscreenState(t *testing.T) {
 
 	offFail = true
 	offFactoryCalls = 0
+	hostFactoryCalls = 0
 	if err := engine.Step(); err != nil {
 		t.Fatalf("refresh tick 11 failed: %v", err)
 	}
-	if offFactoryCalls == 0 {
-		t.Fatal("expected tick 11 to refresh offscreen host")
+	if offFactoryCalls == 0 || hostFactoryCalls == 0 {
+		t.Fatalf("expected tick 11 partial refresh across both hosts, got off=%d host=%d", offFactoryCalls, hostFactoryCalls)
 	}
 
 	offFactoryCalls = 0
+	hostFactoryCalls = 0
 	if err := engine.Step(); err != nil {
 		t.Fatalf("tick 12 failed: %v", err)
 	}
-	if offFactoryCalls == 0 {
-		t.Fatal("tick 12 must retry collectHosts after partial refresh failure instead of silently dropping offscreen host")
+	if offFactoryCalls == 0 || hostFactoryCalls == 0 {
+		t.Fatalf("tick 12 must retry collectHosts after partial refresh failure, got off=%d host=%d", offFactoryCalls, hostFactoryCalls)
 	}
 	if !engine.State().Runners[key].PausedScreenLocked {
 		t.Fatalf("partial refresh failure wiped offscreen paused state on tick 12: %+v", engine.State().Runners)
@@ -829,6 +837,69 @@ func TestWatchdogStateTransitionEdgeCases(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("disabling_aqua_preserves_inferred_manual_stop_across_toggle", func(t *testing.T) {
+		offHome := t.TempDir()
+		hostHome := t.TempDir()
+		offHost := newFakeHost(RunnerModeOffscreen, "e2e", 502, offHome)
+		localHost := newFakeHost(RunnerModeHost, "owner", 501, hostHome)
+		mgr, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeOffscreen: offHost, RunnerModeHost: localHost}, nil)
+		mgr.FlagUser = "e2e"
+		mgr.WatchdogHost = localHost
+		mgr.WatchdogStatePath = WatchdogStatePath(hostHome)
+		mgr.Sleep = func(time.Duration) {}
+
+		seedFakeRunner(t, offHost, offHome, RunnerRecord{
+			ID:          "toggle-slot",
+			Dir:         RunnerInstallDir(offHome, "toggle-slot"),
+			Mode:        RunnerModeOffscreen,
+			User:        "e2e",
+			SessionType: RunnerSessionAqua,
+			NoJobHooks:  true,
+		}, seedRunnerOptions{
+			createDir:   true,
+			createPlist: true,
+		})
+
+		runOnce := func(aquaEnabled, ready bool) WatchdogRunnerState {
+			offHost.aquaReady = ready
+			if ready {
+				offHost.aquaDetail = "unlocked"
+			} else {
+				offHost.aquaDetail = "locked"
+			}
+			e := &WatchdogEngine{
+				Manager:      mgr,
+				StatePath:    mgr.WatchdogStatePath,
+				EventsPath:   mgr.EventsPath,
+				KeepAwake:    &fakeKeepAwake{},
+				AquaWatchdog: aquaEnabled,
+				NotifyFn:     func(RunnerView, string, string) error { return nil },
+			}
+			e.LoadInitialState()
+			if err := e.Step(); err != nil {
+				t.Fatalf("Step(aqua=%t, ready=%t) failed: %v", aquaEnabled, ready, err)
+			}
+			return e.State().Runners[WatchdogRunnerKey(RunnerModeOffscreen, "e2e", "toggle-slot")]
+		}
+
+		rs := runOnce(true, true)
+		if !rs.ManualStopped || rs.ExplicitManualStop {
+			t.Fatalf("expected inferred manual stop, got %+v", rs)
+		}
+		rsOff := runOnce(false, false)
+		if !rsOff.ManualStopped || rsOff.ExplicitManualStop {
+			t.Fatalf("disabling Aqua watchdog must retain inferred manual stop while runner stays stopped, got %+v", rsOff)
+		}
+		rsLocked := runOnce(true, false)
+		if rsLocked.State != RunnerStateStopped || rsLocked.PendingAquaResume {
+			t.Fatalf("re-enabling Aqua while locked must keep inferred stopped runner stopped, got %+v", rsLocked)
+		}
+		runOnce(true, true)
+		if len(offHost.bootstrapped)+len(offHost.kickstarts) != 0 {
+			t.Fatalf("inferred stopped runner resurrected after Aqua toggle: bootstraps=%d kickstarts=%d", len(offHost.bootstrapped), len(offHost.kickstarts))
+		}
+	})
 }
 
 type bootstrapStateSpyHost struct {
@@ -930,5 +1001,38 @@ func TestRunnerWatchdogRunRejectsConflictingPolicyFlags(t *testing.T) {
 		if rc := runRunnerWatchdog(argv); rc != 2 {
 			t.Fatalf("runRunnerWatchdog(%v) = %d, want 2", argv, rc)
 		}
+	}
+}
+
+func TestWatchdogStartAndStopFailClosedOnStateWriteError(t *testing.T) {
+	home := t.TempDir()
+	h := newFakeHost(RunnerModeHost, "owner", 501, home)
+	statePath := WatchdogStatePath(home)
+	mgr, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeHost: h}, nil)
+	mgr.WatchdogHost = h
+	mgr.WatchdogStatePath = statePath
+	mgr.AquarunBin = "/usr/local/bin/aquarun"
+	mgr.Sleep = func(time.Duration) {}
+
+	h.writeErrs[statePath] = errors.New("disk full")
+	rec, err := mgr.WatchdogStart(WatchdogOptions{IntervalSec: 77})
+	if err == nil || rec.OK || len(h.bootstrapped) != 0 {
+		t.Fatalf("WatchdogStart must fail closed before bootstrap when state write fails: err=%v rec=%+v bootstraps=%d", err, rec, len(h.bootstrapped))
+	}
+
+	delete(h.writeErrs, statePath)
+	mgr.WatchdogHost = &bootstrapStateSpyHost{fakeRunnerHost: h, statePath: statePath, simulateLivePID: 4242}
+	startRec, startErr := mgr.WatchdogStart(WatchdogOptions{IntervalSec: 77})
+	if startErr != nil || !startRec.OK {
+		t.Fatalf("WatchdogStart failed after clearing write error: err=%v rec=%+v", startErr, startRec)
+	}
+
+	h.writeErrs[statePath] = errors.New("disk full")
+	stopRec, stopErr := mgr.WatchdogStop(false)
+	if stopErr == nil || stopRec.OK {
+		t.Fatalf("WatchdogStop must fail closed when clearing state fails: err=%v rec=%+v", stopErr, stopRec)
+	}
+	if len(stopRec.Changes) < 2 {
+		t.Fatalf("failed WatchdogStop receipt must preserve applied bootout/delete changes: %+v", stopRec.Changes)
 	}
 }

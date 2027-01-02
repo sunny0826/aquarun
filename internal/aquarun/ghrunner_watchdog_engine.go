@@ -433,7 +433,16 @@ func (e *WatchdogEngine) Step() error {
 			rs.Mode = v.Mode
 			rs.User = v.User
 			rs.State = v.State
-			rs.setControlMode(watchdogControlNone)
+			switch {
+			case isRunningState(v.State):
+				rs.setControlMode(watchdogControlNone)
+			case v.ManualStopped:
+				rs.setControlMode(watchdogControlManualExplicit)
+			case rs.controlMode() == watchdogControlManualInferred:
+				rs.setControlMode(watchdogControlManualInferred)
+			default:
+				rs.setControlMode(watchdogControlNone)
+			}
 			rs.NotifiedLocked = false
 			e.state.Runners[key] = rs
 		}
