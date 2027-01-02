@@ -146,19 +146,16 @@ func runnerBinaryExecutable(host RunnerHost, path string) bool {
 		_, err := host.Run("test -f "+ShellQuote(trimmed)+" && test -x "+ShellQuote(trimmed), nil)
 		return err == nil
 	default:
-		if exists, isDir, err := host.PathExists(trimmed); err == nil && exists {
-			if isDir {
-				return false
-			}
-			if modeHost, ok := host.(runnerFileModeHost); ok {
-				if perm, known := modeHost.FilePerm(trimmed); known {
-					return perm&0o111 != 0
-				}
-			}
-			return true
+		exists, isDir, err := host.PathExists(trimmed)
+		if err != nil || !exists || isDir {
+			return false
 		}
-		_, err := host.Run("test -f "+ShellQuote(trimmed)+" && test -x "+ShellQuote(trimmed), nil)
-		return err == nil
+		if modeHost, ok := host.(runnerFileModeHost); ok {
+			if perm, known := modeHost.FilePerm(trimmed); known {
+				return perm&0o111 != 0
+			}
+		}
+		return true
 	}
 }
 

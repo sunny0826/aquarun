@@ -44,6 +44,7 @@ type fakeRunnerHost struct {
 
 	files     map[string][]byte
 	perms     map[string]os.FileMode
+	execBins  map[string]bool
 	writeErrs map[string]error
 	dirs      map[string]bool
 	dirPerms  map[string]os.FileMode
@@ -76,6 +77,7 @@ func newFakeHost(mode, user string, uid int, home string) *fakeRunnerHost {
 		aquaDetail: "Aqua session active",
 		files:      map[string][]byte{},
 		perms:      map[string]os.FileMode{},
+		execBins:   map[string]bool{"/usr/local/bin/aquarun": true},
 		writeErrs:  map[string]error{},
 		dirs:       map[string]bool{},
 		dirPerms:   map[string]os.FileMode{},
@@ -122,6 +124,7 @@ func (h *fakeRunnerHost) WriteFile(path string, data []byte, perm os.FileMode) e
 func (h *fakeRunnerHost) Remove(path string) error {
 	delete(h.files, path)
 	delete(h.perms, path)
+	delete(h.execBins, path)
 	delete(h.dirs, path)
 	return nil
 }
@@ -132,6 +135,11 @@ func (h *fakeRunnerHost) RemoveAll(path string) error {
 		if p == path || strings.HasPrefix(p, path+"/") {
 			delete(h.files, p)
 			delete(h.perms, p)
+		}
+	}
+	for p := range h.execBins {
+		if p == path || strings.HasPrefix(p, path+"/") {
+			delete(h.execBins, p)
 		}
 	}
 	for d := range h.dirs {
@@ -156,6 +164,9 @@ func (h *fakeRunnerHost) MkdirAll(path string, perm os.FileMode) error {
 
 func (h *fakeRunnerHost) PathExists(path string) (bool, bool, error) {
 	if _, ok := h.files[path]; ok {
+		return true, false, nil
+	}
+	if h.execBins[path] {
 		return true, false, nil
 	}
 	if h.dirs[path] {
@@ -270,8 +281,13 @@ func (h *fakeRunnerHost) FileSizeBytes(path string) int64 {
 }
 
 func (h *fakeRunnerHost) FilePerm(path string) (os.FileMode, bool) {
-	perm, ok := h.perms[path]
-	return perm, ok
+	if perm, ok := h.perms[path]; ok {
+		return perm, true
+	}
+	if h.execBins[path] {
+		return 0o755, true
+	}
+	return 0, false
 }
 
 func (h *fakeRunnerHost) hasFile(path string) bool {

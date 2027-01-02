@@ -3,7 +3,6 @@ package aquarun
 import (
 	"bytes"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -69,12 +68,6 @@ func TestShiftLeftRunnerHookBinaryIntegrity(t *testing.T) {
 
 		home := "/Users/e2e"
 		host := newFakeHost(RunnerModeOffscreen, "e2e", 502, home)
-		host.runFn = func(cmd string, stdin []byte) ([]byte, error) {
-			if strings.Contains(cmd, tmpBin) {
-				return []byte("ok"), nil
-			}
-			return []byte("ok"), nil
-		}
 		dir := RunnerInstallDir(home, "inferyard-64g-arm64")
 		seedFakeRunner(t, host, home, RunnerRecord{
 			ID:          "inferyard-64g-arm64",
@@ -194,12 +187,7 @@ func TestShiftLeftRunnerHookBinaryIntegrity(t *testing.T) {
 		host := newFakeHost(RunnerModeOffscreen, "e2e", 502, home)
 		missingBin := "/private/tmp/aquarun-verify-f82eb6c"
 		liveTmpBin := createEphemeralVerifyBinary(t, "aquarun-verify-live")
-		host.runFn = func(cmd string, stdin []byte) ([]byte, error) {
-			if strings.Contains(cmd, missingBin) {
-				return nil, fmt.Errorf("missing %s", missingBin)
-			}
-			return []byte("ok"), nil
-		}
+		_ = host.WriteFile(liveTmpBin, []byte("#!/bin/sh\n"), 0o755)
 
 		brokenDir := RunnerInstallDir(home, "inferyard-64g-arm64")
 		seedFakeRunner(t, host, home, RunnerRecord{
@@ -295,12 +283,6 @@ func TestShiftLeftRunnerHookBinaryIntegrity(t *testing.T) {
 		host := newFakeHost(RunnerModeOffscreen, "e2e", 502, home)
 		missingBin := "/private/tmp/aquarun-verify-f82eb6c"
 		persistentBin := "/usr/local/bin/aquarun"
-		host.runFn = func(cmd string, stdin []byte) ([]byte, error) {
-			if strings.Contains(cmd, missingBin) {
-				return nil, fmt.Errorf("missing %s", missingBin)
-			}
-			return []byte("ok"), nil
-		}
 
 		idleDir := RunnerInstallDir(home, "idle-broken")
 		seedFakeRunner(t, host, home, RunnerRecord{
@@ -553,12 +535,7 @@ func TestShiftLeftRunnerHookBinaryIntegrity(t *testing.T) {
 		host := newFakeHost(RunnerModeOffscreen, "e2e", 502, home)
 		missingBin := "/private/tmp/aquarun-verify-f82eb6c"
 		persistentBin := "/Users/xd/.local/bin/aquarun"
-		host.runFn = func(cmd string, stdin []byte) ([]byte, error) {
-			if strings.Contains(cmd, missingBin) {
-				return nil, fmt.Errorf("missing %s", missingBin)
-			}
-			return []byte("ok"), nil
-		}
+		_ = host.WriteFile(persistentBin, []byte("#!/bin/sh\n"), 0o755)
 
 		idleDir := RunnerInstallDir(home, "inferyard-64g-arm64")
 		seedFakeRunner(t, host, home, RunnerRecord{
@@ -787,6 +764,58 @@ func TestShiftLeftRunnerHookBinaryIntegrity(t *testing.T) {
 		}
 		if !foundRepairEvent {
 			t.Fatalf("watchdog repair must emit audit event, got %+v", events)
+		}
+	})
+
+	t.Run("persistent_missing_watchdog_binary_detected_and_repaired", func(t *testing.T) {
+		home := "/Users/xd"
+		host := newFakeHost(RunnerModeHost, "xd", 501, home)
+		deletedPersistent := "/usr/local/bin/deleted-aquarun"
+		badWD := BuildWatchdogLaunchAgentPlist(WatchdogPlistSpec{
+			BinaryPath:   deletedPersistent,
+			HomeDir:      home,
+			IntervalSec:  60,
+			KeepAwake:    true,
+			AquaWatchdog: true,
+			LogPath:      WatchdogLogPath(home),
+		})
+		_ = host.WriteFile(WatchdogPlistPath(home), badWD, 0o644)
+		wdStateRaw, _ := jsonMarshalIndentNewline(WatchdogState{
+			PID:                 9010,
+			IntervalSec:         60,
+			KeepAwakeEnabled:    true,
+			AquaWatchdogEnabled: true,
+		})
+		_ = host.WriteFile(WatchdogStatePath(home), wdStateRaw, 0o600)
+		host.launchd[WatchdogLabel] = LaunchdStatus{Loaded: true, PID: 9010, State: "running"}
+
+		gh := &GitHubClient{GHTokenFn: func(string) (string, error) { return "gh-token", nil }}
+		mgr, _ := newOpsManager(t, map[string]*fakeRunnerHost{RunnerModeHost: host}, gh)
+		mgr.WatchdogHost = host
+		mgr.AquarunBin = "/usr/local/bin/aquarun"
+		mgr.Sleep = func(time.Duration) {}
+
+		report, err := mgr.Doctor()
+		if err != nil {
+			t.Fatalf("Doctor failed: %v", err)
+		}
+		if report.OK || report.ExitCode() != 1 {
+			t.Fatalf("Doctor must FAIL when watchdog plist points to missing persistent binary: %+v", report.Checks)
+		}
+		wdChk := findDoctorCheck(report.Checks, "Aqua watchdog")
+		if wdChk == nil || wdChk.Status != "FAIL" || !strings.Contains(wdChk.Detail, deletedPersistent) {
+			t.Fatalf("expected Aqua watchdog FAIL naming %s, got %+v", deletedPersistent, wdChk)
+		}
+
+		fixedReport, err := mgr.DoctorFix()
+		if err != nil {
+			t.Fatalf("DoctorFix failed: %v", err)
+		}
+		if !fixedReport.OK || fixedReport.ExitCode() != 0 {
+			t.Fatalf("DoctorFix must repair missing persistent watchdog binary, got %+v", fixedReport)
+		}
+		if gotBin := parseWatchdogPlistBinaryForTest(t, host.files[WatchdogPlistPath(home)]); gotBin != "/usr/local/bin/aquarun" {
+			t.Fatalf("expected repaired watchdog binary /usr/local/bin/aquarun, got %q", gotBin)
 		}
 	})
 }
