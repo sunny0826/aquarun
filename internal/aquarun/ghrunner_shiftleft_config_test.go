@@ -120,7 +120,9 @@ func TestShiftLeftRunnerConfigTruthDriftTmpdirRollbackAndRetry(t *testing.T) {
 		if err != nil || !addRec.OK {
 			t.Fatalf("Add failed: err=%v rec=%+v", err, addRec)
 		}
-		host.files[filepath.Join(dir, ".runner")] = opsDotRunner("7", "inferyard-64g-arm64", "https://github.com/evolocal/inferyard")
+		if err := host.WriteFile(filepath.Join(dir, ".runner"), opsDotRunner("7", "inferyard-64g-arm64", "https://github.com/evolocal/inferyard"), 0o644); err != nil {
+			t.Fatal(err)
+		}
 
 		upRec, err := mgr.Up(UpOptions{
 			URL:           "https://github.com/evolocal/inferyard",
@@ -236,12 +238,16 @@ func TestShiftLeftRunnerConfigTruthDriftTmpdirRollbackAndRetry(t *testing.T) {
 		if err != nil || !addRec.OK {
 			t.Fatalf("Add failed: err=%v rec=%+v", err, addRec)
 		}
-		host.files[filepath.Join(dir, ".runner")] = opsDotRunner("7", "inferyard-64g-arm64", "https://github.com/evolocal/inferyard")
+		if err := host.WriteFile(filepath.Join(dir, ".runner"), opsDotRunner("7", "inferyard-64g-arm64", "https://github.com/evolocal/inferyard"), 0o644); err != nil {
+			t.Fatal(err)
+		}
 
 		t.Setenv("HTTP_PROXY", "")
 
 		envPath := filepath.Join(dir, ".env")
-		host.files[envPath] = []byte(RemoveDotEnvKeys(string(host.files[envPath]), []string{"INFERYARD_HOST_LOCK_DIR"}))
+		if err := host.WriteFile(envPath, []byte(RemoveDotEnvKeys(string(host.files[envPath]), []string{"INFERYARD_HOST_LOCK_DIR"})), 0o600); err != nil {
+			t.Fatal(err)
+		}
 
 		report, err := mgr.Doctor()
 		if err != nil {
@@ -747,7 +753,9 @@ func TestShiftLeftRunnerConfigTruthDriftTmpdirRollbackAndRetry(t *testing.T) {
 
 		t.Run("transient_dotenv_read_error_fails_closed_without_clobbering", func(t *testing.T) {
 			m, h, d := newLive(t)
-			h.files[d+"/.env"] = []byte("JAVA_HOME=/tools/jdk\n")
+			if err := h.WriteFile(d+"/.env", []byte("JAVA_HOME=/tools/jdk\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
 			failPath := d + "/.env"
 			failed := false
 			h.readFileFn = func(path string) ([]byte, error) {
@@ -861,7 +869,7 @@ func TestShiftLeftRunnerConfigTruthDriftTmpdirRollbackAndRetry(t *testing.T) {
 				t.Fatal(err)
 			}
 			plistPathParts := filepath.SplitList(parsePlistEnvMapForTest(t, h.files[RunnerPlistPath(testHome, "demo")])["PATH"])
-			if afterDotPath != beforeDotPath || len(plistPathParts) < 2 || !slices.Equal(plistPathParts[:2], []string{"/ci/shims", "/ci/bin"}) || !equalStringSlices(rec.ExtraPaths, []string{"/ci/shims", "/ci/bin"}) {
+			if afterDotPath != beforeDotPath || len(plistPathParts) < 2 || !slices.Equal(plistPathParts[:2], []string{"/ci/shims", "/ci/bin"}) || !slices.Equal(rec.ExtraPaths, []string{"/ci/shims", "/ci/bin"}) {
 				t.Fatalf("rollback failed to restore PATH precedence: before=%q after=%q record=%v plist=%v", beforeDotPath, afterDotPath, rec.ExtraPaths, plistPathParts)
 			}
 		})
@@ -887,8 +895,7 @@ func TestShiftLeftRunnerConfigTruthDriftTmpdirRollbackAndRetry(t *testing.T) {
 		d := RunnerInstallDir("/Users/e2e", "locale-demo")
 		h.runFn = func(cmd string, stdin []byte) ([]byte, error) {
 			if strings.Contains(cmd, "config.sh") {
-				h.files[filepath.Join(d, ".env")] = []byte("LANG=C.UTF-8\n")
-				h.perms[filepath.Join(d, ".env")] = 0o600
+				_ = h.WriteFile(filepath.Join(d, ".env"), []byte("LANG=C.UTF-8\n"), 0o600)
 			}
 			return []byte("ok"), nil
 		}
@@ -900,7 +907,9 @@ func TestShiftLeftRunnerConfigTruthDriftTmpdirRollbackAndRetry(t *testing.T) {
 		if err != nil || !addRec.OK {
 			t.Fatalf("Add failed: err=%v rec=%+v", err, addRec)
 		}
-		h.files[filepath.Join(d, ".runner")] = opsDotRunner("9", "locale-demo", testURL)
+		if err := h.WriteFile(filepath.Join(d, ".runner"), opsDotRunner("9", "locale-demo", testURL), 0o644); err != nil {
+			t.Fatal(err)
+		}
 
 		dotEnv := ParseDotEnv(string(h.files[filepath.Join(d, ".env")]))
 		plistEnv := parsePlistEnvMapForTest(t, h.files[RunnerPlistPath("/Users/e2e", "locale-demo")])
@@ -924,7 +933,9 @@ func TestShiftLeftRunnerConfigTruthDriftTmpdirRollbackAndRetry(t *testing.T) {
 			t.Fatalf("expected zero drift after Add: %v", drift)
 		}
 
-		h.files[filepath.Join(d, ".env")] = []byte(MergeDotEnv(string(h.files[filepath.Join(d, ".env")]), map[string]string{"LANG": "C.UTF-8"}))
+		if err := h.WriteFile(filepath.Join(d, ".env"), []byte(MergeDotEnv(string(h.files[filepath.Join(d, ".env")]), map[string]string{"LANG": "C.UTF-8"})), 0o600); err != nil {
+			t.Fatal(err)
+		}
 		reportBefore, err := m.Doctor()
 		if err != nil {
 			t.Fatal(err)
@@ -1003,7 +1014,9 @@ func TestShiftLeftRunnerConfigTruthDriftTmpdirRollbackAndRetry(t *testing.T) {
 			}
 		}
 
-		h.files[filepath.Join(d, ".env")] = []byte(MergeDotEnv(string(h.files[filepath.Join(d, ".env")]), map[string]string{"LANG": "C.UTF-8"}))
+		if err := h.WriteFile(filepath.Join(d, ".env"), []byte(MergeDotEnv(string(h.files[filepath.Join(d, ".env")]), map[string]string{"LANG": "C.UTF-8"})), 0o600); err != nil {
+			t.Fatal(err)
+		}
 		h.bootoutErr = errors.New("launchctl unavailable")
 		driftOpts := UpOptions{
 			URL:           testURL,

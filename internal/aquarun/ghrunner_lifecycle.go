@@ -43,6 +43,7 @@ type RunnerManager struct {
 	CwdFn              func() (string, error)
 	GitRemoteURLFn     func(dir, remote string) (string, error)
 	EnsureAquaFn       func(mode, user string) error
+	SelfExecutableFn   func() (string, error)
 }
 
 func NewRunnerManager(cfgPath string, cfg Config, envUser, flagUser, sshKey, flagMode, actor string) *RunnerManager {
@@ -1107,7 +1108,7 @@ func (m *RunnerManager) Add(opts AddOptions) (RunnerReceipt, error) {
 		changes = append(changes, RunnerChange{Kind: "dir", Action: "create", Target: RunnerIsolatedRootDir(dir), Summary: "Created isolated tmp/cache directories (0700)"})
 	}
 	if !opts.NoJobHooks {
-		hookChanges, hookErr := syncRunnerHookScripts(host, dir, m.AquarunBin, id, sessionType, minFreeGB)
+		hookChanges, hookErr := syncRunnerHookScripts(host, dir, m.resolveAquarunBin(), id, sessionType, minFreeGB)
 		if hookErr != nil {
 			return abort(fmt.Errorf("sync runner hook scripts: %w", hookErr))
 		}
@@ -1165,7 +1166,7 @@ func (m *RunnerManager) Add(opts AddOptions) (RunnerReceipt, error) {
 		CreatedAt:     m.now().UTC().Format(time.RFC3339),
 	}
 	syncChanges, syncErr := reconcileRunnerManagedState(host, home, &record, runnerManagedSyncOptions{
-		AquarunBin:          m.AquarunBin,
+		AquarunBin:          m.resolveAquarunBin(),
 		SkipIsolated:        true,
 		SkipHooks:           true,
 		RemoveEnvKeys:       opts.UnsetEnv,
@@ -1792,7 +1793,7 @@ func (m *RunnerManager) restartRunnerOn(id, mode, user string, waitSec int, forc
 	}
 	changes := make([]RunnerChange, 0, 8)
 	syncChanges, syncErr := reconcileRunnerManagedState(loc.entry.host, loc.home, &loc.record, runnerManagedSyncOptions{
-		AquarunBin:                 m.AquarunBin,
+		AquarunBin:                 m.resolveAquarunBin(),
 		MigrateLegacyPassthrough:   true,
 		WriteDescriptorBeforeFiles: true,
 	})

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -811,7 +812,7 @@ func buildRunnerUpConfigRollbackCommand(target GitHubTarget, prev, next RunnerRe
 			break
 		}
 	}
-	if !removedOrReordered && !equalStringSlices(prev.ExtraPaths, next.ExtraPaths) && len(prev.ExtraPaths) > 0 {
+	if !removedOrReordered && !slices.Equal(prev.ExtraPaths, next.ExtraPaths) && len(prev.ExtraPaths) > 0 {
 		removedOrReordered = true
 	}
 	if removedOrReordered {
@@ -859,18 +860,6 @@ func mergeExtraPaths(existing, additions []string) []string {
 		}
 	}
 	return out
-}
-
-func equalStringSlices(a, b []string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
 }
 
 func cloneStringMap(in map[string]string) map[string]string {
