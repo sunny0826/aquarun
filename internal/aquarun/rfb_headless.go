@@ -247,8 +247,7 @@ func rfbBuildSetPixelFormat() []byte {
 	return b
 }
 
-func rfbBuildSetEncodings() []byte {
-	encs := []uint32{0x451, 0x44d, 0x10, 0x06}
+func rfbBuildSetEncodings(encs ...uint32) []byte {
 	b := make([]byte, 4+4*len(encs))
 	b[0] = 0x02
 	binary.BigEndian.PutUint16(b[2:4], uint16(len(encs)))
@@ -339,7 +338,12 @@ func DialHeadlessRFB(ctx context.Context, opts RFBClientOptions) (*RFBClient, er
 		_ = client.Close()
 		return nil, err
 	}
-	if err := client.sendMessage(rfbBuildSetEncodings()); err != nil {
+	if err := client.sendMessage(rfbBuildSetEncodings(
+		rfbEncodingDisplayInfo,
+		rfbEncodingAppleCaps,
+		rfbEncodingZRLE,
+		rfbEncodingZlib,
+	)); err != nil {
 		_ = client.Close()
 		return nil, err
 	}
@@ -807,22 +811,28 @@ func (c *RFBClient) tapKey(ctx context.Context, keysym uint32, keyCode uint16, u
 	return sleepWithContext(ctx, delay)
 }
 
+func (c *RFBClient) withHeldModifier(ctx context.Context, keysym uint32, keyCode uint16, delay time.Duration, fn func() error) error {
+	if err := c.sendEncryptedKey(keysym, keyCode, true, true); err != nil {
+		return err
+	}
+	if err := sleepWithContext(ctx, delay); err != nil {
+		_ = c.sendEncryptedKey(keysym, keyCode, true, false)
+		return err
+	}
+	if err := fn(); err != nil {
+		_ = c.sendEncryptedKey(keysym, keyCode, true, false)
+		return err
+	}
+	if err := c.sendEncryptedKey(keysym, keyCode, true, false); err != nil {
+		return err
+	}
+	return sleepWithContext(ctx, delay)
+}
+
 func (c *RFBClient) clearPasswordField(ctx context.Context, delay time.Duration) error {
-	if err := c.sendEncryptedKey(rfbKeysymCommandL, rfbMacKeyCodeCommandL, true, true); err != nil {
-		return err
-	}
-	if err := sleepWithContext(ctx, delay); err != nil {
-		_ = c.sendEncryptedKey(rfbKeysymCommandL, rfbMacKeyCodeCommandL, true, false)
-		return err
-	}
-	if err := c.tapKey(ctx, rfbRuneToKeysym('a'), rfbMacKeyCodeANSI_A, true, delay); err != nil {
-		_ = c.sendEncryptedKey(rfbKeysymCommandL, rfbMacKeyCodeCommandL, true, false)
-		return err
-	}
-	if err := c.sendEncryptedKey(rfbKeysymCommandL, rfbMacKeyCodeCommandL, true, false); err != nil {
-		return err
-	}
-	if err := sleepWithContext(ctx, delay); err != nil {
+	if err := c.withHeldModifier(ctx, rfbKeysymCommandL, rfbMacKeyCodeCommandL, delay, func() error {
+		return c.tapKey(ctx, rfbRuneToKeysym('a'), rfbMacKeyCodeANSI_A, true, delay)
+	}); err != nil {
 		return err
 	}
 	if err := c.tapKey(ctx, rfbKeysymBackSpace, rfbMacKeyCodeBackSpace, true, delay); err != nil {
@@ -910,23 +920,15 @@ func (c *RFBClient) UnlockIfLocked(ctx context.Context, opts RFBClientOptions) (
 		spec, hasCode := rfbANSIKeyMap[r]
 		ks := rfbRuneToKeysym(r)
 		if hasCode && spec.shifted {
-			if err := c.sendEncryptedKey(rfbKeysymShiftL, rfbMacKeyCodeShiftL, true, true); err != nil {
+			if err := c.withHeldModifier(ctx, rfbKeysymShiftL, rfbMacKeyCodeShiftL, keyDelay, func() error {
+				return c.tapKey(ctx, ks, spec.code, hasCode, keyDelay)
+			}); err != nil {
 				return false, err
 			}
-			if err := sleepWithContext(ctx, keyDelay); err != nil {
-				return false, err
-			}
+			continue
 		}
 		if err := c.tapKey(ctx, ks, spec.code, hasCode, keyDelay); err != nil {
 			return false, err
-		}
-		if hasCode && spec.shifted {
-			if err := c.sendEncryptedKey(rfbKeysymShiftL, rfbMacKeyCodeShiftL, true, false); err != nil {
-				return false, err
-			}
-			if err := sleepWithContext(ctx, keyDelay); err != nil {
-				return false, err
-			}
 		}
 	}
 	if err := sleepWithContext(ctx, keyDelay*8); err != nil {

@@ -5,10 +5,34 @@ import (
 	"compress/zlib"
 	"crypto/cipher"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"image"
 	"io"
 )
+
+var errInvalidEncryptedRFBFrame = errors.New("invalid encrypted RFB frame")
+
+func readEncryptedRFBRecord(r io.Reader, decMode cipher.BlockMode) ([]byte, error) {
+	ctLen, err := rfbReadU16(r)
+	if err != nil {
+		return nil, err
+	}
+	if ctLen < rfbEncryptedFrameMinLen || ctLen%16 != 0 {
+		return nil, fmt.Errorf("%w: length %d", errInvalidEncryptedRFBFrame, ctLen)
+	}
+	ct := make([]byte, ctLen)
+	if _, err := io.ReadFull(r, ct); err != nil {
+		return nil, err
+	}
+	plain := make([]byte, ctLen)
+	decMode.CryptBlocks(plain, ct)
+	bodyLen := int(binary.BigEndian.Uint16(plain[0:2]))
+	if bodyLen == 0 || 2+bodyLen+20 > len(plain) {
+		return nil, fmt.Errorf("%w: body length %d in %d-byte record", errInvalidEncryptedRFBFrame, bodyLen, ctLen)
+	}
+	return plain[2 : 2+bodyLen], nil
+}
 
 type rfbEncryptedStreamReader struct {
 	r       io.Reader
@@ -18,24 +42,11 @@ type rfbEncryptedStreamReader struct {
 
 func (s *rfbEncryptedStreamReader) Read(p []byte) (int, error) {
 	for len(s.pending) == 0 {
-		ctLen, err := rfbReadU16(s.r)
+		body, err := readEncryptedRFBRecord(s.r, s.decMode)
 		if err != nil {
 			return 0, err
 		}
-		if ctLen < rfbEncryptedFrameMinLen || ctLen%16 != 0 {
-			return 0, fmt.Errorf("invalid encrypted RFB frame length %d", ctLen)
-		}
-		ct := make([]byte, ctLen)
-		if _, err := io.ReadFull(s.r, ct); err != nil {
-			return 0, err
-		}
-		plain := make([]byte, ctLen)
-		s.decMode.CryptBlocks(plain, ct)
-		bodyLen := int(binary.BigEndian.Uint16(plain[0:2]))
-		if bodyLen == 0 || 2+bodyLen+20 > len(plain) {
-			return 0, fmt.Errorf("invalid encrypted RFB body length %d in %d-byte record", bodyLen, ctLen)
-		}
-		s.pending = plain[2 : 2+bodyLen]
+		s.pending = body
 	}
 	n := copy(p, s.pending)
 	s.pending = s.pending[n:]
@@ -102,7 +113,13 @@ func rfbDecodeRawRect(fb *image.RGBA, rx, ry, rw, rh int, r io.Reader) error {
 	return nil
 }
 
-func rfbDecodeCopyRect(fb *image.RGBA, rx, ry, rw, rh, srcX, srcY int) {
+func rfbDecodeCopyRect(fb *image.RGBA, rx, ry, rw, rh, srcX, srcY int) error {
+	if rw == 0 || rh == 0 {
+		return nil
+	}
+	if rw < 0 || rh < 0 || rw > fb.Bounds().Dx() || rh > fb.Bounds().Dy() {
+		return fmt.Errorf("RFB CopyRect dimensions %dx%d exceed framebuffer %dx%d", rw, rh, fb.Bounds().Dx(), fb.Bounds().Dy())
+	}
 	tmp := make([]byte, rw*rh*4)
 	for y := 0; y < rh; y++ {
 		for x := 0; x < rw; x++ {
@@ -124,6 +141,7 @@ func rfbDecodeCopyRect(fb *image.RGBA, rx, ry, rw, rh, srcX, srcY int) {
 			}
 		}
 	}
+	return nil
 }
 
 func rfbReadByte(r io.Reader) (byte, error) {

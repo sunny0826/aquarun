@@ -37,9 +37,14 @@ func TestRFBScreenshotDecodersRawCopyZlibZRLE(t *testing.T) {
 		t.Fatalf("raw (0,0) mismatch: %+v", got)
 	}
 
-	rfbDecodeCopyRect(fb, 2, 0, 2, 2, 0, 0)
+	if err := rfbDecodeCopyRect(fb, 2, 0, 2, 2, 0, 0); err != nil {
+		t.Fatalf("copyrect: %v", err)
+	}
 	if got := fb.RGBAAt(3, 1); got != (color.RGBA{R: 120, G: 110, B: 100, A: 255}) {
 		t.Fatalf("copyrect (3,1) mismatch: %+v", got)
+	}
+	if err := rfbDecodeCopyRect(fb, 0, 0, 65535, 65535, 0, 0); err == nil {
+		t.Fatal("oversized CopyRect must be rejected")
 	}
 
 	var zBuf bytes.Buffer

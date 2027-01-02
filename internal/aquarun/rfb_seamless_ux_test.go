@@ -37,6 +37,9 @@ type mockRFBServer struct {
 	gotClick         atomic.Bool
 	gotReturn        atomic.Bool
 	gotClearField    atomic.Bool
+	shiftDown        atomic.Bool
+	shiftDownSeen    atomic.Bool
+	shiftUpSeen      atomic.Bool
 	dialCount        atomic.Int32
 	mu               sync.Mutex
 	clickX           uint16
@@ -327,26 +330,7 @@ func (s *mockRFBServer) handleConn(conn net.Conn) error {
 			return err
 		}
 		encMode := cipher.NewCBCEncrypter(encBlk, recIV[:])
-		baseLen := 2 + len(s.displayInfoFBU)
-		rem := (baseLen + 20) % 16
-		fillLen := 0
-		if rem != 0 {
-			fillLen = 16 - rem
-		}
-		plain := make([]byte, baseLen+fillLen+20)
-		binary.BigEndian.PutUint16(plain[0:2], uint16(len(s.displayInfoFBU)))
-		copy(plain[2:], s.displayInfoFBU)
-		mac := sha1.New()
-		var zeroSeq [4]byte
-		mac.Write(zeroSeq[:])
-		mac.Write(plain[:baseLen+fillLen])
-		copy(plain[baseLen+fillLen:], mac.Sum(nil))
-		ct := make([]byte, len(plain))
-		encMode.CryptBlocks(ct, plain)
-		frame := make([]byte, 2+len(ct))
-		binary.BigEndian.PutUint16(frame[0:2], uint16(len(ct)))
-		copy(frame[2:], ct)
-		if _, err := conn.Write(frame); err != nil {
+		if err := writeTestEncryptedRFBStream(conn, encMode, s.displayInfoFBU, len(s.displayInfoFBU)); err != nil {
 			return err
 		}
 	}
@@ -418,6 +402,13 @@ func (s *mockRFBServer) handleConn(conn net.Conn) error {
 				keysym := binary.BigEndian.Uint32(dec[2:6])
 				if keysym == rfbKeysymCommandL {
 					cmdDown = down
+				} else if keysym == rfbKeysymShiftL {
+					s.shiftDown.Store(down)
+					if down {
+						s.shiftDownSeen.Store(true)
+					} else {
+						s.shiftUpSeen.Store(true)
+					}
 				} else if down {
 					if keysym == rfbKeysymReturn {
 						s.gotReturn.Store(true)
@@ -1393,5 +1384,50 @@ func TestHeadlessRFBRejectsInvalidBannerAndDHBeforeCredentials(t *testing.T) {
 				t.Fatalf("client transmitted %d byte(s) after invalid DH/banner challenge", got)
 			}
 		})
+	}
+}
+
+func TestHeadlessRFBUnlockReleasesShiftOnCancel(t *testing.T) {
+	srv := startMockAppleRFBServer(t, "e2e", "A!", true, true)
+	dialCtx, dialCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer dialCancel()
+	client, err := DialHeadlessRFB(dialCtx, RFBClientOptions{
+		Addr:     srv.addr(),
+		User:     "e2e",
+		Password: "A!",
+	})
+	if err != nil {
+		t.Fatalf("DialHeadlessRFB: %v", err)
+	}
+	defer client.Close()
+
+	unlockCtx, cancelUnlock := context.WithCancel(context.Background())
+	defer cancelUnlock()
+	go func() {
+		deadline := time.Now().Add(3 * time.Second)
+		for !srv.shiftDownSeen.Load() && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+		cancelUnlock()
+	}()
+
+	_, err = client.UnlockIfLocked(unlockCtx, RFBClientOptions{
+		User:           "e2e",
+		Password:       "A!",
+		ClickHoldoff:   time.Millisecond,
+		PostClickDelay: time.Millisecond,
+		KeyDelay:       40 * time.Millisecond,
+		UnlockWait:     time.Second,
+		IsLockedFn:     func(string) bool { return true },
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	waitDeadline := time.Now().Add(2 * time.Second)
+	for !srv.shiftUpSeen.Load() && time.Now().Before(waitDeadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !srv.shiftDownSeen.Load() || !srv.shiftUpSeen.Load() || srv.shiftDown.Load() {
+		t.Fatalf("expected ShiftL to be released on cancel: downSeen=%t upSeen=%t down=%t", srv.shiftDownSeen.Load(), srv.shiftUpSeen.Load(), srv.shiftDown.Load())
 	}
 }
