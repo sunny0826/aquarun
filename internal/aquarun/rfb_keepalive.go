@@ -52,6 +52,7 @@ type rfbKeepaliveEntry struct {
 type RFBKeepaliveManager struct {
 	mu             sync.Mutex
 	entries        map[string]*rfbKeepaliveEntry
+	generation     uint64
 	Addr           string
 	HasKeychainFn  func(user string) bool
 	ReadKeychainFn func(user string) (string, error)
@@ -92,11 +93,12 @@ func (m *RFBKeepaliveManager) readKeychain(user string) (string, error) {
 	return ReadOffscreenKeychainPassword(user)
 }
 
-func (m *RFBKeepaliveManager) isLocked(user string) bool {
+func (m *RFBKeepaliveManager) isSessionUnlocked(user string) bool {
 	if m.IsLockedFn != nil {
-		return m.IsLockedFn(user)
+		return !m.IsLockedFn(user)
 	}
-	return isUserLockedInIoreg(user)
+	locked, err := offscreenLockState(user)
+	return err == nil && !locked
 }
 
 func (m *RFBKeepaliveManager) acquireUnlockLock(ctx context.Context, user string) (*RFBUnlockLock, error) {
@@ -133,23 +135,61 @@ func (m *RFBKeepaliveManager) logf(format string, args ...any) {
 	}
 }
 
-func isValidOffscreenKeepaliveUser(user string) bool {
+func validateOffscreenTargetUser(user string) error {
 	u := strings.TrimSpace(user)
-	if u == "" {
-		return false
-	}
 	if err := ValidateUsername(u); err != nil {
-		return false
+		return err
 	}
 	if caller := strings.TrimSpace(CurrentUsername()); caller != "" && strings.EqualFold(u, caller) {
-		return false
+		return fmt.Errorf("offscreen user %q cannot be the same as the current user", u)
 	}
 	if uid, err := LookupUserID(u); err == nil {
 		if uid < 500 || uid == os.Getuid() {
-			return false
+			return fmt.Errorf("offscreen user %q (uid=%d) is not a secondary desktop user", u, uid)
 		}
 	}
-	return true
+	return nil
+}
+
+func isValidOffscreenKeepaliveUser(user string) bool {
+	return validateOffscreenTargetUser(user) == nil
+}
+
+func (e *rfbKeepaliveEntry) activeStatus() HeadlessKeepaliveStatus {
+	return HeadlessKeepaliveStatus{
+		Active:      true,
+		State:       HeadlessStateActive,
+		ConnectedAt: e.connectedAt.UTC().Format(time.RFC3339),
+	}
+}
+
+func (e *rfbKeepaliveEntry) errorStatus(state string) HeadlessKeepaliveStatus {
+	errAtStr := ""
+	if !e.lastErrorAt.IsZero() {
+		errAtStr = e.lastErrorAt.UTC().Format(time.RFC3339Nano)
+	}
+	return HeadlessKeepaliveStatus{
+		Active:              false,
+		State:               state,
+		LastError:           e.lastError,
+		LastErrorAt:         errAtStr,
+		ConsecutiveFailures: e.consecutiveFailures,
+	}
+}
+
+func (e *rfbKeepaliveEntry) recordFailure(at time.Time, err error, authErr bool, backoff time.Duration) HeadlessKeepaliveStatus {
+	e.consecutiveFailures++
+	e.lastError = firstLine(err.Error())
+	e.lastErrorAt = at
+	state := HeadlessStateError
+	if authErr {
+		e.authFailures++
+		if e.authFailures >= maxRFBAuthFailures {
+			state = HeadlessStateAuthErr
+		}
+	}
+	e.nextAttemptAt = at.Add(backoff)
+	return e.errorStatus(state)
 }
 
 func (m *RFBKeepaliveManager) IsAuthBlocked(user string) bool {
@@ -254,6 +294,7 @@ func (m *RFBKeepaliveManager) EnsureUsers(ctx context.Context, users []string) m
 	}
 
 	m.mu.Lock()
+	gen := m.generation
 	if m.entries == nil {
 		m.entries = map[string]*rfbKeepaliveEntry{}
 	}
@@ -268,11 +309,14 @@ func (m *RFBKeepaliveManager) EnsureUsers(ctx context.Context, users []string) m
 	m.mu.Unlock()
 
 	statuses := map[string]HeadlessKeepaliveStatus{}
-	now := m.now()
 
 	for _, user := range ordered {
 		if !m.hasKeychain(user) {
 			m.mu.Lock()
+			if m.generation != gen {
+				m.mu.Unlock()
+				return nil
+			}
 			if entry, ok := m.entries[user]; ok {
 				if entry.session != nil {
 					_ = entry.session.Close()
@@ -284,6 +328,10 @@ func (m *RFBKeepaliveManager) EnsureUsers(ctx context.Context, users []string) m
 		}
 
 		m.mu.Lock()
+		if m.generation != gen {
+			m.mu.Unlock()
+			return nil
+		}
 		entry, ok := m.entries[user]
 		if !ok {
 			entry = &rfbKeepaliveEntry{}
@@ -292,24 +340,29 @@ func (m *RFBKeepaliveManager) EnsureUsers(ctx context.Context, users []string) m
 		sess := entry.session
 		authFailures := entry.authFailures
 		nextAttemptAt := entry.nextAttemptAt
-		consecFailures := entry.consecutiveFailures
-		lastErr := entry.lastError
-		lastErrAt := entry.lastErrorAt
-		connAt := entry.connectedAt
+		activeSt := entry.activeStatus()
+		authSt := entry.errorStatus(HeadlessStateAuthErr)
+		backoffSt := entry.errorStatus(HeadlessStateBackoff)
 		m.mu.Unlock()
 
-		if sess != nil && sess.Alive() && !m.isLocked(user) {
-			statuses[user] = HeadlessKeepaliveStatus{
-				Active:      true,
-				State:       HeadlessStateActive,
-				ConnectedAt: connAt.UTC().Format(time.RFC3339),
+		if sess != nil && sess.Alive() && m.isSessionUnlocked(user) {
+			m.mu.Lock()
+			stale := m.generation != gen
+			m.mu.Unlock()
+			if stale {
+				return nil
 			}
+			statuses[user] = activeSt
 			continue
 		}
 
 		if sess != nil {
 			_ = sess.Close()
 			m.mu.Lock()
+			if m.generation != gen {
+				m.mu.Unlock()
+				return nil
+			}
 			if cur, exists := m.entries[user]; exists && cur.session == sess {
 				cur.session = nil
 			}
@@ -317,53 +370,39 @@ func (m *RFBKeepaliveManager) EnsureUsers(ctx context.Context, users []string) m
 		}
 
 		if authFailures >= maxRFBAuthFailures {
-			errAtStr := ""
-			if !lastErrAt.IsZero() {
-				errAtStr = lastErrAt.UTC().Format(time.RFC3339Nano)
-			}
-			statuses[user] = HeadlessKeepaliveStatus{
-				Active:              false,
-				State:               HeadlessStateAuthErr,
-				LastError:           lastErr,
-				LastErrorAt:         errAtStr,
-				ConsecutiveFailures: consecFailures,
-			}
+			statuses[user] = authSt
 			continue
 		}
 
-		if !nextAttemptAt.IsZero() && now.Before(nextAttemptAt) {
-			errAtStr := ""
-			if !lastErrAt.IsZero() {
-				errAtStr = lastErrAt.UTC().Format(time.RFC3339Nano)
-			}
-			statuses[user] = HeadlessKeepaliveStatus{
-				Active:              false,
-				State:               HeadlessStateBackoff,
-				LastError:           lastErr,
-				LastErrorAt:         errAtStr,
-				ConsecutiveFailures: consecFailures,
-			}
+		if !nextAttemptAt.IsZero() && m.now().Before(nextAttemptAt) {
+			statuses[user] = backoffSt
 			continue
 		}
 
 		pass, readErr := m.readKeychain(user)
 		if readErr != nil {
+			doneNow := m.now()
 			m.mu.Lock()
-			cur := m.entries[user]
-			cur.consecutiveFailures++
-			cur.lastError = firstLine(readErr.Error())
-			cur.lastErrorAt = now
-			cur.nextAttemptAt = now.Add(m.nextBackoff(cur.consecutiveFailures))
-			statuses[user] = HeadlessKeepaliveStatus{
-				Active:              false,
-				State:               HeadlessStateError,
-				LastError:           cur.lastError,
-				LastErrorAt:         now.UTC().Format(time.RFC3339Nano),
-				ConsecutiveFailures: cur.consecutiveFailures,
+			if m.generation != gen {
+				m.mu.Unlock()
+				return nil
 			}
+			cur, exists := m.entries[user]
+			if !exists {
+				m.mu.Unlock()
+				continue
+			}
+			statuses[user] = cur.recordFailure(doneNow, readErr, false, m.nextBackoff(cur.consecutiveFailures+1))
 			m.mu.Unlock()
 			m.logf("headless RFB keychain read failed for %s: %v", user, readErr)
 			continue
+		}
+
+		m.mu.Lock()
+		stale := m.generation != gen
+		m.mu.Unlock()
+		if stale {
+			return nil
 		}
 
 		addr := strings.TrimSpace(m.Addr)
@@ -379,32 +418,33 @@ func (m *RFBKeepaliveManager) EnsureUsers(ctx context.Context, users []string) m
 		doneNow := m.now()
 		if err != nil {
 			m.mu.Lock()
-			cur := m.entries[user]
-			cur.consecutiveFailures++
-			cur.lastError = firstLine(err.Error())
-			cur.lastErrorAt = doneNow
-			state := HeadlessStateError
-			if errors.Is(err, ErrRFBAuthFailed) {
-				cur.authFailures++
-				if cur.authFailures >= maxRFBAuthFailures {
-					state = HeadlessStateAuthErr
-				}
+			if m.generation != gen {
+				m.mu.Unlock()
+				return nil
 			}
-			cur.nextAttemptAt = doneNow.Add(m.nextBackoff(cur.consecutiveFailures))
-			statuses[user] = HeadlessKeepaliveStatus{
-				Active:              false,
-				State:               state,
-				LastError:           cur.lastError,
-				LastErrorAt:         doneNow.UTC().Format(time.RFC3339Nano),
-				ConsecutiveFailures: cur.consecutiveFailures,
+			cur, exists := m.entries[user]
+			if !exists {
+				m.mu.Unlock()
+				continue
 			}
+			statuses[user] = cur.recordFailure(doneNow, err, errors.Is(err, ErrRFBAuthFailed), m.nextBackoff(cur.consecutiveFailures+1))
+			failures := cur.consecutiveFailures
 			m.mu.Unlock()
-			m.logf("headless RFB connect/unlock failed for %s (failures=%d): %v", user, cur.consecutiveFailures, err)
+			m.logf("headless RFB connect/unlock failed for %s (failures=%d): %v", user, failures, err)
 			continue
 		}
 
 		m.mu.Lock()
-		cur := m.entries[user]
+		stale = m.generation != gen
+		cur, exists := m.entries[user]
+		if stale || !exists {
+			m.mu.Unlock()
+			_ = newSess.Close()
+			if stale {
+				return nil
+			}
+			continue
+		}
 		cur.session = newSess
 		cur.connectedAt = doneNow
 		cur.consecutiveFailures = 0
@@ -412,11 +452,7 @@ func (m *RFBKeepaliveManager) EnsureUsers(ctx context.Context, users []string) m
 		cur.nextAttemptAt = time.Time{}
 		cur.lastError = ""
 		cur.lastErrorAt = time.Time{}
-		statuses[user] = HeadlessKeepaliveStatus{
-			Active:      true,
-			State:       HeadlessStateActive,
-			ConnectedAt: doneNow.UTC().Format(time.RFC3339),
-		}
+		statuses[user] = cur.activeStatus()
 		m.mu.Unlock()
 		if unlockedNow {
 			m.logf("headless RFB connected and unlocked offscreen Aqua session for %s", user)
@@ -434,6 +470,7 @@ func (m *RFBKeepaliveManager) EnsureUsers(ctx context.Context, users []string) m
 func (m *RFBKeepaliveManager) CloseAll() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.generation++
 	for u, entry := range m.entries {
 		if entry.session != nil {
 			_ = entry.session.Close()

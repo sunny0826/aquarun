@@ -235,25 +235,43 @@ func ResolveTargetUID(user string, lookup func(string) (int, error), currentUID 
 	return uid, nil
 }
 
-func ParseConsoleSession(ioregXML []byte, uid int, user, caller string) error {
-	root, err := parsePlistXML(ioregXML)
+func readIoregConsoleXML() ([]byte, error) {
+	out, err := exec.Command("ioreg", "-n", "Root", "-d1", "-a").Output()
 	if err != nil {
-		return fmt.Errorf("parse ioreg plist: %w", err)
+		return nil, fmt.Errorf("query ioreg console users: %w", err)
+	}
+	return out, nil
+}
+
+func parseIoregConsoleUsers(raw []byte) ([]map[string]any, error) {
+	root, err := parsePlistXML(raw)
+	if err != nil {
+		return nil, fmt.Errorf("parse ioreg plist: %w", err)
 	}
 	if arr, ok := root.([]any); ok && len(arr) == 1 {
 		root = arr[0]
 	}
 	dict, ok := root.(map[string]any)
 	if !ok {
-		return errors.New("cannot determine active macOS desktop sessions from ioreg")
+		return nil, errors.New("cannot determine active macOS desktop sessions from ioreg")
 	}
-	users, _ := dict["IOConsoleUsers"].([]any)
-	var matched map[string]any
-	for _, entry := range users {
-		s, ok := entry.(map[string]any)
-		if !ok {
-			continue
+	rawUsers, _ := dict["IOConsoleUsers"].([]any)
+	users := make([]map[string]any, 0, len(rawUsers))
+	for _, entry := range rawUsers {
+		if s, ok := entry.(map[string]any); ok {
+			users = append(users, s)
 		}
+	}
+	return users, nil
+}
+
+func ParseConsoleSession(ioregXML []byte, uid int, user, caller string) error {
+	users, err := parseIoregConsoleUsers(ioregXML)
+	if err != nil {
+		return err
+	}
+	var matched map[string]any
+	for _, s := range users {
 		if sid, ok := s["kCGSSessionUserIDKey"].(int64); ok && int(sid) == uid {
 			matched = s
 			break
@@ -280,9 +298,9 @@ func CheckOffscreenSession(user, sshKey string) (int, []string, error) {
 	if err != nil {
 		return 0, nil, err
 	}
-	raw, err := exec.Command("ioreg", "-n", "Root", "-d1", "-a").Output()
+	raw, err := readIoregConsoleXML()
 	if err != nil {
-		return 0, nil, fmt.Errorf("query ioreg console users: %w", err)
+		return 0, nil, err
 	}
 	var warnings []string
 	if err := ParseConsoleSession(raw, uid, user, CurrentUsername()); err != nil {

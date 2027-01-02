@@ -37,9 +37,14 @@ func TestRFBScreenshotDecodersRawCopyZlibZRLE(t *testing.T) {
 		t.Fatalf("raw (0,0) mismatch: %+v", got)
 	}
 
-	rfbDecodeCopyRect(fb, 2, 0, 2, 2, 0, 0)
+	if err := rfbDecodeCopyRect(fb, 2, 0, 2, 2, 0, 0); err != nil {
+		t.Fatalf("copyrect: %v", err)
+	}
 	if got := fb.RGBAAt(3, 1); got != (color.RGBA{R: 120, G: 110, B: 100, A: 255}) {
 		t.Fatalf("copyrect (3,1) mismatch: %+v", got)
+	}
+	if err := rfbDecodeCopyRect(fb, 0, 0, 65535, 65535, 0, 0); err == nil {
+		t.Fatal("oversized CopyRect must be rejected")
 	}
 
 	var zBuf bytes.Buffer
@@ -337,13 +342,24 @@ func TestRunScreenshotCLIContracts(t *testing.T) {
 	}
 
 	screenshotGOOS = func() string { return "darwin" }
+	selfKeychainTouched := false
+	screenshotHasKeychainFn = func(string) bool {
+		selfKeychainTouched = true
+		return false
+	}
+	if selfUser := strings.TrimSpace(CurrentUsername()); selfUser != "" {
+		rc, out, _ = captureStdoutStderr(t, func() int { return RunScreenshot([]string{"--user", selfUser, "--json"}) })
+		if rc != 2 || selfKeychainTouched {
+			t.Fatalf("expected primary user %q rejected with exit 2 before keychain lookup, got rc=%d touched=%t out=%q", selfUser, rc, selfKeychainTouched, out)
+		}
+	}
 	screenshotHasKeychainFn = func(string) bool { return false }
-	rc, out, _ = captureStdoutStderr(t, func() int { return RunScreenshot([]string{"--user", "e2e", "--display", "bad", "--json"}) })
+	rc, out, _ = captureStdoutStderr(t, func() int { return RunScreenshot([]string{"--user", "offscreen_shot", "--display", "bad", "--json"}) })
 	if rc != 2 || !strings.Contains(out, "invalid display selector") {
 		t.Fatalf("expected exit 2 on invalid display selector, got rc=%d out=%q", rc, out)
 	}
 
-	rc, out, _ = captureStdoutStderr(t, func() int { return RunScreenshot([]string{"--user", "e2e", "--json"}) })
+	rc, out, _ = captureStdoutStderr(t, func() int { return RunScreenshot([]string{"--user", "offscreen_shot", "--json"}) })
 	if rc != 2 || !strings.Contains(out, "aquarun connect --save-keychain") {
 		t.Fatalf("expected exit 2 with save-keychain guidance, got rc=%d out=%q", rc, out)
 	}
@@ -372,7 +388,9 @@ func TestRunScreenshotCLIContracts(t *testing.T) {
 	if err := os.WriteFile(outFile, []byte("old-private"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	rc, out, _ = captureStdoutStderr(t, func() int { return RunScreenshot([]string{"--user", "e2e", "--display", "main", "--json", outFile}) })
+	rc, out, _ = captureStdoutStderr(t, func() int {
+		return RunScreenshot([]string{"--user", "offscreen_shot", "--display", "main", "--json", outFile})
+	})
 	if rc != 0 {
 		t.Fatalf("expected exit 0, got rc=%d out=%q", rc, out)
 	}
@@ -482,6 +500,47 @@ func TestCaptureHeadlessRFBScreenshotLateLayoutAndPartialFrame(t *testing.T) {
 	})
 }
 
+func TestDialHeadlessRFBReadOnlyTransportIsolation(t *testing.T) {
+	srv := startMockAppleRFBServer(t, "e2e", "Pass!99", true, true)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	transport, err := dialHeadlessRFBReadOnly(ctx, RFBScreenshotOptions{
+		Addr:     srv.addr(),
+		User:     "e2e",
+		Password: "Pass!99",
+	})
+	if err != nil {
+		t.Fatalf("dialHeadlessRFBReadOnly: %v", err)
+	}
+	w, h := transport.framebufferSize()
+	if w != 1920 || h != 1080 {
+		t.Fatalf("unexpected framebufferSize: %dx%d", w, h)
+	}
+	if !transport.encrypted {
+		t.Fatal("read-only transport must enable encrypted record layer")
+	}
+	var zeroKey [16]byte
+	if transport.wrapKey != zeroKey {
+		t.Fatal("read-only transport must zero wrapKey after rekey")
+	}
+	if err := transport.DisarmUpdates(); err != nil {
+		t.Fatalf("DisarmUpdates failed: %v", err)
+	}
+	if err := transport.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+	if err := transport.Close(); err != nil {
+		t.Fatalf("second Close must be idempotent: %v", err)
+	}
+	if err := transport.DisarmUpdates(); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("expected net.ErrClosed after Close, got %v", err)
+	}
+	if srv.gotClick.Load() || srv.gotReturn.Load() || srv.gotClearField.Load() {
+		t.Fatal("read-only transport must never inject input events")
+	}
+}
+
 func TestContractXcodeDoctorPruneAndRFBScreenshot(t *testing.T) {
 	TestEvaluateXcodeFirstLaunchCheck(t)
 	TestApplyPrivilegedXcodeFirstLaunch(t)
@@ -489,6 +548,7 @@ func TestContractXcodeDoctorPruneAndRFBScreenshot(t *testing.T) {
 	TestDefaultCheckXcodeFirstLaunchIgnoresCallerPATH(t)
 	TestPruneStaleRemoteBinariesShellSafety(t)
 	TestPruneStaleRemoteBinariesFailClosedOnUnreadablePlist(t)
+	TestDialHeadlessRFBReadOnlyTransportIsolation(t)
 	TestCaptureHeadlessRFBScreenshotEndToEndEncrypted(t)
 	TestCaptureHeadlessRFBScreenshotLateLayoutAndPartialFrame(t)
 	TestRunScreenshotCLIContracts(t)

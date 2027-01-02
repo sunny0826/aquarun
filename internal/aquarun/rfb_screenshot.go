@@ -47,25 +47,6 @@ type RFBScreenshotResult struct {
 	DisplayCount int
 }
 
-func rfbBuildScreenshotEncodings() []byte {
-	encs := []uint32{
-		rfbEncodingDisplayInfo,
-		rfbEncodingAppleCaps,
-		rfbEncodingZlib,
-		rfbEncodingZRLE,
-		rfbEncodingRaw,
-		rfbEncodingCopyRect,
-		rfbEncodingLastRect,
-	}
-	b := make([]byte, 4+4*len(encs))
-	b[0] = 0x02
-	binary.BigEndian.PutUint16(b[2:4], uint16(len(encs)))
-	for i, e := range encs {
-		binary.BigEndian.PutUint32(b[4+4*i:8+4*i], e)
-	}
-	return b
-}
-
 func rfbBuildFramebufferUpdateRequest(incremental bool, x, y, w, h uint16) []byte {
 	b := make([]byte, 10)
 	b[0] = 0x03
@@ -208,6 +189,257 @@ func isNetTimeoutErr(err error) bool {
 	return errors.As(err, &ne) && ne.Timeout()
 }
 
+type rfbScreenshotState struct {
+	transport            *rfbTransport
+	stream               io.Reader
+	display              string
+	fb                   *image.RGBA
+	fbW                  int
+	fbH                  int
+	layout               *rfbDisplayLayout
+	fullPaintedAt        time.Time
+	requestedAfterLayout bool
+	zlibDec              rfbPersistentZlib
+	zrleDec              rfbPersistentZlib
+}
+
+func (s *rfbScreenshotState) close() {
+	s.zlibDec.Close()
+	s.zrleDec.Close()
+}
+
+func (s *rfbScreenshotState) resetFramebuffer(w, h int) {
+	s.fbW, s.fbH = w, h
+	s.fb = image.NewRGBA(image.Rect(0, 0, w, h))
+	s.layout = nil
+	s.fullPaintedAt = time.Time{}
+	s.requestedAfterLayout = false
+}
+
+func (s *rfbScreenshotState) applyReadDeadline(hasCtxDeadline bool, ctxDeadline time.Time) {
+	if s.layout == nil && !s.fullPaintedAt.IsZero() {
+		graceAt := s.fullPaintedAt.Add(rfbScreenshotLayoutGraceWait)
+		if !hasCtxDeadline || graceAt.Before(ctxDeadline) {
+			_ = s.transport.setDeadline(graceAt)
+		} else {
+			_ = s.transport.setDeadline(ctxDeadline)
+		}
+		return
+	}
+	if hasCtxDeadline {
+		_ = s.transport.setDeadline(ctxDeadline)
+		return
+	}
+	_ = s.transport.setDeadline(time.Time{})
+}
+
+func (s *rfbScreenshotState) readCompressedRect(dec *rfbPersistentZlib, label string) (io.Reader, error) {
+	compLen, err := rfbReadU32(s.stream)
+	if err != nil {
+		return nil, err
+	}
+	if compLen > rfbMaxCompressedRectBytes {
+		return nil, fmt.Errorf("RFB %s rect too large: %d bytes", label, compLen)
+	}
+	comp := make([]byte, compLen)
+	if _, err := io.ReadFull(s.stream, comp); err != nil {
+		return nil, err
+	}
+	return dec.feed(comp)
+}
+
+func (s *rfbScreenshotState) decodeRect(rx, ry, rw, rh int, enc uint32) (stopRects, resized, gotLayout bool, err error) {
+	switch enc {
+	case rfbEncodingLastRect:
+		return true, false, false, nil
+	case rfbEncodingDesktopSize:
+		if rw <= 0 || rh <= 0 || rw > rfbMaxFramebufferDim || rh > rfbMaxFramebufferDim {
+			return false, false, false, fmt.Errorf("invalid RFB desktop resize %dx%d", rw, rh)
+		}
+		if rw != s.fbW || rh != s.fbH {
+			s.resetFramebuffer(rw, rh)
+			return false, true, false, nil
+		}
+		return false, false, false, nil
+	case rfbEncodingExtendedDesktopSize:
+		var extHdr [4]byte
+		if _, err := io.ReadFull(s.stream, extHdr[:]); err != nil {
+			return false, false, false, err
+		}
+		if numScreens := int(extHdr[0]); numScreens > 0 {
+			skip := make([]byte, numScreens*16)
+			if _, err := io.ReadFull(s.stream, skip); err != nil {
+				return false, false, false, err
+			}
+		}
+		if rw > 0 && rh > 0 && rw <= rfbMaxFramebufferDim && rh <= rfbMaxFramebufferDim && (rw != s.fbW || rh != s.fbH) {
+			s.resetFramebuffer(rw, rh)
+			return false, true, false, nil
+		}
+		return false, false, false, nil
+	case rfbEncodingDisplayInfo:
+		dataLen, err := rfbReadU16(s.stream)
+		if err != nil {
+			return false, false, false, err
+		}
+		payload := make([]byte, dataLen)
+		if _, err := io.ReadFull(s.stream, payload); err != nil {
+			return false, false, false, err
+		}
+		if parsed, ok := parseRFBDisplayInfoPayload(payload, uint16(s.fbW), uint16(s.fbH)); ok {
+			copyLayout := parsed
+			s.layout = &copyLayout
+			s.fullPaintedAt = time.Time{}
+			return false, false, true, nil
+		}
+		return false, false, false, nil
+	case rfbEncodingRaw:
+		if err := rfbDecodeRawRect(s.fb, rx, ry, rw, rh, s.stream); err != nil {
+			return false, false, false, fmt.Errorf("decode raw RFB rect: %w", err)
+		}
+		return false, false, false, nil
+	case rfbEncodingCopyRect:
+		srcX, err := rfbReadU16(s.stream)
+		if err != nil {
+			return false, false, false, err
+		}
+		srcY, err := rfbReadU16(s.stream)
+		if err != nil {
+			return false, false, false, err
+		}
+		if err := rfbDecodeCopyRect(s.fb, rx, ry, rw, rh, int(srcX), int(srcY)); err != nil {
+			return false, false, false, err
+		}
+		return false, false, false, nil
+	case rfbEncodingZlib:
+		zr, err := s.readCompressedRect(&s.zlibDec, "zlib")
+		if err != nil {
+			return false, false, false, err
+		}
+		if err := rfbDecodeRawRect(s.fb, rx, ry, rw, rh, zr); err != nil {
+			return false, false, false, fmt.Errorf("decode zlib RFB rect: %w", err)
+		}
+		return false, false, false, nil
+	case rfbEncodingZRLE:
+		zr, err := s.readCompressedRect(&s.zrleDec, "ZRLE")
+		if err != nil {
+			return false, false, false, err
+		}
+		if err := rfbDecodeZRLERect(s.fb, rx, ry, rw, rh, zr); err != nil {
+			return false, false, false, fmt.Errorf("decode ZRLE RFB rect: %w", err)
+		}
+		return false, false, false, nil
+	default:
+		return false, false, false, fmt.Errorf("unsupported RFB rectangle encoding 0x%x", enc)
+	}
+}
+
+func (s *rfbScreenshotState) handleFramebufferUpdate() (*RFBScreenshotResult, error) {
+	if _, err := rfbReadByte(s.stream); err != nil {
+		return nil, err
+	}
+	nRects, err := rfbReadU16(s.stream)
+	if err != nil {
+		return nil, err
+	}
+	resized := false
+	gotLayoutNow := false
+	for i := 0; i < int(nRects); i++ {
+		var hdr [12]byte
+		if _, err := io.ReadFull(s.stream, hdr[:]); err != nil {
+			return nil, err
+		}
+		rx := int(binary.BigEndian.Uint16(hdr[0:2]))
+		ry := int(binary.BigEndian.Uint16(hdr[2:4]))
+		rw := int(binary.BigEndian.Uint16(hdr[4:6]))
+		rh := int(binary.BigEndian.Uint16(hdr[6:8]))
+		enc := binary.BigEndian.Uint32(hdr[8:12])
+		stopRects, rectResized, rectLayout, err := s.decodeRect(rx, ry, rw, rh, enc)
+		if err != nil {
+			return nil, err
+		}
+		if rectResized {
+			resized = true
+		}
+		if rectLayout {
+			gotLayoutNow = true
+		}
+		if stopRects {
+			break
+		}
+	}
+	if resized {
+		if err := s.transport.sendMessage(rfbBuildFramebufferUpdateRequest(false, 0, 0, uint16(s.fbW), uint16(s.fbH))); err != nil {
+			return nil, err
+		}
+		return nil, nil
+	}
+	if s.layout != nil {
+		cropRect, requiredRects, displayLabel, displayCount, err := selectRFBDisplayTarget(s.fbW, s.fbH, s.layout, s.display)
+		if err != nil {
+			return nil, err
+		}
+		if rfbAllRectsPainted(s.fb, requiredRects) {
+			_ = s.transport.DisarmUpdates()
+			res, err := rfbEncodeScreenshot(s.fb, cropRect, displayLabel, displayCount)
+			if err != nil {
+				return nil, err
+			}
+			return &res, nil
+		}
+		if gotLayoutNow && !s.requestedAfterLayout {
+			s.requestedAfterLayout = true
+			for _, r := range requiredRects {
+				if !rfbRectFullyPainted(s.fb, r) {
+					if err := s.transport.sendMessage(rfbBuildFramebufferUpdateRequest(false, uint16(r.Min.X), uint16(r.Min.Y), uint16(r.Dx()), uint16(r.Dy()))); err != nil {
+						return nil, err
+					}
+				}
+			}
+		}
+		return nil, nil
+	}
+	if s.fullPaintedAt.IsZero() && rfbRectFullyPainted(s.fb, image.Rect(0, 0, s.fbW, s.fbH)) {
+		s.fullPaintedAt = time.Now()
+	}
+	return nil, nil
+}
+
+func (s *rfbScreenshotState) skipServerMessage(msgType byte) error {
+	switch msgType {
+	case 0x01:
+		var hdr [5]byte
+		if _, err := io.ReadFull(s.stream, hdr[:]); err != nil {
+			return err
+		}
+		if nColors := int(binary.BigEndian.Uint16(hdr[3:5])); nColors > 0 {
+			if _, err := io.CopyN(io.Discard, s.stream, int64(nColors)*6); err != nil {
+				return err
+			}
+		}
+		return nil
+	case 0x02:
+		return nil
+	case 0x03:
+		var hdr [7]byte
+		if _, err := io.ReadFull(s.stream, hdr[:]); err != nil {
+			return err
+		}
+		if cutLen := int64(binary.BigEndian.Uint32(hdr[3:7])); cutLen > 0 {
+			if _, err := io.CopyN(io.Discard, s.stream, cutLen); err != nil {
+				return err
+			}
+		}
+		return nil
+	case 0x0c:
+		var hdr [7]byte
+		_, err := io.ReadFull(s.stream, hdr[:])
+		return err
+	default:
+		return fmt.Errorf("unexpected RFB server message 0x%02x", msgType)
+	}
+}
+
 func CaptureHeadlessRFBScreenshot(ctx context.Context, opts RFBScreenshotOptions) (RFBScreenshotResult, error) {
 	if err := validateRFBDisplaySelector(opts.Display); err != nil {
 		return RFBScreenshotResult{}, err
@@ -217,80 +449,67 @@ func CaptureHeadlessRFBScreenshot(ctx context.Context, opts RFBScreenshotOptions
 		ctx, cancel = context.WithTimeout(context.Background(), defaultRFBScreenshotTimeout)
 		defer cancel()
 	}
-	client, err := dialHeadlessRFBBase(ctx, RFBClientOptions{
-		Addr:        opts.Addr,
-		User:        opts.User,
-		Password:    opts.Password,
-		DialTimeout: opts.DialTimeout,
-	})
+	transport, err := dialHeadlessRFBReadOnly(ctx, opts)
 	if err != nil {
 		return RFBScreenshotResult{}, err
 	}
-	defer client.Close()
+	defer transport.Close()
 
 	ctxDeadline, hasCtxDeadline := ctx.Deadline()
 	if hasCtxDeadline {
-		_ = client.conn.SetDeadline(ctxDeadline)
+		_ = transport.setDeadline(ctxDeadline)
 	}
 	stopCancel := context.AfterFunc(ctx, func() {
-		_ = client.conn.SetDeadline(time.Now())
+		_ = transport.setDeadline(time.Now())
 	})
 	defer stopCancel()
 
-	if err := client.sendMessage(rfbBuildSetPixelFormat()); err != nil {
+	if err := transport.sendMessage(rfbBuildSetPixelFormat()); err != nil {
 		return RFBScreenshotResult{}, err
 	}
-	if err := client.sendMessage(rfbBuildScreenshotEncodings()); err != nil {
+	if err := transport.sendMessage(rfbBuildSetEncodings(
+		rfbEncodingDisplayInfo,
+		rfbEncodingAppleCaps,
+		rfbEncodingZlib,
+		rfbEncodingZRLE,
+		rfbEncodingRaw,
+		rfbEncodingCopyRect,
+		rfbEncodingLastRect,
+	)); err != nil {
 		return RFBScreenshotResult{}, err
 	}
 
-	fbW := int(client.width)
-	fbH := int(client.height)
+	fbW, fbH := transport.framebufferSize()
 	if fbW <= 0 || fbH <= 0 || fbW > rfbMaxFramebufferDim || fbH > rfbMaxFramebufferDim {
 		return RFBScreenshotResult{}, fmt.Errorf("invalid RFB framebuffer size %dx%d", fbW, fbH)
 	}
-	fb := image.NewRGBA(image.Rect(0, 0, fbW, fbH))
+	state := &rfbScreenshotState{
+		transport: transport,
+		stream:    transport.encryptedStreamReader(),
+		display:   opts.Display,
+	}
+	defer state.close()
+	state.resetFramebuffer(fbW, fbH)
 
-	if err := client.sendMessage(rfbBuildAutoFramebufferUpdate(rfbArmIntervalUS, 0, 0, uint16(fbW), uint16(fbH))); err != nil {
+	if err := transport.sendMessage(rfbBuildAutoFramebufferUpdate(rfbArmIntervalUS, 0, 0, uint16(fbW), uint16(fbH))); err != nil {
 		return RFBScreenshotResult{}, err
 	}
-	if err := client.sendMessage(rfbBuildFramebufferUpdateRequest(false, 0, 0, uint16(fbW), uint16(fbH))); err != nil {
+	if err := transport.sendMessage(rfbBuildFramebufferUpdateRequest(false, 0, 0, uint16(fbW), uint16(fbH))); err != nil {
 		return RFBScreenshotResult{}, err
 	}
-
-	stream := &rfbEncryptedStreamReader{r: client.conn, decMode: client.decMode}
-	var zlibDec rfbPersistentZlib
-	defer zlibDec.Close()
-	var zrleDec rfbPersistentZlib
-	defer zrleDec.Close()
-	var layout *rfbDisplayLayout
-	fullPaintedAt := time.Time{}
-	requestedAfterLayout := false
 
 	for {
-		if layout == nil && !fullPaintedAt.IsZero() {
-			graceAt := fullPaintedAt.Add(rfbScreenshotLayoutGraceWait)
-			if !hasCtxDeadline || graceAt.Before(ctxDeadline) {
-				_ = client.conn.SetDeadline(graceAt)
-			} else {
-				_ = client.conn.SetDeadline(ctxDeadline)
-			}
-		} else if hasCtxDeadline {
-			_ = client.conn.SetDeadline(ctxDeadline)
-		} else {
-			_ = client.conn.SetDeadline(time.Time{})
-		}
-
-		msgType, err := rfbReadByte(stream)
+		state.applyReadDeadline(hasCtxDeadline, ctxDeadline)
+		msgType, err := rfbReadByte(state.stream)
 		if err != nil {
-			if layout == nil && !fullPaintedAt.IsZero() && ctx.Err() == nil && isNetTimeoutErr(err) {
-				cropRect, requiredRects, displayLabel, displayCount, selErr := selectRFBDisplayTarget(fbW, fbH, nil, opts.Display)
+			if state.layout == nil && !state.fullPaintedAt.IsZero() && ctx.Err() == nil && isNetTimeoutErr(err) {
+				cropRect, requiredRects, displayLabel, displayCount, selErr := selectRFBDisplayTarget(state.fbW, state.fbH, nil, opts.Display)
 				if selErr != nil {
 					return RFBScreenshotResult{}, selErr
 				}
-				if rfbAllRectsPainted(fb, requiredRects) {
-					_ = client.DisarmUpdates()
-					return rfbEncodeScreenshot(fb, cropRect, displayLabel, displayCount)
+				if rfbAllRectsPainted(state.fb, requiredRects) {
+					_ = transport.DisarmUpdates()
+					return rfbEncodeScreenshot(state.fb, cropRect, displayLabel, displayCount)
 				}
 			}
 			if ctx.Err() != nil {
@@ -298,193 +517,18 @@ func CaptureHeadlessRFBScreenshot(ctx context.Context, opts RFBScreenshotOptions
 			}
 			return RFBScreenshotResult{}, fmt.Errorf("read RFB server message: %w", err)
 		}
-		switch msgType {
-		case 0x00:
-			if _, err := rfbReadByte(stream); err != nil {
-				return RFBScreenshotResult{}, err
-			}
-			nRects, err := rfbReadU16(stream)
+		if msgType == 0x00 {
+			res, err := state.handleFramebufferUpdate()
 			if err != nil {
 				return RFBScreenshotResult{}, err
 			}
-			resized := false
-			gotLayoutNow := false
-			for i := 0; i < int(nRects); i++ {
-				var hdr [12]byte
-				if _, err := io.ReadFull(stream, hdr[:]); err != nil {
-					return RFBScreenshotResult{}, err
-				}
-				rx := int(binary.BigEndian.Uint16(hdr[0:2]))
-				ry := int(binary.BigEndian.Uint16(hdr[2:4]))
-				rw := int(binary.BigEndian.Uint16(hdr[4:6]))
-				rh := int(binary.BigEndian.Uint16(hdr[6:8]))
-				enc := binary.BigEndian.Uint32(hdr[8:12])
-				switch enc {
-				case rfbEncodingLastRect:
-					i = int(nRects)
-				case rfbEncodingDesktopSize:
-					if rw <= 0 || rh <= 0 || rw > rfbMaxFramebufferDim || rh > rfbMaxFramebufferDim {
-						return RFBScreenshotResult{}, fmt.Errorf("invalid RFB desktop resize %dx%d", rw, rh)
-					}
-					if rw != fbW || rh != fbH {
-						fbW, fbH = rw, rh
-						fb = image.NewRGBA(image.Rect(0, 0, fbW, fbH))
-						layout = nil
-						fullPaintedAt = time.Time{}
-						requestedAfterLayout = false
-						resized = true
-					}
-				case rfbEncodingExtendedDesktopSize:
-					var extHdr [4]byte
-					if _, err := io.ReadFull(stream, extHdr[:]); err != nil {
-						return RFBScreenshotResult{}, err
-					}
-					numScreens := int(extHdr[0])
-					if numScreens > 0 {
-						skip := make([]byte, numScreens*16)
-						if _, err := io.ReadFull(stream, skip); err != nil {
-							return RFBScreenshotResult{}, err
-						}
-					}
-					if rw > 0 && rh > 0 && rw <= rfbMaxFramebufferDim && rh <= rfbMaxFramebufferDim && (rw != fbW || rh != fbH) {
-						fbW, fbH = rw, rh
-						fb = image.NewRGBA(image.Rect(0, 0, fbW, fbH))
-						layout = nil
-						fullPaintedAt = time.Time{}
-						requestedAfterLayout = false
-						resized = true
-					}
-				case rfbEncodingDisplayInfo:
-					dataLen, err := rfbReadU16(stream)
-					if err != nil {
-						return RFBScreenshotResult{}, err
-					}
-					payload := make([]byte, dataLen)
-					if _, err := io.ReadFull(stream, payload); err != nil {
-						return RFBScreenshotResult{}, err
-					}
-					if parsed, ok := parseRFBDisplayInfoPayload(payload, uint16(fbW), uint16(fbH)); ok {
-						copyLayout := parsed
-						layout = &copyLayout
-						gotLayoutNow = true
-						fullPaintedAt = time.Time{}
-					}
-				case rfbEncodingRaw:
-					if err := rfbDecodeRawRect(fb, rx, ry, rw, rh, stream); err != nil {
-						return RFBScreenshotResult{}, fmt.Errorf("decode raw RFB rect: %w", err)
-					}
-				case rfbEncodingCopyRect:
-					srcX, err := rfbReadU16(stream)
-					if err != nil {
-						return RFBScreenshotResult{}, err
-					}
-					srcY, err := rfbReadU16(stream)
-					if err != nil {
-						return RFBScreenshotResult{}, err
-					}
-					rfbDecodeCopyRect(fb, rx, ry, rw, rh, int(srcX), int(srcY))
-				case rfbEncodingZlib:
-					compLen, err := rfbReadU32(stream)
-					if err != nil {
-						return RFBScreenshotResult{}, err
-					}
-					if compLen > rfbMaxCompressedRectBytes {
-						return RFBScreenshotResult{}, fmt.Errorf("RFB zlib rect too large: %d bytes", compLen)
-					}
-					comp := make([]byte, compLen)
-					if _, err := io.ReadFull(stream, comp); err != nil {
-						return RFBScreenshotResult{}, err
-					}
-					zr, err := zlibDec.feed(comp)
-					if err != nil {
-						return RFBScreenshotResult{}, err
-					}
-					if err := rfbDecodeRawRect(fb, rx, ry, rw, rh, zr); err != nil {
-						return RFBScreenshotResult{}, fmt.Errorf("decode zlib RFB rect: %w", err)
-					}
-				case rfbEncodingZRLE:
-					compLen, err := rfbReadU32(stream)
-					if err != nil {
-						return RFBScreenshotResult{}, err
-					}
-					if compLen > rfbMaxCompressedRectBytes {
-						return RFBScreenshotResult{}, fmt.Errorf("RFB ZRLE rect too large: %d bytes", compLen)
-					}
-					comp := make([]byte, compLen)
-					if _, err := io.ReadFull(stream, comp); err != nil {
-						return RFBScreenshotResult{}, err
-					}
-					zr, err := zrleDec.feed(comp)
-					if err != nil {
-						return RFBScreenshotResult{}, err
-					}
-					if err := rfbDecodeZRLERect(fb, rx, ry, rw, rh, zr); err != nil {
-						return RFBScreenshotResult{}, fmt.Errorf("decode ZRLE RFB rect: %w", err)
-					}
-				default:
-					return RFBScreenshotResult{}, fmt.Errorf("unsupported RFB rectangle encoding 0x%x", enc)
-				}
+			if res != nil {
+				return *res, nil
 			}
-			if resized {
-				if err := client.sendMessage(rfbBuildFramebufferUpdateRequest(false, 0, 0, uint16(fbW), uint16(fbH))); err != nil {
-					return RFBScreenshotResult{}, err
-				}
-				continue
-			}
-			if layout != nil {
-				cropRect, requiredRects, displayLabel, displayCount, err := selectRFBDisplayTarget(fbW, fbH, layout, opts.Display)
-				if err != nil {
-					return RFBScreenshotResult{}, err
-				}
-				if rfbAllRectsPainted(fb, requiredRects) {
-					_ = client.DisarmUpdates()
-					return rfbEncodeScreenshot(fb, cropRect, displayLabel, displayCount)
-				}
-				if gotLayoutNow && !requestedAfterLayout {
-					requestedAfterLayout = true
-					for _, r := range requiredRects {
-						if !rfbRectFullyPainted(fb, r) {
-							if err := client.sendMessage(rfbBuildFramebufferUpdateRequest(false, uint16(r.Min.X), uint16(r.Min.Y), uint16(r.Dx()), uint16(r.Dy()))); err != nil {
-								return RFBScreenshotResult{}, err
-							}
-						}
-					}
-				}
-				continue
-			}
-			if fullPaintedAt.IsZero() && rfbRectFullyPainted(fb, image.Rect(0, 0, fbW, fbH)) {
-				fullPaintedAt = time.Now()
-			}
-		case 0x01:
-			var hdr [5]byte
-			if _, err := io.ReadFull(stream, hdr[:]); err != nil {
-				return RFBScreenshotResult{}, err
-			}
-			nColors := int(binary.BigEndian.Uint16(hdr[3:5]))
-			if nColors > 0 {
-				if _, err := io.CopyN(io.Discard, stream, int64(nColors)*6); err != nil {
-					return RFBScreenshotResult{}, err
-				}
-			}
-		case 0x02:
-		case 0x03:
-			var hdr [7]byte
-			if _, err := io.ReadFull(stream, hdr[:]); err != nil {
-				return RFBScreenshotResult{}, err
-			}
-			cutLen := int64(binary.BigEndian.Uint32(hdr[3:7]))
-			if cutLen > 0 {
-				if _, err := io.CopyN(io.Discard, stream, cutLen); err != nil {
-					return RFBScreenshotResult{}, err
-				}
-			}
-		case 0x0c:
-			var hdr [7]byte
-			if _, err := io.ReadFull(stream, hdr[:]); err != nil {
-				return RFBScreenshotResult{}, err
-			}
-		default:
-			return RFBScreenshotResult{}, fmt.Errorf("unexpected RFB server message 0x%02x", msgType)
+			continue
+		}
+		if err := state.skipServerMessage(msgType); err != nil {
+			return RFBScreenshotResult{}, err
 		}
 	}
 }

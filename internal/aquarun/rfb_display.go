@@ -3,6 +3,7 @@ package aquarun
 import (
 	"crypto/cipher"
 	"encoding/binary"
+	"errors"
 	"image"
 	"io"
 )
@@ -146,27 +147,15 @@ func consumeEncryptedRFBServerFrames(r io.Reader, decMode cipher.BlockMode, onBo
 		return
 	}
 	for {
-		ctLen, err := rfbReadU16(r)
+		body, err := readEncryptedRFBRecord(r, decMode)
 		if err != nil {
-			return
-		}
-		if ctLen < rfbEncryptedFrameMinLen || ctLen%16 != 0 {
-			_, _ = io.Copy(io.Discard, r)
-			return
-		}
-		ct := make([]byte, ctLen)
-		if _, err := io.ReadFull(r, ct); err != nil {
-			return
-		}
-		plain := make([]byte, ctLen)
-		decMode.CryptBlocks(plain, ct)
-		bodyLen := int(binary.BigEndian.Uint16(plain[0:2]))
-		if bodyLen == 0 || 2+bodyLen+20 > len(plain) {
-			_, _ = io.Copy(io.Discard, r)
+			if errors.Is(err, errInvalidEncryptedRFBFrame) {
+				_, _ = io.Copy(io.Discard, r)
+			}
 			return
 		}
 		if onBody != nil {
-			onBody(plain[2 : 2+bodyLen])
+			onBody(body)
 		}
 	}
 }
