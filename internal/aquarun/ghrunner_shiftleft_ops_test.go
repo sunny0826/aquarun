@@ -239,6 +239,51 @@ func TestShiftLeftObservabilityAndHygiene(t *testing.T) {
 		}
 	})
 
+	t.Run("status_summary_ignores_stopped_or_stale_watchdog_snapshot", func(t *testing.T) {
+		home := t.TempDir()
+		if err := WriteWatchdogState(WatchdogStatePath(home), WatchdogState{
+			PID:                 0,
+			UpdatedAt:           time.Now().UTC().Format(time.RFC3339),
+			IntervalSec:         30,
+			AquaWatchdogEnabled: true,
+			Runners: map[string]WatchdogRunnerState{
+				WatchdogRunnerKey(RunnerModeOffscreen, "e2e", "demo"): {
+					ID:    "demo",
+					Mode:  RunnerModeOffscreen,
+					User:  "e2e",
+					State: RunnerStateRunningIdle,
+				},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		summary, ok := quickLocalRunnerStatus(home)
+		if ok || summary.RunningIdle != 0 {
+			t.Fatalf("stopped watchdog snapshot must be ignored: ok=%t summary=%+v", ok, summary)
+		}
+
+		if err := WriteWatchdogState(WatchdogStatePath(home), WatchdogState{
+			PID:                 os.Getpid(),
+			UpdatedAt:           time.Now().UTC().Add(-10 * time.Minute).Format(time.RFC3339),
+			IntervalSec:         30,
+			AquaWatchdogEnabled: true,
+			Runners: map[string]WatchdogRunnerState{
+				WatchdogRunnerKey(RunnerModeOffscreen, "e2e", "demo"): {
+					ID:    "demo",
+					Mode:  RunnerModeOffscreen,
+					User:  "e2e",
+					State: RunnerStateRunningIdle,
+				},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		summary2, ok2 := quickLocalRunnerStatus(home)
+		if ok2 || summary2.RunningIdle != 0 {
+			t.Fatalf("stale watchdog snapshot must be ignored: ok=%t summary=%+v", ok2, summary2)
+		}
+	})
+
 	t.Run("append_runner_event_does_not_leak_tmp_lock_files", func(t *testing.T) {
 		before, _ := filepath.Glob("/tmp/aquarun-events-*.lock")
 		beforeSet := map[string]bool{}
@@ -266,6 +311,9 @@ func TestShiftLeftObservabilityAndHygiene(t *testing.T) {
 			t.Fatal(err)
 		}
 		os.Stderr = w
+		defer func() {
+			os.Stderr = origStderr
+		}()
 
 		engine := &WatchdogEngine{
 			Interval:         30 * time.Second,

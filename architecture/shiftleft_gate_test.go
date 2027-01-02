@@ -227,7 +227,7 @@ func TestGovernanceRunnerHooksMustRouteThroughSafeSync(t *testing.T) {
 				}
 				switch fun := call.Fun.(type) {
 				case *ast.Ident:
-					if fun.Name == "EnsureRunnerHookScripts" || fun.Name == "resolveHookBinary" {
+					if fun.Name == "resolveHookBinary" {
 						pos := fset.Position(call.Pos())
 						violations = append(violations, filepath.ToSlash(filepath.Join("internal/aquarun", name))+":"+pos.String()+" func "+fn.Name.Name+" calls "+fun.Name+" directly; route through syncRunnerHookScripts in ghrunner_hooks.go")
 					}

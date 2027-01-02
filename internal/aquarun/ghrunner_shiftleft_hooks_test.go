@@ -654,8 +654,14 @@ func TestShiftLeftRunnerHookBinaryIntegrity(t *testing.T) {
 		dir := RunnerInstallDir(home, "rollback-demo")
 		startPath := RunnerStartHookScriptPath(dir)
 		completePath := RunnerCompleteHookScriptPath(dir)
-		if err := EnsureRunnerHookScripts(host, "/opt/old/aquarun", "rollback-demo", dir, RunnerSessionAqua, 30); err != nil {
-			t.Fatalf("seed old hooks: %v", err)
+		if err := host.MkdirAll(RunnerHooksDir(dir), 0o700); err != nil {
+			t.Fatalf("mkdir hooks dir: %v", err)
+		}
+		if err := host.WriteFile(startPath, RenderRunnerStartHookScript("/opt/old/aquarun", "rollback-demo", dir, RunnerSessionAqua, 30), 0o755); err != nil {
+			t.Fatalf("seed old start hook: %v", err)
+		}
+		if err := host.WriteFile(completePath, RenderRunnerCompleteHookScript("/opt/old/aquarun", "rollback-demo", dir), 0o755); err != nil {
+			t.Fatalf("seed old complete hook: %v", err)
 		}
 		oldStart := append([]byte(nil), host.files[startPath]...)
 		oldComplete := append([]byte(nil), host.files[completePath]...)
@@ -714,6 +720,47 @@ func TestShiftLeftRunnerHookBinaryIntegrity(t *testing.T) {
 		after := readArgs()
 		if after[0] != "/usr/local/bin/aquarun" || !reflect.DeepEqual(before[1:], after[1:]) {
 			t.Fatalf("watchdog repair altered target args:\nbefore=%v\nafter=%v", before, after)
+		}
+	})
+
+	t.Run("plist_complete_hook_inspected_independently_of_start_hook", func(t *testing.T) {
+		home := "/Users/xd"
+		host := newFakeHost(RunnerModeHost, "xd", 501, home)
+		dir := RunnerInstallDir(home, "plist-hooks")
+		startPath := RunnerStartHookScriptPath(dir)
+		customCompletePath := filepath.Join(RunnerHooksDir(dir), "custom-complete.sh")
+		rec := RunnerRecord{
+			ID:          "plist-hooks",
+			Dir:         dir,
+			Mode:        RunnerModeHost,
+			User:        "xd",
+			SessionType: RunnerSessionAqua,
+		}
+		_ = host.MkdirAll(RunnerHooksDir(dir), 0o700)
+		_ = host.WriteFile(startPath, RenderRunnerStartHookScript("/usr/local/bin/aquarun", "plist-hooks", dir, RunnerSessionAqua, 30), 0o755)
+		_ = host.WriteFile(RunnerCompleteHookScriptPath(dir), RenderRunnerCompleteHookScript("/usr/local/bin/aquarun", "plist-hooks", dir), 0o755)
+
+		plist := BuildRunnerLaunchAgentPlist(RunnerPlistSpec{
+			Label:       RunnerLabelForID("plist-hooks"),
+			RunnerDir:   dir,
+			HomeDir:     home,
+			SessionType: RunnerSessionAqua,
+			Env: map[string]string{
+				EnvHookJobStarted:   startPath,
+				EnvHookJobCompleted: customCompletePath,
+			},
+		})
+		_ = host.WriteFile(RunnerPlistPath(home, "plist-hooks"), plist, 0o644)
+
+		issues := InspectRunnerHookIssues(host, home, rec)
+		if len(issues) != 1 || issues[0].Script != "job-completed.sh" || !strings.Contains(issues[0].Reason, customCompletePath) {
+			t.Fatalf("expected missing plist complete hook %s to be reported when plist also defines start hook, got %+v", customCompletePath, issues)
+		}
+
+		_ = host.WriteFile(filepath.Join(dir, ".env"), []byte(EnvHookJobStarted+"="+startPath+"\n"), 0o600)
+		issues2 := InspectRunnerHookIssues(host, home, rec)
+		if len(issues2) != 1 || issues2[0].Script != "job-completed.sh" || !strings.Contains(issues2[0].Reason, customCompletePath) {
+			t.Fatalf("expected missing plist complete hook %s to be reported when .env only defines start hook, got %+v", customCompletePath, issues2)
 		}
 	})
 }

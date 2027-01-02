@@ -27,7 +27,6 @@ type HookCompleteOptions struct {
 	SelfPID       int
 	TargetUID     int
 	JobTag        string
-	GitHubRunID   string
 	Now           func() time.Time
 	Sleep         func(time.Duration)
 	ListProcsFn   func(uid int) ([]HookProcessInfo, error)
@@ -60,13 +59,6 @@ func isProtectedHookProcess(cmd string) bool {
 	}
 	if strings.Contains(trimmed, "aquarun") && strings.Contains(trimmed, "watchdog") {
 		return true
-	}
-	fields := strings.Fields(trimmed)
-	if len(fields) > 0 {
-		base := filepath.Base(fields[0])
-		if base == "sshd" || base == "launchd" || base == "loginwindow" || base == "WindowServer" {
-			return true
-		}
 	}
 	for _, marker := range protectedHookProcessMarkers {
 		if strings.Contains(trimmed, marker) {
@@ -149,7 +141,7 @@ func resolveRunnerHomeForHook(runnerDir string) string {
 	return inferUserHomeFromRunnerDir(runnerDir)
 }
 
-func SelectOrphanProcesses(procs []HookProcessInfo, selfPID, targetUID int, runnerID, runnerDir, jobTag, githubRunID string) []HookProcessInfo {
+func SelectOrphanProcesses(procs []HookProcessInfo, selfPID, targetUID int, runnerID, runnerDir, jobTag string) []HookProcessInfo {
 	protected := BuildProtectedPIDSet(procs, selfPID)
 	workDir := ""
 	isoDir := ""
@@ -325,10 +317,6 @@ func RunHookComplete(opts HookCompleteOptions) (RunnerReceipt, int) {
 			jobTag = strings.TrimSpace(string(raw))
 		}
 	}
-	githubRunID := strings.TrimSpace(opts.GitHubRunID)
-	if githubRunID == "" {
-		githubRunID = strings.TrimSpace(os.Getenv("GITHUB_RUN_ID"))
-	}
 	eventsPath := strings.TrimSpace(opts.EventsPath)
 	if eventsPath == "" {
 		eventsPath = DefaultRunnerEventsPath()
@@ -373,7 +361,7 @@ func RunHookComplete(opts HookCompleteOptions) (RunnerReceipt, int) {
 	if procs, err := listProcsFn(targetUID); err != nil {
 		rec.Warnings = append(rec.Warnings, fmt.Sprintf("list processes: %s", firstLine(err.Error())))
 	} else {
-		victims := SelectOrphanProcesses(procs, selfPID, targetUID, id, runnerDir, jobTag, githubRunID)
+		victims := SelectOrphanProcesses(procs, selfPID, targetUID, id, runnerDir, jobTag)
 		if len(victims) > 0 {
 			for _, v := range victims {
 				if err := signalFn(v.PID, syscall.SIGTERM); err != nil && !isNoSuchProcessErr(err) {

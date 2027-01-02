@@ -195,26 +195,23 @@ func stageBinaryToHost(host RunnerHost, srcPath, dstPath string) (bool, error) {
 	return true, nil
 }
 
-func resolveCandidateBinary(configuredBin string) (string, error) {
+func resolveCandidateBinary(configuredBin string) string {
 	exe := strings.TrimSpace(configuredBin)
 	if exe == "" {
 		var err error
 		exe, err = selfExecutableFn()
 		if err != nil {
-			return "aquarun", nil
+			return "aquarun"
 		}
 	}
 	if resolved, evalErr := filepath.EvalSymlinks(exe); evalErr == nil && resolved != "" {
 		exe = resolved
 	}
-	return exe, nil
+	return exe
 }
 
 func resolveWatchdogBinary(host RunnerHost, home, configuredBin string, dryRun bool) (string, bool, error) {
-	exe, err := resolveCandidateBinary(configuredBin)
-	if err != nil {
-		return "", false, err
-	}
+	exe := resolveCandidateBinary(configuredBin)
 	if isEphemeralWatchdogBinaryForHome(exe, home) {
 		if host == nil || strings.TrimSpace(home) == "" {
 			return "", false, fmt.Errorf("refusing to persist ephemeral watchdog binary %s", exe)
@@ -307,10 +304,7 @@ func RenderRunnerCompleteHookScript(binPath, runnerID, runnerDir string) []byte 
 }
 
 func resolveHookBinary(host RunnerHost, runnerDir, configuredBin string) (string, bool, error) {
-	exe, err := resolveCandidateBinary(configuredBin)
-	if err != nil {
-		return "", false, err
-	}
+	exe := resolveCandidateBinary(configuredBin)
 	if isEphemeralHookBinaryForRunner(exe, runnerDir) {
 		if host == nil {
 			return "", false, fmt.Errorf("refusing to persist ephemeral hook binary %s without target host", exe)
@@ -519,15 +513,17 @@ func resolveConfiguredHookPaths(host RunnerHost, home string, rec RunnerRecord) 
 	if host == nil {
 		return startPath, completePath, false
 	}
+	hasStart := false
+	hasComplete := false
 	if rawEnv, err := host.ReadFile(filepath.Join(rec.Dir, ".env")); err == nil {
 		dotEnv := ParseDotEnv(string(rawEnv))
 		if v := strings.TrimSpace(dotEnv[EnvHookJobStarted]); v != "" {
 			startPath = v
-			configured = true
+			hasStart = true
 		}
 		if v := strings.TrimSpace(dotEnv[EnvHookJobCompleted]); v != "" {
 			completePath = v
-			configured = true
+			hasComplete = true
 		}
 	}
 	if rawPlist, err := host.ReadFile(RunnerPlistPath(home, rec.ID)); err == nil {
@@ -535,21 +531,22 @@ func resolveConfiguredHookPaths(host RunnerHost, home string, rec RunnerRecord) 
 			if dict, ok := parsed.(map[string]any); ok {
 				if rawEnv, ok := dict["EnvironmentVariables"].(map[string]any); ok {
 					if v, ok := rawEnv[EnvHookJobStarted].(string); ok && strings.TrimSpace(v) != "" {
-						if !configured {
+						if !hasStart {
 							startPath = strings.TrimSpace(v)
 						}
-						configured = true
+						hasStart = true
 					}
 					if v, ok := rawEnv[EnvHookJobCompleted].(string); ok && strings.TrimSpace(v) != "" {
-						if !configured {
+						if !hasComplete {
 							completePath = strings.TrimSpace(v)
 						}
-						configured = true
+						hasComplete = true
 					}
 				}
 			}
 		}
 	}
+	configured = hasStart || hasComplete
 	if !configured {
 		sExists, _, _ := host.PathExists(startPath)
 		cExists, _, _ := host.PathExists(completePath)
@@ -667,20 +664,11 @@ func InspectWatchdogBinaryHealth(host RunnerHost, home string) []string {
 	if err != nil {
 		return nil
 	}
-	parsed, err := parsePlistXML(raw)
-	if err != nil {
-		return nil
-	}
-	dict, ok := parsed.(map[string]any)
+	parsed, ok := parseWatchdogPlist(raw, home)
 	if !ok {
 		return nil
 	}
-	args, ok := dict["ProgramArguments"].([]any)
-	if !ok || len(args) == 0 {
-		return nil
-	}
-	bin, _ := args[0].(string)
-	bin = strings.TrimSpace(bin)
+	bin := parsed.spec.BinaryPath
 	if bin == "" {
 		return []string{"watchdog plist has empty binary path"}
 	}
@@ -699,24 +687,6 @@ func InspectWatchdogBinaryHealth(host RunnerHost, home string) []string {
 	}
 	if ephemeral {
 		return []string{fmt.Sprintf("watchdog plist references ephemeral binary %s", bin)}
-	}
-	return nil
-}
-
-func EnsureRunnerHookScripts(host RunnerHost, binPath, runnerID, runnerDir, sessionType string, minFreeDiskGB int) error {
-	if strings.TrimSpace(runnerDir) == "" {
-		return fmt.Errorf("runner directory must not be empty")
-	}
-	if err := host.MkdirAll(RunnerHooksDir(runnerDir), 0o700); err != nil {
-		return fmt.Errorf("create runner hooks directory: %w", err)
-	}
-	startBytes := RenderRunnerStartHookScript(binPath, runnerID, runnerDir, sessionType, minFreeDiskGB)
-	if err := host.WriteFile(RunnerStartHookScriptPath(runnerDir), startBytes, 0o755); err != nil {
-		return fmt.Errorf("write start hook script: %w", err)
-	}
-	completeBytes := RenderRunnerCompleteHookScript(binPath, runnerID, runnerDir)
-	if err := host.WriteFile(RunnerCompleteHookScriptPath(runnerDir), completeBytes, 0o755); err != nil {
-		return fmt.Errorf("write complete hook script: %w", err)
 	}
 	return nil
 }

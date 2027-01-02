@@ -3,6 +3,7 @@ package aquarun
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -69,20 +70,46 @@ func resolveTriBoolFlag(enable, disable bool) *bool {
 	return nil
 }
 
+type watchdogPolicyFlags struct {
+	interval       *int
+	keepAwake      *bool
+	noKeepAwake    *bool
+	aquaWatchdog   *bool
+	noAquaWatchdog *bool
+	notifyCmd      *string
+}
+
+func addWatchdogPolicyFlags(fs *flag.FlagSet) *watchdogPolicyFlags {
+	return &watchdogPolicyFlags{
+		interval:       fs.Int("interval", DefaultWatchdogIntervalSec, "Probe interval in seconds"),
+		keepAwake:      fs.Bool("keep-awake", false, "Enable idle sleep prevention (caffeinate -i)"),
+		noKeepAwake:    fs.Bool("no-keep-awake", false, "Disable idle sleep prevention"),
+		aquaWatchdog:   fs.Bool("aqua-watchdog", false, "Enable Aqua screen-lock auto-drain/resume"),
+		noAquaWatchdog: fs.Bool("no-aqua-watchdog", false, "Disable Aqua screen-lock auto-drain/resume"),
+		notifyCmd:      fs.String("notify-cmd", "", "Optional shell command invoked once when an Aqua runner is paused"),
+	}
+}
+
+func (f *watchdogPolicyFlags) validate() error {
+	if *f.interval < 5 {
+		return fmt.Errorf("invalid --interval %d (expected >= 5 seconds)", *f.interval)
+	}
+	if *f.keepAwake && *f.noKeepAwake {
+		return errors.New("--keep-awake and --no-keep-awake cannot both be set")
+	}
+	if *f.aquaWatchdog && *f.noAquaWatchdog {
+		return errors.New("--aqua-watchdog and --no-aqua-watchdog cannot both be set")
+	}
+	return nil
+}
+
 func runRunnerWatchdogStart(argv []string) int {
 	cfgPath := preScanConfigFlag(argv)
 	fs := flag.NewFlagSet("aquarun runner watchdog start", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	common := addRunnerCommonFlags(fs, cfgPath)
-	var (
-		flagInterval       = fs.Int("interval", DefaultWatchdogIntervalSec, "Probe interval in seconds")
-		flagKeepAwake      = fs.Bool("keep-awake", false, "Enable idle sleep prevention (caffeinate -i)")
-		flagNoKeepAwake    = fs.Bool("no-keep-awake", false, "Disable idle sleep prevention")
-		flagAquaWatchdog   = fs.Bool("aqua-watchdog", false, "Enable Aqua screen-lock auto-drain/resume")
-		flagNoAquaWatchdog = fs.Bool("no-aqua-watchdog", false, "Disable Aqua screen-lock auto-drain/resume")
-		flagNotifyCmd      = fs.String("notify-cmd", "", "Optional shell command invoked once when an Aqua runner is paused")
-		flagDryRun         = fs.Bool("dry-run", false, "Preview planned actions without changing host state")
-	)
+	policy := addWatchdogPolicyFlags(fs)
+	flagDryRun := fs.Bool("dry-run", false, "Preview planned actions without changing host state")
 	positional, err := parseRunnerFlags(fs, argv)
 	if err != nil {
 		rc, ok := runnerParseError(fs, argv, err)
@@ -94,25 +121,32 @@ func runRunnerWatchdogStart(argv []string) int {
 		fmt.Fprintln(os.Stderr, "[aquarun] ERROR: unexpected positional arguments for watchdog start")
 		return 2
 	}
-	if *flagInterval < 5 {
-		fmt.Fprintf(os.Stderr, "[aquarun] ERROR: invalid --interval %d (expected >= 5 seconds)\n", *flagInterval)
+	if err := policy.validate(); err != nil {
+		fmt.Fprintf(os.Stderr, "[aquarun] ERROR: %v\n", err)
 		return 2
 	}
-	if *flagKeepAwake && *flagNoKeepAwake {
-		fmt.Fprintln(os.Stderr, "[aquarun] ERROR: --keep-awake and --no-keep-awake cannot both be set")
-		return 2
-	}
-	if *flagAquaWatchdog && *flagNoAquaWatchdog {
-		fmt.Fprintln(os.Stderr, "[aquarun] ERROR: --aqua-watchdog and --no-aqua-watchdog cannot both be set")
-		return 2
+	intervalExplicit := false
+	notifyExplicit := false
+	fs.Visit(func(fl *flag.Flag) {
+		switch fl.Name {
+		case "interval":
+			intervalExplicit = true
+		case "notify-cmd":
+			notifyExplicit = true
+		}
+	})
+	interval := 0
+	if intervalExplicit {
+		interval = *policy.interval
 	}
 	mgr, _ := common.manager()
 	rec, runErr := mgr.WatchdogStart(WatchdogOptions{
-		IntervalSec:  *flagInterval,
-		KeepAwake:    resolveTriBoolFlag(*flagKeepAwake, *flagNoKeepAwake),
-		AquaWatchdog: resolveTriBoolFlag(*flagAquaWatchdog, *flagNoAquaWatchdog),
-		NotifyCmd:    strings.TrimSpace(*flagNotifyCmd),
-		DryRun:       *flagDryRun,
+		IntervalSec:       interval,
+		KeepAwake:         resolveTriBoolFlag(*policy.keepAwake, *policy.noKeepAwake),
+		AquaWatchdog:      resolveTriBoolFlag(*policy.aquaWatchdog, *policy.noAquaWatchdog),
+		NotifyCmd:         strings.TrimSpace(*policy.notifyCmd),
+		NotifyCmdExplicit: notifyExplicit,
+		DryRun:            *flagDryRun,
 	})
 	return printRunnerReceipt(rec, *common.json, runErr, false)
 }
@@ -187,15 +221,8 @@ func runRunnerWatchdogRun(argv []string) int {
 	fs := flag.NewFlagSet("aquarun runner watchdog run", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	common := addRunnerCommonFlags(fs, cfgPath)
-	var (
-		flagInterval       = fs.Int("interval", DefaultWatchdogIntervalSec, "Probe interval in seconds")
-		flagKeepAwake      = fs.Bool("keep-awake", false, "Enable idle sleep prevention (caffeinate -i)")
-		flagNoKeepAwake    = fs.Bool("no-keep-awake", false, "Disable idle sleep prevention")
-		flagAquaWatchdog   = fs.Bool("aqua-watchdog", false, "Enable Aqua screen-lock auto-drain/resume")
-		flagNoAquaWatchdog = fs.Bool("no-aqua-watchdog", false, "Disable Aqua screen-lock auto-drain/resume")
-		flagNotifyCmd      = fs.String("notify-cmd", "", "Optional shell command invoked once when an Aqua runner is paused")
-		flagOnce           = fs.Bool("once", false, "Run a single reconciliation tick and exit")
-	)
+	policy := addWatchdogPolicyFlags(fs)
+	flagOnce := fs.Bool("once", false, "Run a single reconciliation tick and exit")
 	positional, err := parseRunnerFlags(fs, argv)
 	if err != nil {
 		rc, ok := runnerParseError(fs, argv, err)
@@ -207,21 +234,21 @@ func runRunnerWatchdogRun(argv []string) int {
 		fmt.Fprintln(os.Stderr, "[aquarun] ERROR: unexpected positional arguments for watchdog run")
 		return 2
 	}
-	if *flagInterval < 5 {
-		fmt.Fprintf(os.Stderr, "[aquarun] ERROR: invalid --interval %d (expected >= 5 seconds)\n", *flagInterval)
+	if err := policy.validate(); err != nil {
+		fmt.Fprintf(os.Stderr, "[aquarun] ERROR: %v\n", err)
 		return 2
 	}
 	mgr, _ := common.manager()
 	keepAwake, aquaWatchdog := mgr.resolveWatchdogBooleans(WatchdogOptions{
-		KeepAwake:    resolveTriBoolFlag(*flagKeepAwake, *flagNoKeepAwake),
-		AquaWatchdog: resolveTriBoolFlag(*flagAquaWatchdog, *flagNoAquaWatchdog),
+		KeepAwake:    resolveTriBoolFlag(*policy.keepAwake, *policy.noKeepAwake),
+		AquaWatchdog: resolveTriBoolFlag(*policy.aquaWatchdog, *policy.noAquaWatchdog),
 	})
 	engine := &WatchdogEngine{
 		Manager:          mgr,
-		Interval:         time.Duration(*flagInterval) * time.Second,
+		Interval:         time.Duration(*policy.interval) * time.Second,
 		KeepAwakeEnabled: keepAwake,
 		AquaWatchdog:     aquaWatchdog,
-		NotifyCmd:        strings.TrimSpace(*flagNotifyCmd),
+		NotifyCmd:        strings.TrimSpace(*policy.notifyCmd),
 	}
 	if !*flagOnce && aquaWatchdog {
 		engine.RFBKeepalive = NewRFBKeepaliveManager(engine.logf)

@@ -88,6 +88,12 @@ func (e *WatchdogEngine) LoadInitialState() {
 	if st, err := ReadWatchdogState(e.statePath()); err == nil {
 		e.state = st
 	}
+	e.state.PID = 0
+	e.state.BinaryVersion = ""
+	e.state.KeepAwakeActive = false
+	e.state.CaffeinatePID = 0
+	e.state.HeadlessUsers = nil
+	e.state.HeadlessKeepalive = nil
 	if e.state.Runners == nil {
 		e.state.Runners = map[string]WatchdogRunnerState{}
 	}
@@ -147,48 +153,258 @@ func (e *WatchdogEngine) sendNotification(v RunnerView, detail string) {
 	_ = osascriptRunFn(osascriptTimeout, script...)
 }
 
-func (e *WatchdogEngine) Step() error {
-	now := e.now().UTC()
-	nowStr := now.Format(time.RFC3339)
+func (e *WatchdogEngine) reloadManagerConfig() {
 	if e.Manager != nil && strings.TrimSpace(e.Manager.ConfigPath) != "" && fileExists(e.Manager.ConfigPath) {
 		e.Manager.Config = LoadConfig(e.Manager.ConfigPath)
 	}
+}
+
+func (e *WatchdogEngine) reconcileHeadlessKeepalive(headlessUsers []string) {
+	if e.RFBKeepalive == nil || !e.AquaWatchdog {
+		e.state.HeadlessKeepalive = nil
+		return
+	}
+	rfbCtx := e.runCtx
+	if rfbCtx == nil {
+		rfbCtx = context.Background()
+	}
+	clearedRetry := false
+	for u, hs := range e.state.HeadlessKeepalive {
+		if hs.State == HeadlessStateAuthErr && !e.RFBKeepalive.IsAuthBlocked(u) {
+			delete(e.state.HeadlessKeepalive, u)
+			clearedRetry = true
+		}
+	}
+	if clearedRetry {
+		e.saveState()
+	}
+	prevActive := make(map[string]bool, len(e.state.HeadlessKeepalive))
+	for u, st := range e.state.HeadlessKeepalive {
+		prevActive[u] = st.Active
+	}
+	nextKeepalive := e.RFBKeepalive.EnsureUsers(rfbCtx, headlessUsers)
+	e.state.HeadlessKeepalive = nextKeepalive
+	for u, st := range nextKeepalive {
+		if st.Active && !prevActive[u] {
+			e.probeCache = nil
+			break
+		}
+	}
+}
+
+func (e *WatchdogEngine) reconcileKeepAwake(views []RunnerView, scanHealthy bool) {
+	ka := e.keepAwake()
+	if e.KeepAwakeEnabled && (len(views) > 0 || (!scanHealthy && len(e.state.Runners) > 0)) {
+		pid, err := ka.EnsureRunning()
+		if err == nil && pid > 0 {
+			e.state.KeepAwakeActive = true
+			e.state.CaffeinatePID = pid
+			return
+		}
+		if err != nil {
+			e.logf("keep-awake caffeinate failed: %v", err)
+		}
+		e.state.KeepAwakeActive = ka.Active()
+		e.state.CaffeinatePID = ka.PID()
+		return
+	}
+	_ = ka.Stop()
+	e.state.KeepAwakeActive = false
+	e.state.CaffeinatePID = 0
+}
+
+func (e *WatchdogEngine) pruneStaleRunners(activeKeys map[string]bool) {
+	for key := range e.state.Runners {
+		if !activeKeys[key] {
+			delete(e.state.Runners, key)
+		}
+	}
+}
+
+func (e *WatchdogEngine) recordRunnerTransition(rs *WatchdogRunnerState, v RunnerView, reason, nowStr string, updateGlobal bool) {
+	rs.LastTransitionReason = reason
+	rs.LastTransitionAt = nowStr
+	if updateGlobal {
+		e.state.LastTransitionReason = fmt.Sprintf("runner %s: %s", v.ID, reason)
+		e.state.LastTransitionAt = nowStr
+	}
+	e.logf("runner %s (%s/%s): %s", v.ID, v.Mode, v.User, reason)
+}
+
+func (e *WatchdogEngine) markPausedScreenLocked(rs *WatchdogRunnerState, v RunnerView, reason, detail, nowStr string) {
+	rs.setControlMode(watchdogControlPausedLocked)
+	rs.State = RunnerStatePausedScreenLocked
+	e.recordRunnerTransition(rs, v, reason, nowStr, true)
+	e.recordEvent("watchdog_pause", v.ID, v.Mode, v.User, RunnerStatePausedScreenLocked, reason)
+	if !rs.NotifiedLocked {
+		e.sendNotification(v, detail)
+		rs.NotifiedLocked = true
+	}
+}
+
+func (e *WatchdogEngine) resolveStepHandlers(cachedProbes map[string]watchdogProbeResult) (
+	probe func(mode, user string) (bool, string),
+	stopFn func(id, mode, user string) (RunnerReceipt, error),
+	startFn func(id, mode, user string) (RunnerReceipt, error),
+) {
+	probeFn := e.AquaProbeFn
+	if probeFn == nil && e.Manager != nil {
+		probeFn = func(mode, user string) (bool, string) {
+			return e.Manager.aquaReadyForTarget(mode, user)
+		}
+	}
+	stopFn = e.StopRunnerFn
+	if stopFn == nil && e.Manager != nil {
+		stopFn = func(id, mode, user string) (RunnerReceipt, error) {
+			copyMgr := *e.Manager
+			copyMgr.Actor = "watchdog"
+			return copyMgr.stopRunnerOn(id, mode, user, 0, false, false)
+		}
+	}
+	startFn = e.StartRunnerFn
+	if startFn == nil && e.Manager != nil {
+		startFn = func(id, mode, user string) (RunnerReceipt, error) {
+			copyMgr := *e.Manager
+			copyMgr.Actor = "watchdog"
+			return copyMgr.startRunnerOn(id, mode, user, false)
+		}
+	}
+	probeCache := make(map[string]watchdogProbeResult, len(cachedProbes))
+	for k, v := range cachedProbes {
+		probeCache[k] = v
+	}
+	probe = func(mode, user string) (bool, string) {
+		pk := watchdogHostCacheKey(mode, user)
+		if cached, ok := probeCache[pk]; ok {
+			return cached.ready, cached.detail
+		}
+		if probeFn == nil {
+			return true, ""
+		}
+		r, d := probeFn(mode, user)
+		probeCache[pk] = watchdogProbeResult{ready: r, detail: d}
+		return r, d
+	}
+	return probe, stopFn, startFn
+}
+
+func (e *WatchdogEngine) reconcileLockedRunner(rs *WatchdogRunnerState, v RunnerView, detail, nowStr string, stopFn func(id, mode, user string) (RunnerReceipt, error)) {
+	switch {
+	case v.State == RunnerStateRunningBusy:
+		wasDraining := rs.controlMode() == watchdogControlDraining
+		rs.setControlMode(watchdogControlDraining)
+		rs.State = RunnerStateRunningBusy
+		if !wasDraining {
+			e.recordRunnerTransition(rs, v, "screen locked while job busy; draining before pause", nowStr, true)
+		}
+	case v.State == RunnerStateRunningIdle:
+		rs.setControlMode(watchdogControlNone)
+		rs.State = RunnerStateRunningIdle
+		if stopFn == nil {
+			return
+		}
+		rec, stopErr := stopFn(v.ID, v.Mode, v.User)
+		if errors.Is(stopErr, ErrRunnerBusy) || rec.Code == "runner_busy" {
+			rs.setControlMode(watchdogControlDraining)
+			rs.State = RunnerStateRunningBusy
+			e.recordRunnerTransition(rs, v, "screen locked while job busy; draining before pause", nowStr, true)
+		} else if stopErr == nil && rec.OK {
+			e.markPausedScreenLocked(rs, v, "paused due to locked Aqua session: "+firstLine(detail), detail, nowStr)
+		} else if stopErr != nil {
+			e.logf("pause runner %s (%s/%s) failed: %v", v.ID, v.Mode, v.User, stopErr)
+		}
+	case v.State == RunnerStateDegraded:
+		if rs.controlMode() != watchdogControlManualExplicit && rs.controlMode() != watchdogControlManualInferred {
+			rs.setControlMode(watchdogControlNone)
+		}
+		rs.NotifiedLocked = false
+		rs.State = RunnerStateDegraded
+	case v.ManualStopped:
+		rs.setControlMode(watchdogControlManualExplicit)
+		rs.NotifiedLocked = false
+		rs.State = v.State
+	case rs.controlMode() == watchdogControlPausedLocked:
+		rs.State = RunnerStatePausedScreenLocked
+	case rs.controlMode() == watchdogControlDraining && !isRunningState(v.State):
+		e.markPausedScreenLocked(rs, v, "paused after active job finished while screen locked", detail, nowStr)
+	case v.State == RunnerStatePendingAqua && !rs.ManualStopped:
+		wasPending := rs.controlMode() == watchdogControlPendingAqua
+		rs.setControlMode(watchdogControlPendingAqua)
+		rs.State = RunnerStatePendingAqua
+		if !wasPending {
+			e.recordRunnerTransition(rs, v, "pending Aqua unlock before auto-start: "+firstLine(detail), nowStr, true)
+		}
+	default:
+		rs.State = v.State
+	}
+}
+
+func (e *WatchdogEngine) reconcileUnlockedRunner(rs *WatchdogRunnerState, v RunnerView, nowStr string, startFn func(id, mode, user string) (RunnerReceipt, error)) {
+	switch {
+	case isRunningState(v.State):
+		wasLockedOrDraining := rs.PendingDrain || rs.NotifiedLocked
+		rs.setControlMode(watchdogControlNone)
+		rs.NotifiedLocked = false
+		if wasLockedOrDraining {
+			e.recordRunnerTransition(rs, v, "Aqua session unlocked", nowStr, false)
+		}
+		rs.State = v.State
+	case v.State == RunnerStateDegraded:
+		if rs.controlMode() != watchdogControlManualExplicit && rs.controlMode() != watchdogControlManualInferred {
+			rs.setControlMode(watchdogControlNone)
+		}
+		rs.NotifiedLocked = false
+		rs.State = RunnerStateDegraded
+	case v.ManualStopped:
+		rs.setControlMode(watchdogControlManualExplicit)
+		rs.NotifiedLocked = false
+		rs.State = v.State
+	case (rs.PausedScreenLocked || rs.PendingAquaResume || v.State == RunnerStatePendingAqua) && !rs.ManualStopped:
+		if v.State == RunnerStatePendingAqua && !rs.PausedScreenLocked && !rs.PendingAquaResume {
+			rs.setControlMode(watchdogControlPendingAqua)
+			rs.State = RunnerStatePendingAqua
+		}
+		if startFn == nil {
+			return
+		}
+		rec, startErr := startFn(v.ID, v.Mode, v.User)
+		if startErr == nil && rec.OK {
+			rs.setControlMode(watchdogControlNone)
+			rs.NotifiedLocked = false
+			rs.State = RunnerStateRunningIdle
+			e.recordRunnerTransition(rs, v, "resumed after Aqua session unlocked", nowStr, true)
+			e.recordEvent("watchdog_resume", v.ID, v.Mode, v.User, RunnerStateRunningIdle, rs.LastTransitionReason)
+		} else if startErr != nil {
+			e.logf("resume runner %s (%s/%s) failed: %v", v.ID, v.Mode, v.User, startErr)
+		}
+	default:
+		wasLockedOrDraining := rs.PendingDrain || rs.NotifiedLocked
+		if v.State == RunnerStateStopped {
+			if !rs.ExplicitManualStop {
+				rs.setControlMode(watchdogControlManualInferred)
+			}
+		} else if rs.PendingDrain {
+			rs.setControlMode(watchdogControlNone)
+		}
+		if wasLockedOrDraining {
+			rs.NotifiedLocked = false
+			rs.LastTransitionReason = "Aqua session unlocked"
+			rs.LastTransitionAt = nowStr
+		}
+		rs.State = v.State
+	}
+}
+
+func (e *WatchdogEngine) Step() error {
+	now := e.now().UTC()
+	nowStr := now.Format(time.RFC3339)
+	e.reloadManagerConfig()
 	var headlessUsers []string
 	if e.AquaWatchdog {
 		headlessUsers = e.offscreenKeepaliveUsers()
 	}
 	e.syncStateHeader(now, headlessUsers)
-
-	if e.RFBKeepalive != nil && e.AquaWatchdog {
-		rfbCtx := e.runCtx
-		if rfbCtx == nil {
-			rfbCtx = context.Background()
-		}
-		clearedRetry := false
-		for u, hs := range e.state.HeadlessKeepalive {
-			if hs.State == HeadlessStateAuthErr && !e.RFBKeepalive.IsAuthBlocked(u) {
-				delete(e.state.HeadlessKeepalive, u)
-				clearedRetry = true
-			}
-		}
-		if clearedRetry {
-			e.saveState()
-		}
-		prevActive := map[string]bool{}
-		for u, st := range e.state.HeadlessKeepalive {
-			prevActive[u] = st.Active
-		}
-		nextKeepalive := e.RFBKeepalive.EnsureUsers(rfbCtx, headlessUsers)
-		e.state.HeadlessKeepalive = nextKeepalive
-		for u, st := range nextKeepalive {
-			if st.Active && !prevActive[u] {
-				e.probeCache = nil
-				break
-			}
-		}
-	} else {
-		e.state.HeadlessKeepalive = nil
-	}
+	e.reconcileHeadlessKeepalive(headlessUsers)
 
 	var views []RunnerView
 	var cachedProbes map[string]watchdogProbeResult
@@ -196,7 +412,6 @@ func (e *WatchdogEngine) Step() error {
 	if e.ScanRunnersFn != nil || e.Manager != nil {
 		scanned, probeMap, scanWarnings, scanErr := e.scanForTick()
 		if scanErr != nil {
-			scanHealthy = false
 			e.probeCache = nil
 			e.logf("scan runners failed: %v", scanErr)
 			e.saveState()
@@ -210,71 +425,40 @@ func (e *WatchdogEngine) Step() error {
 		cachedProbes = probeMap
 	}
 
-	ka := e.keepAwake()
-	if e.KeepAwakeEnabled && (len(views) > 0 || (!scanHealthy && len(e.state.Runners) > 0)) {
-		pid, err := ka.EnsureRunning()
-		if err == nil && pid > 0 {
-			e.state.KeepAwakeActive = true
-			e.state.CaffeinatePID = pid
-		} else {
-			if err != nil {
-				e.logf("keep-awake caffeinate failed: %v", err)
-			}
-			e.state.KeepAwakeActive = ka.Active()
-			e.state.CaffeinatePID = ka.PID()
-		}
-	} else {
-		_ = ka.Stop()
-		e.state.KeepAwakeActive = false
-		e.state.CaffeinatePID = 0
-	}
+	e.reconcileKeepAwake(views, scanHealthy)
 
 	if !e.AquaWatchdog {
+		activeKeys := make(map[string]bool, len(views))
+		for _, v := range views {
+			key := WatchdogRunnerKey(v.Mode, v.User, v.ID)
+			activeKeys[key] = true
+			rs := e.state.Runners[key]
+			rs.ID = v.ID
+			rs.Mode = v.Mode
+			rs.User = v.User
+			rs.State = v.State
+			switch {
+			case isRunningState(v.State):
+				rs.setControlMode(watchdogControlNone)
+			case v.ManualStopped:
+				rs.setControlMode(watchdogControlManualExplicit)
+			case rs.controlMode() == watchdogControlManualInferred:
+				rs.setControlMode(watchdogControlManualInferred)
+			default:
+				rs.setControlMode(watchdogControlNone)
+			}
+			rs.NotifiedLocked = false
+			e.state.Runners[key] = rs
+		}
+		if scanHealthy {
+			e.pruneStaleRunners(activeKeys)
+		}
 		e.saveState()
 		return nil
 	}
 
-	probeFn := e.AquaProbeFn
-	if probeFn == nil && e.Manager != nil {
-		probeFn = func(mode, user string) (bool, string) {
-			return e.Manager.aquaReadyForTarget(mode, user)
-		}
-	}
-	stopFn := e.StopRunnerFn
-	if stopFn == nil && e.Manager != nil {
-		stopFn = func(id, mode, user string) (RunnerReceipt, error) {
-			copyMgr := *e.Manager
-			copyMgr.Actor = "watchdog"
-			return copyMgr.stopRunnerOn(id, mode, user, 0, false, false)
-		}
-	}
-	startFn := e.StartRunnerFn
-	if startFn == nil && e.Manager != nil {
-		startFn = func(id, mode, user string) (RunnerReceipt, error) {
-			copyMgr := *e.Manager
-			copyMgr.Actor = "watchdog"
-			return copyMgr.startRunnerOn(id, mode, user, false)
-		}
-	}
-
-	probeCache := map[string]watchdogProbeResult{}
-	for k, v := range cachedProbes {
-		probeCache[k] = v
-	}
-	probe := func(mode, user string) (bool, string) {
-		pk := watchdogHostCacheKey(mode, user)
-		if cached, ok := probeCache[pk]; ok {
-			return cached.ready, cached.detail
-		}
-		if probeFn == nil {
-			return true, ""
-		}
-		r, d := probeFn(mode, user)
-		probeCache[pk] = watchdogProbeResult{ready: r, detail: d}
-		return r, d
-	}
-
-	activeKeys := map[string]bool{}
+	probe, stopFn, startFn := e.resolveStepHandlers(cachedProbes)
+	activeKeys := make(map[string]bool, len(views))
 	for _, v := range views {
 		key := WatchdogRunnerKey(v.Mode, v.User, v.ID)
 		activeKeys[key] = true
@@ -285,200 +469,31 @@ func (e *WatchdogEngine) Step() error {
 
 		if normalizeRunnerSessionTypeValue(v.SessionType) != RunnerSessionAqua {
 			rs.State = v.State
-			rs.PausedScreenLocked = false
-			rs.PendingAquaResume = false
-			rs.ManualStopped = false
-			rs.ExplicitManualStop = false
-			rs.PendingDrain = false
+			rs.setControlMode(watchdogControlNone)
 			rs.NotifiedLocked = false
 			e.state.Runners[key] = rs
 			continue
 		}
 
 		if !v.ManualStopped && rs.ExplicitManualStop {
-			rs.ExplicitManualStop = false
-			rs.ManualStopped = false
 			if !isRunningState(v.State) && v.State != RunnerStateDegraded {
-				rs.PendingAquaResume = true
+				rs.setControlMode(watchdogControlPendingAqua)
+			} else {
+				rs.setControlMode(watchdogControlNone)
 			}
 		}
 
 		ready, detail := probe(v.Mode, v.User)
 		if !ready {
-			switch {
-			case v.State == RunnerStateRunningBusy:
-				rs.State = RunnerStateRunningBusy
-				rs.ManualStopped = false
-				rs.ExplicitManualStop = false
-				if !rs.PendingDrain {
-					rs.PendingDrain = true
-					rs.LastTransitionReason = "screen locked while job busy; draining before pause"
-					rs.LastTransitionAt = nowStr
-					e.state.LastTransitionReason = fmt.Sprintf("runner %s: %s", v.ID, rs.LastTransitionReason)
-					e.state.LastTransitionAt = nowStr
-					e.logf("runner %s (%s/%s): %s", v.ID, v.Mode, v.User, rs.LastTransitionReason)
-				}
-			case v.State == RunnerStateRunningIdle || (rs.PendingDrain && isRunningState(v.State)):
-				rs.ManualStopped = false
-				rs.ExplicitManualStop = false
-				if stopFn != nil {
-					rec, stopErr := stopFn(v.ID, v.Mode, v.User)
-					if errors.Is(stopErr, ErrRunnerBusy) || rec.Code == "runner_busy" {
-						rs.State = RunnerStateRunningBusy
-						rs.PendingDrain = true
-						rs.LastTransitionReason = "screen locked while job busy; draining before pause"
-						rs.LastTransitionAt = nowStr
-						e.logf("runner %s (%s/%s): %s", v.ID, v.Mode, v.User, rs.LastTransitionReason)
-					} else if stopErr == nil && rec.OK {
-						rs.PausedScreenLocked = true
-						rs.PendingAquaResume = false
-						rs.PendingDrain = false
-						rs.State = RunnerStatePausedScreenLocked
-						rs.LastTransitionReason = "paused due to locked Aqua session: " + firstLine(detail)
-						rs.LastTransitionAt = nowStr
-						e.state.LastTransitionReason = fmt.Sprintf("runner %s: %s", v.ID, rs.LastTransitionReason)
-						e.state.LastTransitionAt = nowStr
-						e.recordEvent("watchdog_pause", v.ID, v.Mode, v.User, RunnerStatePausedScreenLocked, rs.LastTransitionReason)
-						e.logf("runner %s (%s/%s): %s", v.ID, v.Mode, v.User, rs.LastTransitionReason)
-						if !rs.NotifiedLocked {
-							e.sendNotification(v, detail)
-							rs.NotifiedLocked = true
-						}
-					} else if stopErr != nil {
-						e.logf("pause runner %s (%s/%s) failed: %v", v.ID, v.Mode, v.User, stopErr)
-					}
-				}
-			case v.State == RunnerStateDegraded:
-				rs.State = RunnerStateDegraded
-				rs.PendingAquaResume = false
-				rs.PausedScreenLocked = false
-				rs.PendingDrain = false
-			case v.ManualStopped:
-				rs.ManualStopped = true
-				rs.ExplicitManualStop = true
-				rs.PendingAquaResume = false
-				rs.PausedScreenLocked = false
-				rs.PendingDrain = false
-				rs.State = v.State
-			case rs.PausedScreenLocked:
-				rs.State = RunnerStatePausedScreenLocked
-			case rs.PendingDrain && !isRunningState(v.State):
-				rs.PausedScreenLocked = true
-				rs.PendingAquaResume = false
-				rs.PendingDrain = false
-				rs.State = RunnerStatePausedScreenLocked
-				rs.LastTransitionReason = "paused after active job finished while screen locked"
-				rs.LastTransitionAt = nowStr
-				e.state.LastTransitionReason = fmt.Sprintf("runner %s: %s", v.ID, rs.LastTransitionReason)
-				e.state.LastTransitionAt = nowStr
-				e.recordEvent("watchdog_pause", v.ID, v.Mode, v.User, RunnerStatePausedScreenLocked, rs.LastTransitionReason)
-				e.logf("runner %s (%s/%s): %s", v.ID, v.Mode, v.User, rs.LastTransitionReason)
-				if !rs.NotifiedLocked {
-					e.sendNotification(v, detail)
-					rs.NotifiedLocked = true
-				}
-			case v.State == RunnerStatePendingAqua && !rs.ManualStopped:
-				rs.State = RunnerStatePendingAqua
-				if !rs.PendingAquaResume {
-					rs.PendingAquaResume = true
-					rs.LastTransitionReason = "pending Aqua unlock before auto-start: " + firstLine(detail)
-					rs.LastTransitionAt = nowStr
-					e.state.LastTransitionReason = fmt.Sprintf("runner %s: %s", v.ID, rs.LastTransitionReason)
-					e.state.LastTransitionAt = nowStr
-					e.logf("runner %s (%s/%s): %s", v.ID, v.Mode, v.User, rs.LastTransitionReason)
-				}
-			default:
-				rs.State = v.State
-			}
-			e.state.Runners[key] = rs
-			continue
+			e.reconcileLockedRunner(&rs, v, detail, nowStr, stopFn)
+		} else {
+			e.reconcileUnlockedRunner(&rs, v, nowStr, startFn)
 		}
-
-		if isRunningState(v.State) {
-			rs.ManualStopped = false
-			rs.ExplicitManualStop = false
-			rs.PausedScreenLocked = false
-			rs.PendingAquaResume = false
-			if rs.PendingDrain || rs.NotifiedLocked {
-				rs.PendingDrain = false
-				rs.NotifiedLocked = false
-				rs.LastTransitionReason = "Aqua session unlocked"
-				rs.LastTransitionAt = nowStr
-				e.logf("runner %s (%s/%s): %s", v.ID, v.Mode, v.User, rs.LastTransitionReason)
-			}
-			rs.State = v.State
-			e.state.Runners[key] = rs
-			continue
-		}
-
-		if v.State == RunnerStateDegraded {
-			rs.PausedScreenLocked = false
-			rs.PendingAquaResume = false
-			rs.PendingDrain = false
-			rs.NotifiedLocked = false
-			rs.State = RunnerStateDegraded
-			e.state.Runners[key] = rs
-			continue
-		}
-
-		if v.ManualStopped {
-			rs.ManualStopped = true
-			rs.ExplicitManualStop = true
-			rs.PausedScreenLocked = false
-			rs.PendingAquaResume = false
-			rs.PendingDrain = false
-			rs.NotifiedLocked = false
-			rs.State = v.State
-			e.state.Runners[key] = rs
-			continue
-		}
-
-		if (rs.PausedScreenLocked || rs.PendingAquaResume || v.State == RunnerStatePendingAqua) && !rs.ManualStopped {
-			if startFn != nil {
-				rec, startErr := startFn(v.ID, v.Mode, v.User)
-				if startErr == nil && rec.OK {
-					rs.PausedScreenLocked = false
-					rs.PendingAquaResume = false
-					rs.ManualStopped = false
-					rs.ExplicitManualStop = false
-					rs.PendingDrain = false
-					rs.NotifiedLocked = false
-					rs.State = RunnerStateRunningIdle
-					rs.LastTransitionReason = "resumed after Aqua session unlocked"
-					rs.LastTransitionAt = nowStr
-					e.state.LastTransitionReason = fmt.Sprintf("runner %s: %s", v.ID, rs.LastTransitionReason)
-					e.state.LastTransitionAt = nowStr
-					e.recordEvent("watchdog_resume", v.ID, v.Mode, v.User, RunnerStateRunningIdle, rs.LastTransitionReason)
-					e.logf("runner %s (%s/%s): %s", v.ID, v.Mode, v.User, rs.LastTransitionReason)
-				} else if startErr != nil {
-					e.logf("resume runner %s (%s/%s) failed: %v", v.ID, v.Mode, v.User, startErr)
-				}
-			}
-			e.state.Runners[key] = rs
-			continue
-		}
-
-		if v.State == RunnerStateStopped {
-			rs.ManualStopped = true
-			rs.PausedScreenLocked = false
-			rs.PendingAquaResume = false
-		}
-		if rs.PendingDrain || rs.NotifiedLocked {
-			rs.PendingDrain = false
-			rs.NotifiedLocked = false
-			rs.LastTransitionReason = "Aqua session unlocked"
-			rs.LastTransitionAt = nowStr
-		}
-		rs.State = v.State
 		e.state.Runners[key] = rs
 	}
 
 	if scanHealthy {
-		for key := range e.state.Runners {
-			if !activeKeys[key] {
-				delete(e.state.Runners, key)
-			}
-		}
+		e.pruneStaleRunners(activeKeys)
 	}
 	e.saveState()
 	return nil
@@ -550,9 +565,7 @@ func (e *WatchdogEngine) syncStateHeader(now time.Time, headlessUsers []string) 
 }
 
 func (e *WatchdogEngine) publishStartupState() {
-	if e.Manager != nil && strings.TrimSpace(e.Manager.ConfigPath) != "" && fileExists(e.Manager.ConfigPath) {
-		e.Manager.Config = LoadConfig(e.Manager.ConfigPath)
-	}
+	e.reloadManagerConfig()
 	var headlessUsers []string
 	if e.AquaWatchdog {
 		headlessUsers = e.offscreenKeepaliveUsers()
