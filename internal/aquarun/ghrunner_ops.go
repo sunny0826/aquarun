@@ -1575,11 +1575,18 @@ func watchdogStateSnapshotFresh(st WatchdogState, now time.Time) bool {
 }
 
 func quickLocalRunnerStatus(home string) (RunnerStatusSummary, bool) {
-	var summary RunnerStatusSummary
 	if strings.TrimSpace(home) == "" {
-		return summary, false
+		return RunnerStatusSummary{}, false
 	}
 	host := &localRunnerHost{user: CurrentUsername(), uid: os.Getuid(), home: home}
+	return quickLocalRunnerStatusOn(host, home)
+}
+
+func quickLocalRunnerStatusOn(host RunnerHost, home string) (RunnerStatusSummary, bool) {
+	var summary RunnerStatusSummary
+	if host == nil || strings.TrimSpace(home) == "" {
+		return summary, false
+	}
 	seenKeys := map[string]bool{}
 	paths, err := host.Glob(filepath.Join(RunnerDescriptorsDir(home), "*.json"))
 	if err == nil && len(paths) > 0 {

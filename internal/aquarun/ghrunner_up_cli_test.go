@@ -339,11 +339,27 @@ func TestRunnerUpCLIParsing(t *testing.T) {
 		t.Fatal("expected resolved URL")
 	}
 
+	opts, _, err = parseRunnerUpArgs([]string{
+		"acme/demo", "--qos", "utility", "--no-isolate-dirs", "--no-job-hooks", "--min-free-disk-gb", "40",
+		"--keep-awake", "--aqua-watchdog", "--notify-cmd", "echo locked", "--wait-online", "0",
+	}, cfgPath)
+	if err != nil {
+		t.Fatalf("parseRunnerUpArgs v0.4/isolation flags failed: %v", err)
+	}
+	if opts.QoS != "utility" || !opts.NoIsolateDirs || !opts.NoJobHooks || !opts.JobHooksExplicit || opts.MinFreeDiskGB != 40 || opts.NotifyCmd != "echo locked" {
+		t.Fatalf("unexpected parsed v0.4/isolation opts: %+v", opts)
+	}
+	if opts.KeepAwake == nil || !*opts.KeepAwake || opts.AquaWatchdog == nil || !*opts.AquaWatchdog {
+		t.Fatalf("expected tri-bool flags true, got keep=%v wd=%v", opts.KeepAwake, opts.AquaWatchdog)
+	}
+
 	for _, argv := range [][]string{
 		{"--url", "https://github.com/acme/demo", "acme/other"},
 		{"acme/demo", "acme/other"},
 		{"acme/demo", "--wait-online", "-1"},
 		{"acme/demo", "--env", "NOEQUALS"},
+		{"acme/demo", "--qos", "bogus"},
+		{"acme/demo", "--keep-awake", "--no-keep-awake"},
 		{"acme/demo", "--no-such-flag"},
 	} {
 		if _, _, err := parseRunnerUpArgs(argv, cfgPath); err == nil {
@@ -355,46 +371,32 @@ func TestRunnerUpCLIParsing(t *testing.T) {
 	}
 }
 
-type delayedStopHost struct {
-	*fakeRunnerHost
-	bootedOut   bool
-	printsAfter int
-	delayPolls  int
-}
-
-func (h *delayedStopHost) LaunchctlBootout(label, plistPath string) error {
-	h.bootedOut = true
-	return nil
-}
-
-func (h *delayedStopHost) LaunchctlPrint(label string) (LaunchdStatus, error) {
-	if h.bootedOut {
-		h.printsAfter++
-		if h.printsAfter <= h.delayPolls {
-			return LaunchdStatus{Loaded: true, PID: 7777, State: "running"}, nil
-		}
-		return LaunchdStatus{}, nil
-	}
-	return h.fakeRunnerHost.LaunchctlPrint(label)
-}
-
 func TestRunnerStopWaitsForAsyncBootoutExit(t *testing.T) {
 	home := "/Users/e2e"
-	base := newFakeHost(RunnerModeHost, "e2e", 501, home)
+	host := newFakeHost(RunnerModeHost, "e2e", 501, home)
 	running := LaunchdStatus{Loaded: true, PID: 7777, State: "running"}
-	seedFakeRunner(t, base, home, RunnerRecord{ID: "alpha", Dir: RunnerInstallDir(home, "alpha"), Mode: RunnerModeHost}, seedRunnerOptions{
+	seedFakeRunner(t, host, home, RunnerRecord{ID: "alpha", Dir: RunnerInstallDir(home, "alpha"), Mode: RunnerModeHost}, seedRunnerOptions{
 		createDir: true, createPlist: true, launchd: &running,
 		dotRunner: dotRunnerFixture("mac-alpha", upTestURL),
 	})
-	host := &delayedStopHost{fakeRunnerHost: base, delayPolls: 2}
-	mgr := &RunnerManager{
-		ConfigPath:  filepath.Join(t.TempDir(), "missing.json"),
-		Config:      DefaultConfig(),
-		Actor:       "tester",
-		EventsPath:  filepath.Join(t.TempDir(), "events.jsonl"),
-		CacheDir:    filepath.Join(t.TempDir(), "cache"),
-		HostFactory: func(mode string) (RunnerHost, error) { return host, nil },
+	bootedOut := false
+	printsAfter := 0
+	const delayPolls = 2
+	host.bootoutFn = func(label, plistPath string) error {
+		bootedOut = true
+		return nil
 	}
+	host.launchctlPrintFn = func(label string) (LaunchdStatus, error) {
+		if bootedOut {
+			printsAfter++
+			if printsAfter <= delayPolls {
+				return LaunchdStatus{Loaded: true, PID: 7777, State: "running"}, nil
+			}
+			return LaunchdStatus{}, nil
+		}
+		return host.defaultLaunchctlPrint(label)
+	}
+	mgr, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeHost: host}, nil)
 	sleeps := 0
 	mgr.Sleep = func(time.Duration) { sleeps++ }
 
@@ -402,8 +404,8 @@ func TestRunnerStopWaitsForAsyncBootoutExit(t *testing.T) {
 	if err != nil || !rec.OK || rec.Status != RunnerStateStopped {
 		t.Fatalf("expected stop to wait for async bootout exit: err=%v rec=%+v", err, rec)
 	}
-	if sleeps != 2 || host.printsAfter != 4 {
-		t.Fatalf("expected 2 sleeps and 4 post-bootout prints (3 polls + 1 inspect), got sleeps=%d prints=%d", sleeps, host.printsAfter)
+	if sleeps != 2 || printsAfter != 4 {
+		t.Fatalf("expected 2 sleeps and 4 post-bootout prints (3 polls + 1 inspect), got sleeps=%d prints=%d", sleeps, printsAfter)
 	}
 
 	baseSlow := newFakeHost(RunnerModeHost, "e2e", 501, home)
@@ -411,15 +413,24 @@ func TestRunnerStopWaitsForAsyncBootoutExit(t *testing.T) {
 		createDir: true, createPlist: true, launchd: &running,
 		dotRunner: dotRunnerFixture("mac-slow", upTestURL),
 	})
-	slowHost := &delayedStopHost{fakeRunnerHost: baseSlow, delayPolls: 20}
-	slowMgr := &RunnerManager{
-		ConfigPath:  filepath.Join(t.TempDir(), "missing.json"),
-		Config:      DefaultConfig(),
-		Actor:       "tester",
-		EventsPath:  filepath.Join(t.TempDir(), "events.jsonl"),
-		CacheDir:    filepath.Join(t.TempDir(), "cache"),
-		HostFactory: func(mode string) (RunnerHost, error) { return slowHost, nil },
+	slowBootedOut := false
+	slowPrints := 0
+	const slowDelayPolls = 20
+	baseSlow.bootoutFn = func(label, plistPath string) error {
+		slowBootedOut = true
+		return nil
 	}
+	baseSlow.launchctlPrintFn = func(label string) (LaunchdStatus, error) {
+		if slowBootedOut {
+			slowPrints++
+			if slowPrints <= slowDelayPolls {
+				return LaunchdStatus{Loaded: true, PID: 7777, State: "running"}, nil
+			}
+			return LaunchdStatus{}, nil
+		}
+		return baseSlow.defaultLaunchctlPrint(label)
+	}
+	slowMgr, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeHost: baseSlow}, nil)
 	var waited time.Duration
 	slowMgr.Sleep = func(d time.Duration) { waited += d }
 	slowRec, slowErr := slowMgr.Stop("slow", false, 0, false, false)

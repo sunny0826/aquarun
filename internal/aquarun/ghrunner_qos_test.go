@@ -75,13 +75,16 @@ func TestContractRunnerQoSPlist(t *testing.T) {
 	if _, err := NormalizeRunnerQoS("invalid"); err == nil {
 		t.Fatal("invalid qos must fail normalization")
 	}
+
+	t.Run("idempotent_update_and_observability", contractRunnerUpQoSIdempotentUpdateAndObservability)
+	t.Run("plain_up_backfills_hooks_on_stopped_legacy_runner", contractRunnerUpPlainBackfillsHooksOnStoppedLegacyRunner)
 }
 
 func ptrInt64(v int64) *int64 {
 	return &v
 }
 
-func TestRunnerUpQoSIdempotentUpdateAndObservability(t *testing.T) {
+func contractRunnerUpQoSIdempotentUpdateAndObservability(t *testing.T) {
 	home := "/Users/e2e"
 	host := newFakeHost(RunnerModeOffscreen, "e2e", 502, home)
 	localHost := newFakeHost(RunnerModeHost, "xd", 501, "/Users/xd")
@@ -199,29 +202,7 @@ func TestRunnerUpQoSIdempotentUpdateAndObservability(t *testing.T) {
 	}
 }
 
-func TestParseRunnerUpV04Flags(t *testing.T) {
-	opts, _, err := parseRunnerUpArgs([]string{
-		"acme/demo", "--qos", "utility", "--no-job-hooks", "--min-free-disk-gb", "40",
-		"--keep-awake", "--aqua-watchdog", "--notify-cmd", "echo locked", "--wait-online", "0",
-	}, "/tmp/nonexistent-config.json")
-	if err != nil {
-		t.Fatalf("parseRunnerUpArgs: %v", err)
-	}
-	if opts.QoS != "utility" || !opts.NoJobHooks || !opts.JobHooksExplicit || opts.MinFreeDiskGB != 40 || opts.NotifyCmd != "echo locked" {
-		t.Fatalf("unexpected parsed v0.4 opts: %+v", opts)
-	}
-	if opts.KeepAwake == nil || !*opts.KeepAwake || opts.AquaWatchdog == nil || !*opts.AquaWatchdog {
-		t.Fatalf("expected tri-bool flags true, got keep=%v wd=%v", opts.KeepAwake, opts.AquaWatchdog)
-	}
-	if _, _, err := parseRunnerUpArgs([]string{"acme/demo", "--qos", "bogus"}, "/tmp/nonexistent-config.json"); err == nil {
-		t.Fatal("invalid --qos must fail parsing")
-	}
-	if _, _, err := parseRunnerUpArgs([]string{"acme/demo", "--keep-awake", "--no-keep-awake"}, "/tmp/nonexistent-config.json"); err == nil {
-		t.Fatal("conflicting keep-awake flags must fail parsing")
-	}
-}
-
-func TestRunnerUpPlainBackfillsHooksOnStoppedLegacyRunner(t *testing.T) {
+func contractRunnerUpPlainBackfillsHooksOnStoppedLegacyRunner(t *testing.T) {
 	home := "/Users/e2e"
 	host := newFakeHost(RunnerModeOffscreen, "e2e", 502, home)
 	mgr, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeOffscreen: host}, nil)

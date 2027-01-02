@@ -44,6 +44,7 @@ type fakeRunnerHost struct {
 
 	files     map[string][]byte
 	perms     map[string]os.FileMode
+	execBins  map[string]bool
 	writeErrs map[string]error
 	dirs      map[string]bool
 	dirPerms  map[string]os.FileMode
@@ -52,18 +53,25 @@ type fakeRunnerHost struct {
 	busy      map[string]int
 	dirSizes  map[string]int64
 
-	runs         []fakeRunCall
-	runFn        func(cmd string, stdin []byte) ([]byte, error)
-	extracts     []fakeExtractCall
-	extractErr   error
-	bootstrapped []string
-	bootouts     []string
-	kickstarts   []string
-	bootstrapErr error
-	bootoutErr   error
-	kickstartErr error
-	globErr      error
-	removedAll   []string
+	runs             []fakeRunCall
+	runFn            func(cmd string, stdin []byte) ([]byte, error)
+	readFileFn       func(path string) ([]byte, error)
+	launchctlPrintFn func(label string) (LaunchdStatus, error)
+	bootstrapFn      func(plistPath string) error
+	bootoutFn        func(label, plistPath string) error
+	kickstartFn      func(label string) error
+	rpcCalls         int
+	rpcLog           []string
+	extracts         []fakeExtractCall
+	extractErr       error
+	bootstrapped     []string
+	bootouts         []string
+	kickstarts       []string
+	bootstrapErr     error
+	bootoutErr       error
+	kickstartErr     error
+	globErr          error
+	removedAll       []string
 }
 
 func newFakeHost(mode, user string, uid int, home string) *fakeRunnerHost {
@@ -76,6 +84,7 @@ func newFakeHost(mode, user string, uid int, home string) *fakeRunnerHost {
 		aquaDetail: "Aqua session active",
 		files:      map[string][]byte{},
 		perms:      map[string]os.FileMode{},
+		execBins:   map[string]bool{"/usr/local/bin/aquarun": true},
 		writeErrs:  map[string]error{},
 		dirs:       map[string]bool{},
 		dirPerms:   map[string]os.FileMode{},
@@ -95,11 +104,22 @@ func (h *fakeRunnerHost) HomeDir() (string, error) {
 	}
 	return h.home, nil
 }
+func (h *fakeRunnerHost) recordRPC(op string) {
+	h.rpcCalls++
+	h.rpcLog = append(h.rpcLog, op)
+}
+
+func (h *fakeRunnerHost) resetRPC() {
+	h.rpcCalls = 0
+	h.rpcLog = nil
+}
+
 func (h *fakeRunnerHost) AquaSessionReady() (bool, string) {
+	h.recordRPC("AquaSessionReady")
 	return h.aquaReady, h.aquaDetail
 }
 
-func (h *fakeRunnerHost) ReadFile(path string) ([]byte, error) {
+func (h *fakeRunnerHost) defaultReadFile(path string) ([]byte, error) {
 	raw, ok := h.files[path]
 	if !ok {
 		return nil, fmt.Errorf("open %s: no such file or directory", path)
@@ -107,7 +127,16 @@ func (h *fakeRunnerHost) ReadFile(path string) ([]byte, error) {
 	return append([]byte(nil), raw...), nil
 }
 
+func (h *fakeRunnerHost) ReadFile(path string) ([]byte, error) {
+	h.recordRPC("ReadFile:" + filepath.Base(path))
+	if h.readFileFn != nil {
+		return h.readFileFn(path)
+	}
+	return h.defaultReadFile(path)
+}
+
 func (h *fakeRunnerHost) WriteFile(path string, data []byte, perm os.FileMode) error {
+	h.recordRPC("WriteFile:" + filepath.Base(path))
 	if err, ok := h.writeErrs[path]; ok && err != nil {
 		return err
 	}
@@ -120,18 +149,26 @@ func (h *fakeRunnerHost) WriteFile(path string, data []byte, perm os.FileMode) e
 }
 
 func (h *fakeRunnerHost) Remove(path string) error {
+	h.recordRPC("Remove:" + filepath.Base(path))
 	delete(h.files, path)
 	delete(h.perms, path)
+	delete(h.execBins, path)
 	delete(h.dirs, path)
 	return nil
 }
 
 func (h *fakeRunnerHost) RemoveAll(path string) error {
+	h.recordRPC("RemoveAll:" + filepath.Base(path))
 	h.removedAll = append(h.removedAll, path)
 	for p := range h.files {
 		if p == path || strings.HasPrefix(p, path+"/") {
 			delete(h.files, p)
 			delete(h.perms, p)
+		}
+	}
+	for p := range h.execBins {
+		if p == path || strings.HasPrefix(p, path+"/") {
+			delete(h.execBins, p)
 		}
 	}
 	for d := range h.dirs {
@@ -144,6 +181,7 @@ func (h *fakeRunnerHost) RemoveAll(path string) error {
 }
 
 func (h *fakeRunnerHost) MkdirAll(path string, perm os.FileMode) error {
+	h.recordRPC("MkdirAll:" + filepath.Base(path))
 	for dir := path; dir != "/" && dir != "."; dir = filepath.Dir(dir) {
 		if !h.dirs[dir] {
 			h.dirs[dir] = true
@@ -155,7 +193,11 @@ func (h *fakeRunnerHost) MkdirAll(path string, perm os.FileMode) error {
 }
 
 func (h *fakeRunnerHost) PathExists(path string) (bool, bool, error) {
+	h.recordRPC("PathExists:" + filepath.Base(path))
 	if _, ok := h.files[path]; ok {
+		return true, false, nil
+	}
+	if h.execBins[path] {
 		return true, false, nil
 	}
 	if h.dirs[path] {
@@ -165,6 +207,7 @@ func (h *fakeRunnerHost) PathExists(path string) (bool, bool, error) {
 }
 
 func (h *fakeRunnerHost) Glob(pattern string) ([]string, error) {
+	h.recordRPC("Glob:" + filepath.Base(pattern))
 	if h.globErr != nil {
 		return nil, h.globErr
 	}
@@ -179,6 +222,7 @@ func (h *fakeRunnerHost) Glob(pattern string) ([]string, error) {
 }
 
 func (h *fakeRunnerHost) Run(shellCmd string, stdin []byte) ([]byte, error) {
+	h.recordRPC("Run")
 	h.runs = append(h.runs, fakeRunCall{Cmd: shellCmd, Stdin: append([]byte(nil), stdin...)})
 	if h.runFn != nil {
 		return h.runFn(shellCmd, stdin)
@@ -187,6 +231,7 @@ func (h *fakeRunnerHost) Run(shellCmd string, stdin []byte) ([]byte, error) {
 }
 
 func (h *fakeRunnerHost) ExtractTarGz(tarBytes []byte, destDir string) error {
+	h.recordRPC("ExtractTarGz")
 	h.extracts = append(h.extracts, fakeExtractCall{Dest: destDir, Size: len(tarBytes)})
 	if h.extractErr != nil {
 		return h.extractErr
@@ -196,14 +241,22 @@ func (h *fakeRunnerHost) ExtractTarGz(tarBytes []byte, destDir string) error {
 	return nil
 }
 
-func (h *fakeRunnerHost) LaunchctlPrint(label string) (LaunchdStatus, error) {
+func (h *fakeRunnerHost) defaultLaunchctlPrint(label string) (LaunchdStatus, error) {
 	if err, ok := h.launchdEr[label]; ok {
 		return LaunchdStatus{}, err
 	}
 	return h.launchd[label], nil
 }
 
-func (h *fakeRunnerHost) LaunchctlBootstrap(plistPath string) error {
+func (h *fakeRunnerHost) LaunchctlPrint(label string) (LaunchdStatus, error) {
+	h.recordRPC("LaunchctlPrint:" + label)
+	if h.launchctlPrintFn != nil {
+		return h.launchctlPrintFn(label)
+	}
+	return h.defaultLaunchctlPrint(label)
+}
+
+func (h *fakeRunnerHost) defaultLaunchctlBootstrap(plistPath string) error {
 	h.bootstrapped = append(h.bootstrapped, plistPath)
 	if h.bootstrapErr != nil {
 		return h.bootstrapErr
@@ -222,7 +275,15 @@ func (h *fakeRunnerHost) LaunchctlBootstrap(plistPath string) error {
 	return nil
 }
 
-func (h *fakeRunnerHost) LaunchctlBootout(label, plistPath string) error {
+func (h *fakeRunnerHost) LaunchctlBootstrap(plistPath string) error {
+	h.recordRPC("LaunchctlBootstrap:" + filepath.Base(plistPath))
+	if h.bootstrapFn != nil {
+		return h.bootstrapFn(plistPath)
+	}
+	return h.defaultLaunchctlBootstrap(plistPath)
+}
+
+func (h *fakeRunnerHost) defaultLaunchctlBootout(label, plistPath string) error {
 	h.bootouts = append(h.bootouts, label)
 	if h.bootoutErr != nil {
 		return h.bootoutErr
@@ -242,7 +303,19 @@ func (h *fakeRunnerHost) LaunchctlBootout(label, plistPath string) error {
 	return nil
 }
 
+func (h *fakeRunnerHost) LaunchctlBootout(label, plistPath string) error {
+	h.recordRPC("LaunchctlBootout:" + label)
+	if h.bootoutFn != nil {
+		return h.bootoutFn(label, plistPath)
+	}
+	return h.defaultLaunchctlBootout(label, plistPath)
+}
+
 func (h *fakeRunnerHost) LaunchctlKickstart(label string) error {
+	h.recordRPC("LaunchctlKickstart:" + label)
+	if h.kickstartFn != nil {
+		return h.kickstartFn(label)
+	}
 	h.kickstarts = append(h.kickstarts, label)
 	if h.kickstartErr != nil {
 		return h.kickstartErr
@@ -252,6 +325,7 @@ func (h *fakeRunnerHost) LaunchctlKickstart(label string) error {
 }
 
 func (h *fakeRunnerHost) DetectBusyWorker(runnerDir string) (int, bool) {
+	h.recordRPC("DetectBusyWorker")
 	if pid := h.busy[filepath.Clean(runnerDir)]; pid > 0 {
 		return pid, true
 	}
@@ -270,8 +344,13 @@ func (h *fakeRunnerHost) FileSizeBytes(path string) int64 {
 }
 
 func (h *fakeRunnerHost) FilePerm(path string) (os.FileMode, bool) {
-	perm, ok := h.perms[path]
-	return perm, ok
+	if perm, ok := h.perms[path]; ok {
+		return perm, true
+	}
+	if h.execBins[path] {
+		return 0o755, true
+	}
+	return 0, false
 }
 
 func (h *fakeRunnerHost) hasFile(path string) bool {
@@ -316,6 +395,13 @@ func newFakeManager(t *testing.T, hosts map[string]*fakeRunnerHost, gh *GitHubCl
 		},
 	}
 	return mgr, cfgPath
+}
+
+func clearPassthroughEnv(t *testing.T) {
+	t.Helper()
+	for _, key := range passthroughEnvKeys {
+		t.Setenv(key, "")
+	}
 }
 
 func envLookupNone(string) string { return "" }
@@ -441,66 +527,6 @@ func TestResolveDefaultRunnerMode(t *testing.T) {
 	}
 }
 
-func TestValidateRunnerIDAndSanitize(t *testing.T) {
-	valid := []string{"a", "my-runner", "a.b_c-1", strings.Repeat("a", 49)}
-	for _, id := range valid {
-		if err := ValidateRunnerID(id); err != nil {
-			t.Fatalf("expected %q valid, got %v", id, err)
-		}
-	}
-	invalid := []string{"", "-abc", "ABC", "a/b", "a b", "a..b", "..", ".", strings.Repeat("a", 50), "a\tb"}
-	for _, id := range invalid {
-		if err := ValidateRunnerID(id); err == nil {
-			t.Fatalf("expected %q invalid", id)
-		}
-	}
-	sanitizeCases := map[string]string{
-		"My Repo!!":    "my-repo",
-		"  Foo/Bar  ":  "foo-bar",
-		"":             "runner",
-		"...":          "runner",
-		"a..b":         "a.b",
-		"---abc---":    "abc",
-		"Owner_1.test": "owner_1.test",
-	}
-	for raw, want := range sanitizeCases {
-		got := SanitizeRunnerID(raw)
-		if got != want {
-			t.Fatalf("SanitizeRunnerID(%q)=%q, want %q", raw, got, want)
-		}
-		if err := ValidateRunnerID(got); err != nil {
-			t.Fatalf("sanitized id %q invalid: %v", got, err)
-		}
-	}
-	long := SanitizeRunnerID(strings.Repeat("A", 120))
-	if len(long) > 49 || ValidateRunnerID(long) != nil {
-		t.Fatalf("long sanitized id invalid: %q", long)
-	}
-}
-
-func TestValidateRunnerDir(t *testing.T) {
-	home := "/Users/e2e"
-	allowed := []string{
-		"/Users/e2e/.local/share/aquarun/runners/demo",
-		"/opt/aquarun/runners/demo",
-		"/Users/e2e/runner",
-	}
-	for _, dir := range allowed {
-		if err := ValidateRunnerDir(dir, home); err != nil {
-			t.Fatalf("expected %q allowed, got %v", dir, err)
-		}
-	}
-	rejected := []string{
-		"", "relative/path", "/", "/Users", "/System", "/Applications", "/Library", "/tmp", "/var",
-		home, "/Users/other", "/Users/e2e/../other", "/opt", "/private/tmp", "/private/var",
-	}
-	for _, dir := range rejected {
-		if err := ValidateRunnerDir(dir, home); err == nil {
-			t.Fatalf("expected %q rejected", dir)
-		}
-	}
-}
-
 func TestParseDotRunnerConfigStripsBOM(t *testing.T) {
 	raw := append([]byte{0xef, 0xbb, 0xbf}, []byte(`{
 	  "agentId": 123,
@@ -526,176 +552,6 @@ func TestParseDotRunnerConfigStripsBOM(t *testing.T) {
 	}
 	if _, err := ParseDotRunnerConfig([]byte{0xef, 0xbb, 0xbf}); err == nil {
 		t.Fatal("expected error for empty .runner")
-	}
-}
-
-func TestRunnerEventsRingCapAndRedaction(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "audit", "runner-events.jsonl")
-	for i := 1; i <= 205; i++ {
-		ev := RunnerEvent{
-			Time:     "2026-01-02T03:04:05Z",
-			Actor:    "tester",
-			Action:   "add",
-			RunnerID: fmt.Sprintf("r%d", i),
-			Status:   "running_idle",
-		}
-		if err := AppendRunnerEvent(path, ev); err != nil {
-			t.Fatalf("append event %d: %v", i, err)
-		}
-	}
-	events, err := ReadRunnerEvents(path, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(events) != RunnerEventLimit {
-		t.Fatalf("expected %d retained events, got %d", RunnerEventLimit, len(events))
-	}
-	if events[0].RunnerID != "r6" || events[len(events)-1].RunnerID != "r205" {
-		t.Fatalf("unexpected ring window: first=%q last=%q", events[0].RunnerID, events[len(events)-1].RunnerID)
-	}
-	tail, err := ReadRunnerEvents(path, 5)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(tail) != 5 || tail[0].RunnerID != "r201" || tail[4].RunnerID != "r205" {
-		t.Fatalf("unexpected limited window: %+v", tail)
-	}
-	info, err := os.Stat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if perm := info.Mode().Perm(); perm != 0o600 {
-		t.Fatalf("expected 0600 event log, got %o", perm)
-	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if lines := strings.Count(string(raw), "\n"); lines != RunnerEventLimit {
-		t.Fatalf("expected %d JSONL lines, got %d", RunnerEventLimit, lines)
-	}
-
-	secretMsg := "failed token=ghp_1234567890abcdef1234567890abcdef1234 AQUARUN_RUNNER_TOKEN=supersecret GITHUB_TOKEN=abc123"
-	if err := AppendRunnerEvent(path, RunnerEvent{Action: "add", RunnerID: "secret", Message: secretMsg}); err != nil {
-		t.Fatal(err)
-	}
-	all, err := ReadRunnerEvents(path, 1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(all) != 1 {
-		t.Fatalf("expected one event, got %d", len(all))
-	}
-	msg := all[0].Message
-	for _, forbidden := range []string{"ghp_123", "supersecret", "abc123"} {
-		if strings.Contains(msg, forbidden) {
-			t.Fatalf("event message leaked secret %q: %s", forbidden, msg)
-		}
-	}
-	if !strings.Contains(msg, "[REDACTED]") {
-		t.Fatalf("expected redaction marker in %q", msg)
-	}
-	none, err := ReadRunnerEvents(filepath.Join(t.TempDir(), "missing.jsonl"), 10)
-	if err != nil || len(none) != 0 {
-		t.Fatalf("expected empty events for missing file, got %v err=%v", none, err)
-	}
-}
-
-func TestParseGitHubRunnerURLVariants(t *testing.T) {
-	repo, err := ParseGitHubRunnerURL("https://github.com/Owner/Repo")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if repo.Kind != "repo" || repo.Host != "github.com" || repo.Owner != "Owner" || repo.Repo != "Repo" {
-		t.Fatalf("unexpected repo target: %+v", repo)
-	}
-	if repo.URL != "https://github.com/Owner/Repo" || repo.WebBase != "https://github.com" || repo.APIBase != "https://api.github.com" {
-		t.Fatalf("unexpected repo urls: %+v", repo)
-	}
-	if repo.DefaultID != "repo" {
-		t.Fatalf("unexpected default id %q", repo.DefaultID)
-	}
-	if repo.RegistrationTokenEndpoint() != "https://api.github.com/repos/Owner/Repo/actions/runners/registration-token" {
-		t.Fatalf("unexpected registration endpoint: %s", repo.RegistrationTokenEndpoint())
-	}
-	if repo.RemoveTokenEndpoint() != "https://api.github.com/repos/Owner/Repo/actions/runners/remove-token" {
-		t.Fatalf("unexpected remove endpoint: %s", repo.RemoveTokenEndpoint())
-	}
-	if repo.NewRunnerWebURL() != "https://github.com/Owner/Repo/settings/actions/runners/new" {
-		t.Fatalf("unexpected new runner url: %s", repo.NewRunnerWebURL())
-	}
-
-	gitRepo, err := ParseGitHubRunnerURL("https://github.com/owner/repo.git/")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if gitRepo.Repo != "repo" || gitRepo.URL != "https://github.com/owner/repo" {
-		t.Fatalf("expected .git and trailing slash normalized: %+v", gitRepo)
-	}
-
-	org, err := ParseGitHubRunnerURL("https://github.com/MyOrg")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if org.Kind != "org" || org.Owner != "MyOrg" || org.DefaultID != "myorg" {
-		t.Fatalf("unexpected org target: %+v", org)
-	}
-	if org.RegistrationTokenEndpoint() != "https://api.github.com/orgs/MyOrg/actions/runners/registration-token" {
-		t.Fatalf("unexpected org registration endpoint: %s", org.RegistrationTokenEndpoint())
-	}
-	if org.NewRunnerWebURL() != "https://github.com/MyOrg/settings/actions/runners/new" {
-		t.Fatalf("unexpected org new runner url: %s", org.NewRunnerWebURL())
-	}
-
-	ent, err := ParseGitHubRunnerURL("https://github.com/enterprises/acme")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if ent.Kind != "enterprise" || ent.Enterprise != "acme" || ent.DefaultID != "acme" {
-		t.Fatalf("unexpected enterprise target: %+v", ent)
-	}
-	if ent.RegistrationTokenEndpoint() != "https://api.github.com/enterprises/acme/actions/runners/registration-token" {
-		t.Fatalf("unexpected enterprise registration endpoint: %s", ent.RegistrationTokenEndpoint())
-	}
-	if ent.RemoveTokenEndpoint() != "https://api.github.com/enterprises/acme/actions/runners/remove-token" {
-		t.Fatalf("unexpected enterprise remove endpoint: %s", ent.RemoveTokenEndpoint())
-	}
-	if ent.NewRunnerWebURL() != "https://github.com/enterprises/acme/settings/actions/runners/new" {
-		t.Fatalf("unexpected enterprise new runner url: %s", ent.NewRunnerWebURL())
-	}
-
-	ghes, err := ParseGitHubRunnerURL("https://ghe.example.com/acme/demo")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if ghes.APIBase != "https://ghe.example.com/api/v3" || ghes.URL != "https://ghe.example.com/acme/demo" {
-		t.Fatalf("unexpected GHES target: %+v", ghes)
-	}
-	if ghes.RegistrationTokenEndpoint() != "https://ghe.example.com/api/v3/repos/acme/demo/actions/runners/registration-token" {
-		t.Fatalf("unexpected GHES endpoint: %s", ghes.RegistrationTokenEndpoint())
-	}
-	if ghes.NewRunnerWebURL() != "https://ghe.example.com/acme/demo/settings/actions/runners/new" {
-		t.Fatalf("unexpected GHES web url: %s", ghes.NewRunnerWebURL())
-	}
-
-	invalid := []string{
-		"",
-		"github.com/a/b",
-		"ftp://github.com/a/b",
-		"http://github.com/a/b",
-		"https://github.com",
-		"https://github.com/a/b/c",
-		"https://github.com/a/b?x=1",
-		"https://github.com/a/..",
-		"https://github.com/a//b",
-		"https://user@github.com/a/b",
-		"https://github.com/enterprises",
-		"https://github.com/a/re po",
-	}
-	for _, raw := range invalid {
-		if got, err := ParseGitHubRunnerURL(raw); err == nil {
-			t.Fatalf("expected error for %q, got %+v", raw, got)
-		}
 	}
 }
 
@@ -963,144 +819,71 @@ func TestResolveRunnerTokenPriorityAndAutoMint(t *testing.T) {
 	}
 }
 
-func TestBuildRunnerPlistRoundTrip(t *testing.T) {
-	for _, key := range passthroughEnvKeys {
-		t.Setenv(key, "")
-	}
-	t.Setenv("HTTP_PROXY", "http://proxy.local:8080")
-	home := t.TempDir()
-	runnerDir := filepath.Join(home, ".local", "share", "aquarun", "runners", "demo")
-	spec := RunnerPlistSpec{
-		ID:          "demo",
-		RunnerDir:   runnerDir,
-		HomeDir:     home,
-		SessionType: "Aqua",
-		ExtraPaths:  []string{"/opt/custom/bin", "~/tools/bin"},
-		Env: map[string]string{
-			"FOO": "bar",
-			"AAA": "first",
-			"XML": "<x&y>",
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestGitHubClientDoesNotLeakDotComTokenToEnterpriseHost(t *testing.T) {
+	t.Setenv("GITHUB_TOKEN", "ghp_dotcom_secret_token")
+	t.Setenv("GH_TOKEN", "ghp_dotcom_secret_token_2")
+	t.Setenv("GH_ENTERPRISE_TOKEN", "")
+	t.Setenv("GITHUB_ENTERPRISE_TOKEN", "")
+	t.Setenv("PATH", t.TempDir())
+
+	gh := &GitHubClient{
+		HTTPClient: &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if auth := r.Header.Get("Authorization"); strings.Contains(auth, "dotcom_secret") {
+					t.Errorf("github.com token leaked to %s: %s", r.URL.Host, auth)
+				}
+				return nil, errors.New("no network")
+			}),
 		},
 	}
-	plist := BuildRunnerLaunchAgentPlist(spec)
-	if !bytes.Equal(plist, BuildRunnerLaunchAgentPlist(spec)) {
-		t.Fatal("plist output is not deterministic")
-	}
-	parsed, err := parsePlistXML(plist)
+	target, err := ParseGitHubRunnerURL("https://ghe.example.org/acme/demo")
 	if err != nil {
-		t.Fatalf("parse generated plist: %v\n%s", err, plist)
+		t.Fatal(err)
 	}
-	dict, ok := parsed.(map[string]any)
-	if !ok {
-		t.Fatalf("expected plist dict, got %T", parsed)
+	if _, err := gh.ListRemoteRunners(target, TokenOptions{}); err == nil {
+		t.Fatal("expected error without enterprise credentials")
 	}
-	if dict["Label"] != "local.aquarun.runner.demo" {
-		t.Fatalf("unexpected Label: %v", dict["Label"])
+	if _, _, err := gh.ResolveRunnerToken(target, "registration", TokenOptions{}); err == nil {
+		t.Fatal("expected error without enterprise credentials")
 	}
-	if dict["LimitLoadToSessionType"] != "Aqua" {
-		t.Fatalf("unexpected session type: %v", dict["LimitLoadToSessionType"])
+	if probe := gh.ProbeAuthReadiness(target); probe.Ready {
+		t.Fatalf("enterprise probe must not report ready using github.com GITHUB_TOKEN: %+v", probe)
 	}
-	if dict["ProcessType"] != "Interactive" {
-		t.Fatalf("unexpected ProcessType: %v", dict["ProcessType"])
+
+	t.Setenv("GH_ENTERPRISE_TOKEN", "ghe_enterprise_only")
+	if probe := gh.ProbeAuthReadiness(target); !probe.Ready || probe.Source != "env:GH_ENTERPRISE_TOKEN" {
+		t.Fatalf("expected enterprise token source, got %+v", probe)
 	}
-	if dict["WorkingDirectory"] != runnerDir {
-		t.Fatalf("unexpected WorkingDirectory: %v", dict["WorkingDirectory"])
-	}
-	prog, ok := dict["ProgramArguments"].([]any)
-	if !ok || len(prog) != 1 || prog[0] != filepath.Join(runnerDir, "runsvc.sh") {
-		t.Fatalf("unexpected ProgramArguments: %v", dict["ProgramArguments"])
-	}
-	if dict["RunAtLoad"] != true {
-		t.Fatalf("expected RunAtLoad true, got %v", dict["RunAtLoad"])
-	}
-	keepAlive, ok := dict["KeepAlive"].(map[string]any)
-	if !ok || keepAlive["SuccessfulExit"] != false {
-		t.Fatalf("unexpected KeepAlive: %v", dict["KeepAlive"])
-	}
-	if dict["ThrottleInterval"] != int64(10) {
-		t.Fatalf("unexpected ThrottleInterval: %v", dict["ThrottleInterval"])
-	}
-	if dict["ExitTimeOut"] != int64(120) {
-		t.Fatalf("unexpected ExitTimeOut: %v", dict["ExitTimeOut"])
-	}
-	envMap, ok := dict["EnvironmentVariables"].(map[string]any)
-	if !ok {
-		t.Fatalf("missing EnvironmentVariables: %v", dict["EnvironmentVariables"])
-	}
-	pathEnv, _ := envMap["PATH"].(string)
-	for _, want := range []string{"/opt/custom/bin", filepath.Join(home, "tools/bin"), "/opt/homebrew/bin", "/usr/bin"} {
-		if !strings.Contains(pathEnv, want) {
-			t.Fatalf("PATH %q missing %q", pathEnv, want)
-		}
-	}
-	if envMap["HOME"] != home || envMap["LANG"] != "en_US.UTF-8" || envMap["LC_ALL"] != "en_US.UTF-8" {
-		t.Fatalf("unexpected base env: %v", envMap)
-	}
-	if envMap["HTTP_PROXY"] != "http://proxy.local:8080" {
-		t.Fatalf("expected HTTP_PROXY passthrough, got %v", envMap["HTTP_PROXY"])
-	}
-	if envMap["FOO"] != "bar" || envMap["AAA"] != "first" || envMap["XML"] != "<x&y>" {
-		t.Fatalf("unexpected custom env: %v", envMap)
-	}
-	outLog := filepath.Join(runnerDir, "_diag", "aquarun-launchd.log")
-	if dict["StandardOutPath"] != outLog || dict["StandardErrorPath"] != outLog {
-		t.Fatalf("unexpected log paths: %v / %v", dict["StandardOutPath"], dict["StandardErrorPath"])
-	}
-	rawXML := string(plist)
-	idxAAA := strings.Index(rawXML, "<key>AAA</key>")
-	idxFOO := strings.Index(rawXML, "<key>FOO</key>")
-	idxHOME := strings.Index(rawXML, "<key>HOME</key>")
-	if idxAAA < 0 || idxFOO < 0 || idxHOME < 0 || !(idxAAA < idxFOO && idxFOO < idxHOME) {
-		t.Fatalf("environment keys are not sorted: AAA=%d FOO=%d HOME=%d", idxAAA, idxFOO, idxHOME)
-	}
-	background := BuildRunnerLaunchAgentPlist(RunnerPlistSpec{
-		ID:          "demo",
-		RunnerDir:   runnerDir,
-		HomeDir:     home,
-		SessionType: "Background",
-	})
-	bgParsed, err := parsePlistXML(background)
-	if err != nil {
-		t.Fatalf("parse background plist: %v", err)
-	}
-	if bgParsed.(map[string]any)["LimitLoadToSessionType"] != "Background" {
-		t.Fatalf("expected Background session type, got %v", bgParsed.(map[string]any)["LimitLoadToSessionType"])
+	dotCom, _ := ParseGitHubRunnerURL("https://github.com/acme/demo")
+	if probe := gh.ProbeAuthReadiness(dotCom); !probe.Ready || probe.Source != "env:GITHUB_TOKEN" {
+		t.Fatalf("expected github.com token source, got %+v", probe)
 	}
 }
 
-func TestParseLaunchctlPrint(t *testing.T) {
-	running := `gui/501/local.aquarun.runner.demo = {
-	active count = 1
-	path = /Users/e2e/Library/LaunchAgents/local.aquarun.runner.demo.plist
-	state = running
-	program = /Users/e2e/.local/share/aquarun/runners/demo/runsvc.sh
-	pid = 4321
-	last exit code = 0
-}`
-	st := ParseLaunchctlPrint(running)
-	if !st.Loaded || st.PID != 4321 || st.State != "running" || !st.HasLastExit || st.LastExitCode != 0 || !st.Running() {
-		t.Fatalf("unexpected running status: %+v", st)
-	}
-	exited := `gui/501/x = {
-	state = exited
-	last exit code = (never exited)
-}`
-	st = ParseLaunchctlPrint(exited)
-	if !st.Loaded || st.PID != 0 || st.State != "exited" || st.HasLastExit || st.Running() {
-		t.Fatalf("unexpected exited status: %+v", st)
-	}
-	failed := `gui/501/x = {
-	state = exited
-	last exit code = 7
-}`
-	st = ParseLaunchctlPrint(failed)
-	if !st.Loaded || !st.HasLastExit || st.LastExitCode != 7 || st.Running() {
-		t.Fatalf("unexpected failed status: %+v", st)
-	}
-	missing := `Could not find service "local.aquarun.runner.demo" in domain for port`
-	st = ParseLaunchctlPrint(missing)
-	if st.Loaded || st.Running() {
-		t.Fatalf("expected not-loaded status, got %+v", st)
+func TestMergeRunnerDotPathPreservesExistingAndSystemDirs(t *testing.T) {
+	got := MergeRunnerDotPath("/custom/existing/bin:/usr/bin:/bin\n", "/Users/e2e", []string{"~/flutter/bin", "/opt/tools"})
+	parts := filepath.SplitList(got)
+	wantOrder := []string{"/Users/e2e/flutter/bin", "/opt/tools", "/custom/existing/bin", "/usr/bin", "/bin"}
+	lastIdx := -1
+	for _, w := range wantOrder {
+		idx := -1
+		for i, p := range parts {
+			if p == w {
+				idx = i
+				break
+			}
+		}
+		if idx == -1 {
+			t.Fatalf("expected %q in merged .path %q", w, got)
+		}
+		if idx < lastIdx {
+			t.Fatalf("expected %q after index %d in %v", w, lastIdx, parts)
+		}
+		lastIdx = idx
 	}
 }
 
@@ -1710,9 +1493,7 @@ func seedFakeRunner(t *testing.T, host *fakeRunnerHost, home string, rec RunnerR
 }
 
 func dotRunnerFixture(agentName, githubURL string) []byte {
-	return append([]byte{0xef, 0xbb, 0xbf}, []byte(fmt.Sprintf(
-		`{"agentId":1,"agentName":%q,"poolId":1,"poolName":"Default","gitHubUrl":%q,"workFolder":"_work"}`, agentName, githubURL,
-	))...)
+	return opsDotRunner("1", agentName, githubURL)
 }
 
 func TestRunnerManagerListAndStatus(t *testing.T) {

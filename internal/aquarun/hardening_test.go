@@ -100,7 +100,20 @@ func TestContractSyncBackAdmissionJitterAndRFBCanary(t *testing.T) {
 		if err := syscall.Mkfifo(filepath.Join(src, "fifo"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		out, err := exec.Command("rsync", "-r", "-t", "--no-links", "--no-devices", "--no-specials", "--no-owner", "--no-group", src+"/", dst+"/").CombinedOutput()
+		prodArgs := BuildSyncBackArgs(src, dst, "out", "e2e", "")
+		if len(prodArgs) < 4 {
+			t.Fatalf("BuildSyncBackArgs returned too few args: %v", prodArgs)
+		}
+		var localRsyncArgs []string
+		for i := 0; i < len(prodArgs)-2; i++ {
+			if prodArgs[i] == "-e" {
+				i++
+				continue
+			}
+			localRsyncArgs = append(localRsyncArgs, prodArgs[i])
+		}
+		localRsyncArgs = append(localRsyncArgs, src+"/", dst+"/")
+		out, err := exec.Command("rsync", localRsyncArgs...).CombinedOutput()
 		if err != nil {
 			t.Fatalf("rsync failed: %v (%s)", err, string(out))
 		}

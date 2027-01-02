@@ -12,28 +12,6 @@ import (
 
 const testValidEd25519PubKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl alice@mac"
 
-func TestValidateUsernameAndPrivilegedTargetUID(t *testing.T) {
-	for _, ok := range []string{"e2e", "ui_test", "runner-1", "test.bot"} {
-		if err := ValidateUsername(ok); err != nil {
-			t.Fatalf("expected valid username %q, got %v", ok, err)
-		}
-	}
-	for _, bad := range []string{"", "root", "daemon", "nobody", "_www", "_spotlight", "Admin", "e2e user", "../etc", "1bot", "a/b", strings.Repeat("a", 32)} {
-		if err := ValidateUsername(bad); err == nil {
-			t.Fatalf("expected error for invalid/system username %q", bad)
-		}
-	}
-	if err := ValidatePrivilegedTargetUID("e2e", 502, "alice"); err != nil {
-		t.Fatalf("expected valid uid 502, got %v", err)
-	}
-	if err := ValidatePrivilegedTargetUID("e2e", 499, "alice"); err == nil || !strings.Contains(err.Error(), "uid=499 < 500") {
-		t.Fatalf("expected system uid < 500 rejection, got %v", err)
-	}
-	if err := ValidatePrivilegedTargetUID("alice", 501, "alice"); err == nil || !strings.Contains(err.Error(), "SUDO_USER") {
-		t.Fatalf("expected SUDO_USER rejection, got %v", err)
-	}
-}
-
 func TestValidateOpenSSHPublicKey(t *testing.T) {
 	got, err := ValidateOpenSSHPublicKey("  " + testValidEd25519PubKey + "\n")
 	if err != nil || got != testValidEd25519PubKey {

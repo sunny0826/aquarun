@@ -2,7 +2,6 @@ package aquarun
 
 import (
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -406,30 +405,19 @@ echo '<plist version="1.0"><dict><key>IOConsoleUsers</key><array><dict><key>kCGS
 	if err := os.WriteFile(filepath.Join(bin, "ioreg"), []byte(stub), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	stdoutR, stdoutW, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	stderrR, stderrW, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	oldOut, oldErr := os.Stdout, os.Stderr
-	os.Stdout, os.Stderr = stdoutW, stderrW
-	mgr := &RunnerManager{}
-	ensureErr := mgr.ensureAqua(RunnerModeOffscreen, "daemon")
-	os.Stdout, os.Stderr = oldOut, oldErr
-	_ = stdoutW.Close()
-	_ = stderrW.Close()
-	stdout, _ := io.ReadAll(stdoutR)
-	stderr, _ := io.ReadAll(stderrR)
+	var ensureErr error
+	_, stdout, stderr := captureTestStdio(t, func() int {
+		mgr := &RunnerManager{}
+		ensureErr = mgr.ensureAqua(RunnerModeOffscreen, "daemon")
+		return 0
+	})
 	if ensureErr != nil {
 		t.Fatalf("ensureAqua failed: %v (stderr=%s)", ensureErr, stderr)
 	}
 	if len(stdout) != 0 {
 		t.Fatalf("ensureAqua must not write to stdout: %q", stdout)
 	}
-	if !strings.Contains(string(stderr), "[aquarun] Already connected") {
+	if !strings.Contains(stderr, "[aquarun] Already connected") {
 		t.Fatalf("ensureAqua progress missing from stderr: %q", stderr)
 	}
 }

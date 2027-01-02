@@ -3,7 +3,6 @@ package aquarun
 import (
 	"bytes"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -69,12 +68,6 @@ func TestShiftLeftRunnerHookBinaryIntegrity(t *testing.T) {
 
 		home := "/Users/e2e"
 		host := newFakeHost(RunnerModeOffscreen, "e2e", 502, home)
-		host.runFn = func(cmd string, stdin []byte) ([]byte, error) {
-			if strings.Contains(cmd, tmpBin) {
-				return []byte("ok"), nil
-			}
-			return []byte("ok"), nil
-		}
 		dir := RunnerInstallDir(home, "inferyard-64g-arm64")
 		seedFakeRunner(t, host, home, RunnerRecord{
 			ID:          "inferyard-64g-arm64",
@@ -194,12 +187,7 @@ func TestShiftLeftRunnerHookBinaryIntegrity(t *testing.T) {
 		host := newFakeHost(RunnerModeOffscreen, "e2e", 502, home)
 		missingBin := "/private/tmp/aquarun-verify-f82eb6c"
 		liveTmpBin := createEphemeralVerifyBinary(t, "aquarun-verify-live")
-		host.runFn = func(cmd string, stdin []byte) ([]byte, error) {
-			if strings.Contains(cmd, missingBin) {
-				return nil, fmt.Errorf("missing %s", missingBin)
-			}
-			return []byte("ok"), nil
-		}
+		_ = host.WriteFile(liveTmpBin, []byte("#!/bin/sh\n"), 0o755)
 
 		brokenDir := RunnerInstallDir(home, "inferyard-64g-arm64")
 		seedFakeRunner(t, host, home, RunnerRecord{
@@ -239,7 +227,7 @@ func TestShiftLeftRunnerHookBinaryIntegrity(t *testing.T) {
 
 		localHost := newFakeHost(RunnerModeHost, "xd", 501, "/Users/xd")
 		gh := &GitHubClient{GHTokenFn: func(string) (string, error) { return "gh-token", nil }}
-		mgr, _ := newOpsManager(t, map[string]*fakeRunnerHost{
+		mgr, _ := newFakeManager(t, map[string]*fakeRunnerHost{
 			RunnerModeOffscreen: host,
 			RunnerModeHost:      localHost,
 		}, gh)
@@ -295,12 +283,6 @@ func TestShiftLeftRunnerHookBinaryIntegrity(t *testing.T) {
 		host := newFakeHost(RunnerModeOffscreen, "e2e", 502, home)
 		missingBin := "/private/tmp/aquarun-verify-f82eb6c"
 		persistentBin := "/usr/local/bin/aquarun"
-		host.runFn = func(cmd string, stdin []byte) ([]byte, error) {
-			if strings.Contains(cmd, missingBin) {
-				return nil, fmt.Errorf("missing %s", missingBin)
-			}
-			return []byte("ok"), nil
-		}
 
 		idleDir := RunnerInstallDir(home, "idle-broken")
 		seedFakeRunner(t, host, home, RunnerRecord{
@@ -339,7 +321,7 @@ func TestShiftLeftRunnerHookBinaryIntegrity(t *testing.T) {
 
 		localHost := newFakeHost(RunnerModeHost, "xd", 501, "/Users/xd")
 		gh := &GitHubClient{GHTokenFn: func(string) (string, error) { return "gh-token", nil }}
-		mgr, _ := newOpsManager(t, map[string]*fakeRunnerHost{
+		mgr, _ := newFakeManager(t, map[string]*fakeRunnerHost{
 			RunnerModeOffscreen: host,
 			RunnerModeHost:      localHost,
 		}, gh)
@@ -352,13 +334,17 @@ func TestShiftLeftRunnerHookBinaryIntegrity(t *testing.T) {
 		if err != nil {
 			t.Fatalf("DoctorFix failed: %v", err)
 		}
-		idleStart := string(host.files[RunnerStartHookScriptPath(idleDir)])
-		if !strings.Contains(idleStart, persistentBin) || strings.Contains(idleStart, missingBin) {
-			t.Fatalf("DoctorFix must repair idle runner hooks to %s, got:\n%s", persistentBin, idleStart)
+		if gotBin, ok := ParseRunnerHookBinary(host.files[RunnerStartHookScriptPath(idleDir)]); !ok || gotBin != persistentBin {
+			t.Fatalf("DoctorFix must repair idle runner start hook to %s, got (%q, ok=%t)", persistentBin, gotBin, ok)
 		}
-		busyStart := string(host.files[RunnerStartHookScriptPath(busyDir)])
-		if !strings.Contains(busyStart, missingBin) {
-			t.Fatalf("DoctorFix must not mutate hooks of a busy runner, got:\n%s", busyStart)
+		if gotBin, ok := ParseRunnerHookBinary(host.files[RunnerCompleteHookScriptPath(idleDir)]); !ok || gotBin != persistentBin {
+			t.Fatalf("DoctorFix must repair idle runner complete hook to %s, got (%q, ok=%t)", persistentBin, gotBin, ok)
+		}
+		if gotBin, ok := ParseRunnerHookBinary(host.files[RunnerStartHookScriptPath(busyDir)]); !ok || gotBin != missingBin {
+			t.Fatalf("DoctorFix must not mutate start hook of a busy runner, got (%q, ok=%t)", gotBin, ok)
+		}
+		if gotBin, ok := ParseRunnerHookBinary(host.files[RunnerCompleteHookScriptPath(busyDir)]); !ok || gotBin != missingBin {
+			t.Fatalf("DoctorFix must not mutate complete hook of a busy runner, got (%q, ok=%t)", gotBin, ok)
 		}
 		if len(after.Fixed) == 0 || !strings.Contains(strings.Join(after.Fixed, "\n"), "idle-broken") {
 			t.Fatalf("expected DoctorFix report.Fixed to include idle-broken, got %v", after.Fixed)
@@ -510,7 +496,7 @@ func TestShiftLeftRunnerHookBinaryIntegrity(t *testing.T) {
 		host.launchd[WatchdogLabel] = LaunchdStatus{Loaded: true, PID: 9002, State: "running"}
 
 		gh := &GitHubClient{GHTokenFn: func(string) (string, error) { return "gh-token", nil }}
-		mgr, _ := newOpsManager(t, map[string]*fakeRunnerHost{RunnerModeHost: host}, gh)
+		mgr, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeHost: host}, gh)
 		mgr.WatchdogHost = host
 		mgr.AquarunBin = "/usr/local/bin/aquarun"
 		mgr.Sleep = func(time.Duration) {}
@@ -553,12 +539,7 @@ func TestShiftLeftRunnerHookBinaryIntegrity(t *testing.T) {
 		host := newFakeHost(RunnerModeOffscreen, "e2e", 502, home)
 		missingBin := "/private/tmp/aquarun-verify-f82eb6c"
 		persistentBin := "/Users/xd/.local/bin/aquarun"
-		host.runFn = func(cmd string, stdin []byte) ([]byte, error) {
-			if strings.Contains(cmd, missingBin) {
-				return nil, fmt.Errorf("missing %s", missingBin)
-			}
-			return []byte("ok"), nil
-		}
+		_ = host.WriteFile(persistentBin, []byte("#!/bin/sh\n"), 0o755)
 
 		idleDir := RunnerInstallDir(home, "inferyard-64g-arm64")
 		seedFakeRunner(t, host, home, RunnerRecord{
@@ -604,11 +585,17 @@ func TestShiftLeftRunnerHookBinaryIntegrity(t *testing.T) {
 		if len(refreshed) != 1 || refreshed[0] != "inferyard-64g-arm64" {
 			t.Fatalf("expected only idle runner refreshed, got %v (out=%q)", refreshed, out.String())
 		}
-		if !strings.Contains(string(host.files[RunnerStartHookScriptPath(idleDir)]), persistentBin) {
-			t.Fatalf("expected idle runner hook refreshed to %s, got:\n%s", persistentBin, string(host.files[RunnerStartHookScriptPath(idleDir)]))
+		if gotBin, ok := ParseRunnerHookBinary(host.files[RunnerStartHookScriptPath(idleDir)]); !ok || gotBin != persistentBin {
+			t.Fatalf("expected idle runner start hook refreshed to %s, got (%q, ok=%t)", persistentBin, gotBin, ok)
 		}
-		if !strings.Contains(string(host.files[RunnerStartHookScriptPath(busyDir)]), missingBin) {
-			t.Fatalf("busy runner hook must not be mutated during upgrade")
+		if gotBin, ok := ParseRunnerHookBinary(host.files[RunnerCompleteHookScriptPath(idleDir)]); !ok || gotBin != persistentBin {
+			t.Fatalf("expected idle runner complete hook refreshed to %s, got (%q, ok=%t)", persistentBin, gotBin, ok)
+		}
+		if gotBin, ok := ParseRunnerHookBinary(host.files[RunnerStartHookScriptPath(busyDir)]); !ok || gotBin != missingBin {
+			t.Fatalf("busy runner start hook must not be mutated during upgrade, got (%q, ok=%t)", gotBin, ok)
+		}
+		if gotBin, ok := ParseRunnerHookBinary(host.files[RunnerCompleteHookScriptPath(busyDir)]); !ok || gotBin != missingBin {
+			t.Fatalf("busy runner complete hook must not be mutated during upgrade, got (%q, ok=%t)", gotBin, ok)
 		}
 		if !strings.Contains(out.String(), "busy runner aquarun") {
 			t.Fatalf("expected warning for skipped busy runner, got %q", out.String())
@@ -787,6 +774,58 @@ func TestShiftLeftRunnerHookBinaryIntegrity(t *testing.T) {
 		}
 		if !foundRepairEvent {
 			t.Fatalf("watchdog repair must emit audit event, got %+v", events)
+		}
+	})
+
+	t.Run("persistent_missing_watchdog_binary_detected_and_repaired", func(t *testing.T) {
+		home := "/Users/xd"
+		host := newFakeHost(RunnerModeHost, "xd", 501, home)
+		deletedPersistent := "/usr/local/bin/deleted-aquarun"
+		badWD := BuildWatchdogLaunchAgentPlist(WatchdogPlistSpec{
+			BinaryPath:   deletedPersistent,
+			HomeDir:      home,
+			IntervalSec:  60,
+			KeepAwake:    true,
+			AquaWatchdog: true,
+			LogPath:      WatchdogLogPath(home),
+		})
+		_ = host.WriteFile(WatchdogPlistPath(home), badWD, 0o644)
+		wdStateRaw, _ := jsonMarshalIndentNewline(WatchdogState{
+			PID:                 9010,
+			IntervalSec:         60,
+			KeepAwakeEnabled:    true,
+			AquaWatchdogEnabled: true,
+		})
+		_ = host.WriteFile(WatchdogStatePath(home), wdStateRaw, 0o600)
+		host.launchd[WatchdogLabel] = LaunchdStatus{Loaded: true, PID: 9010, State: "running"}
+
+		gh := &GitHubClient{GHTokenFn: func(string) (string, error) { return "gh-token", nil }}
+		mgr, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeHost: host}, gh)
+		mgr.WatchdogHost = host
+		mgr.AquarunBin = "/usr/local/bin/aquarun"
+		mgr.Sleep = func(time.Duration) {}
+
+		report, err := mgr.Doctor()
+		if err != nil {
+			t.Fatalf("Doctor failed: %v", err)
+		}
+		if report.OK || report.ExitCode() != 1 {
+			t.Fatalf("Doctor must FAIL when watchdog plist points to missing persistent binary: %+v", report.Checks)
+		}
+		wdChk := findDoctorCheck(report.Checks, "Aqua watchdog")
+		if wdChk == nil || wdChk.Status != "FAIL" || !strings.Contains(wdChk.Detail, deletedPersistent) {
+			t.Fatalf("expected Aqua watchdog FAIL naming %s, got %+v", deletedPersistent, wdChk)
+		}
+
+		fixedReport, err := mgr.DoctorFix()
+		if err != nil {
+			t.Fatalf("DoctorFix failed: %v", err)
+		}
+		if !fixedReport.OK || fixedReport.ExitCode() != 0 {
+			t.Fatalf("DoctorFix must repair missing persistent watchdog binary, got %+v", fixedReport)
+		}
+		if gotBin := parseWatchdogPlistBinaryForTest(t, host.files[WatchdogPlistPath(home)]); gotBin != "/usr/local/bin/aquarun" {
+			t.Fatalf("expected repaired watchdog binary /usr/local/bin/aquarun, got %q", gotBin)
 		}
 	})
 }

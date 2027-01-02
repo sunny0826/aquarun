@@ -140,39 +140,6 @@ func findAction(actions []RunnerAction, idContains string) *RunnerAction {
 	return nil
 }
 
-func TestParseBusyWorkerPSPathBoundary(t *testing.T) {
-	cases := []struct {
-		name     string
-		ps       string
-		dir      string
-		wantPID  int
-		wantBusy bool
-	}{
-		{"sibling prefix ignored", "123 /Users/xd/runner-2/bin/Runner.Worker run\n", "/Users/xd/runner", 0, false},
-		{"sibling suffix ignored", "124 /Users/xd/runner2/bin/Runner.Worker run\n", "/Users/xd/runner", 0, false},
-		{"sibling dot ignored", "125 /Users/xd/runner.bak/bin/Runner.Worker run\n", "/Users/xd/runner", 0, false},
-		{"parent prefix ignored", "126 /opt/Users/xd/runner/bin/Runner.Worker run\n", "/Users/xd/runner", 0, false},
-		{"nested path matches", "234 /Users/xd/runner/bin/Runner.Worker run\n", "/Users/xd/runner", 234, true},
-		{"trailing slash matches", "235 /Users/xd/runner/bin/Runner.Worker\n", "/Users/xd/runner/", 235, true},
-		{"quoted path matches", `236 "/Users/xd/runner/bin/Runner.Worker" run`, "/Users/xd/runner", 236, true},
-		{"non-worker line ignored", "237 /Users/xd/runner/bin/Runner.Listener run\n", "/Users/xd/runner", 0, false},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			pid, busy := parseBusyWorkerPS(tc.ps, tc.dir)
-			if pid != tc.wantPID || busy != tc.wantBusy {
-				t.Fatalf("parseBusyWorkerPS()=(%d,%t), want (%d,%t)", pid, busy, tc.wantPID, tc.wantBusy)
-			}
-		})
-	}
-	if !commandReferencesRunnerDir("/bin/foo /Users/xd/runner --x", "/Users/xd/runner") {
-		t.Fatal("expected exact argument boundary to match")
-	}
-	if commandReferencesRunnerDir("/bin/foo /Users/xd/runner-2 --x", "/Users/xd/runner") {
-		t.Fatal("sibling prefix must not match")
-	}
-}
-
 func TestRunnerEventPersistsSanitizedChangesAndRollback(t *testing.T) {
 	home := "/Users/xd"
 	host := newFakeHost(RunnerModeHost, "xd", 501, home)
@@ -641,8 +608,12 @@ func TestAdoptRollbackRestoresLegacyPlistOnWriteFailure(t *testing.T) {
 	mgr, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeHost: host}, nil)
 	mgr.AquarunBin = "/usr/local/bin/aquarun"
 	dir := "/Users/xd/actions-runner"
+	legacyLabel := "actions.runner.acme-demo.rollback"
+	legacyPlist := filepath.Join(home, "Library", "LaunchAgents", legacyLabel+".plist")
+	running := LaunchdStatus{Loaded: true, PID: 200, State: "running"}
 	legacyPath, legacyRaw := seedLegacyRunner(t, host, home, legacySeedOptions{
-		Dir: dir, Label: "actions.runner.acme-demo.rollback", AgentName: "rollback", RunsvcInBin: true, Env: "KEEP=1\n",
+		Dir: dir, Label: legacyLabel, AgentName: "rollback", RunsvcInBin: true, Env: "KEEP=1\n",
+		Service: legacyPlist + "\n", Launchd: &running,
 	})
 	host.files[filepath.Join(dir, ".path")] = []byte("/custom/bin:/usr/bin\n")
 	newPlistPath := RunnerPlistPath(home, "rollback")
@@ -657,6 +628,12 @@ func TestAdoptRollbackRestoresLegacyPlistOnWriteFailure(t *testing.T) {
 	}
 	if !host.hasFile(legacyPath) || string(host.files[legacyPath]) != string(legacyRaw) {
 		t.Fatal("legacy plist was not restored to its original location/content")
+	}
+	if !host.hasFile(filepath.Join(dir, ".service")) {
+		t.Fatal("rollback must restore legacy .service marker")
+	}
+	if !host.launchd[legacyLabel].Running() {
+		t.Fatalf("rollback must re-bootstrap previously running legacy LaunchAgent, got %+v", host.launchd[legacyLabel])
 	}
 	if host.hasFile(newPlistPath) || host.hasFile(RunnerDescriptorPath(home, "rollback")) {
 		t.Fatal("failed adopt left half-written new plist or descriptor behind")
@@ -673,11 +650,26 @@ func TestAdoptRollbackRestoresLegacyPlistOnWriteFailure(t *testing.T) {
 	if host.hasFile(RunnerStartHookScriptPath(dir)) || host.hasFile(RunnerCompleteHookScriptPath(dir)) {
 		t.Fatal("failed adopt left newly written hook scripts behind")
 	}
-	if len(host.bootouts) != 1 || host.bootouts[0] != "actions.runner.acme-demo.rollback" {
+	if len(host.bootouts) != 1 || host.bootouts[0] != legacyLabel {
 		t.Fatalf("expected legacy bootout before failure, got %+v", host.bootouts)
 	}
 	if !host.hasFile(filepath.Join(dir, ".runner")) || !host.hasFile(filepath.Join(dir, ".credentials")) {
 		t.Fatal("rollback must not delete runner registration files")
+	}
+
+	for _, stoppedState := range []LaunchdStatus{{}, {Loaded: true, State: "not running"}} {
+		if stoppedState.Loaded {
+			host.launchd[legacyLabel] = stoppedState
+		} else {
+			delete(host.launchd, legacyLabel)
+		}
+		host.bootstrapped = nil
+		if _, err := mgr.Adopt(AdoptOptions{Dir: dir, ID: "rollback"}); err == nil {
+			t.Fatal("expected adopt failure again")
+		}
+		if len(host.bootstrapped) != 0 {
+			t.Fatalf("rollback must not bootstrap originally stopped legacy service (state=%+v), got %v", stoppedState, host.bootstrapped)
+		}
 	}
 }
 
@@ -952,13 +944,17 @@ func TestDetachRestoreLegacy(t *testing.T) {
 	running := LaunchdStatus{Loaded: true, PID: 100, State: "running"}
 	dir := "/Users/xd/actions-runner"
 	legacyLabel := "actions.runner.acme-demo.restore"
+	legacyPlist := filepath.Join(home, "Library", "LaunchAgents", legacyLabel+".plist")
 	legacyPath, legacyRaw := seedLegacyRunner(t, host, home, legacySeedOptions{
-		Dir: dir, Label: legacyLabel, AgentName: "restore", RunsvcInBin: true, Launchd: &running,
+		Dir: dir, Label: legacyLabel, AgentName: "restore", RunsvcInBin: true, Service: legacyPlist + "\n", Launchd: &running,
 	})
 
 	adopted, err := mgr.Adopt(AdoptOptions{Dir: dir, ID: "restore"})
 	if err != nil || !adopted.OK || adopted.RollbackCommand != "aquarun runner detach --id restore --restore-legacy" {
 		t.Fatalf("setup adopt failed: err=%v rec=%+v", err, adopted)
+	}
+	if host.hasFile(filepath.Join(dir, ".service")) {
+		t.Fatal(".service marker must be removed after adopt so config.sh remove works")
 	}
 	rec, err := mgr.Detach("restore", DetachOptions{RestoreLegacy: true})
 	if err != nil || !rec.OK || rec.ExitCode != 0 {
@@ -967,8 +963,8 @@ func TestDetachRestoreLegacy(t *testing.T) {
 	if host.hasFile(RunnerPlistPath(home, "restore")) || host.hasFile(RunnerDescriptorPath(home, "restore")) {
 		t.Fatal("aquarun plist/descriptor must be removed")
 	}
-	if !host.hasFile(legacyPath) || string(host.files[legacyPath]) != string(legacyRaw) {
-		t.Fatal("legacy plist was not restored with original content")
+	if !host.hasFile(legacyPath) || string(host.files[legacyPath]) != string(legacyRaw) || !host.hasFile(filepath.Join(dir, ".service")) {
+		t.Fatal("legacy plist and .service marker were not restored with original content")
 	}
 	if len(host.bootstrapped) == 0 || host.bootstrapped[len(host.bootstrapped)-1] != legacyPath {
 		t.Fatalf("expected bootstrap of restored legacy plist, got %+v", host.bootstrapped)

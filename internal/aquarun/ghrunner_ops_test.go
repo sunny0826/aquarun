@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -13,11 +14,6 @@ import (
 	"testing"
 	"time"
 )
-
-func newOpsManager(t *testing.T, hosts map[string]*fakeRunnerHost, gh *GitHubClient) (*RunnerManager, string) {
-	t.Helper()
-	return newFakeManager(t, hosts, gh)
-}
 
 func opsDotRunner(agentID, agentName, githubURL string) []byte {
 	id := strings.TrimSpace(agentID)
@@ -68,7 +64,7 @@ func TestRunnerUpdateCheckDryRunAndApply(t *testing.T) {
 	host := newFakeHost(RunnerModeHost, "e2e", 501, home)
 	tarBytes := makeRunnerTarGz(t)
 	gh, downloads := newReleaseGitHubForOps(t, tarBytes)
-	mgr, _ := newOpsManager(t, map[string]*fakeRunnerHost{RunnerModeHost: host}, gh)
+	mgr, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeHost: host}, gh)
 
 	running := LaunchdStatus{Loaded: true, PID: 100, State: "running"}
 	dir := RunnerInstallDir(home, "alpha")
@@ -209,7 +205,7 @@ func TestRunnerUpdatePendingAquaOffscreen(t *testing.T) {
 	hostLocal := newFakeHost(RunnerModeHost, "xd", 501, "/Users/xd")
 	tarBytes := makeRunnerTarGz(t)
 	gh, _ := newReleaseGitHubForOps(t, tarBytes)
-	mgr, _ := newOpsManager(t, map[string]*fakeRunnerHost{RunnerModeHost: hostLocal, RunnerModeOffscreen: hostOff}, gh)
+	mgr, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeHost: hostLocal, RunnerModeOffscreen: hostOff}, gh)
 	mgr.FlagMode = RunnerModeOffscreen
 
 	dir := RunnerInstallDir(home, "off-up")
@@ -240,7 +236,7 @@ func TestRunnerUpdatePendingAquaOffscreen(t *testing.T) {
 func TestRunnerCleanDiagWorkAndCache(t *testing.T) {
 	home := "/Users/e2e"
 	host := newFakeHost(RunnerModeHost, "e2e", 501, home)
-	mgr, _ := newOpsManager(t, map[string]*fakeRunnerHost{RunnerModeHost: host}, nil)
+	mgr, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeHost: host}, nil)
 
 	dir := RunnerInstallDir(home, "alpha")
 	seedFakeRunner(t, host, home, RunnerRecord{ID: "alpha", Dir: dir, Mode: RunnerModeHost}, seedRunnerOptions{
@@ -381,7 +377,7 @@ func TestRunnerCleanDiagWorkAndCache(t *testing.T) {
 func TestRunnerCleanRejectsUnsafeRunnerDir(t *testing.T) {
 	home := "/Users/e2e"
 	host := newFakeHost(RunnerModeHost, "e2e", 501, home)
-	mgr, _ := newOpsManager(t, map[string]*fakeRunnerHost{RunnerModeHost: host}, nil)
+	mgr, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeHost: host}, nil)
 	if err := WriteRunnerRecord(host, home, RunnerRecord{ID: "bad", Dir: "/Users", Mode: RunnerModeHost, User: "e2e"}); err != nil {
 		t.Fatal(err)
 	}
@@ -406,7 +402,7 @@ func healthyDoctorFixture(t *testing.T) (*RunnerManager, *fakeRunnerHost) {
 	})
 	seedExecutableRunsvc(host, dir)
 	gh := &GitHubClient{GHTokenFn: func(string) (string, error) { return "gh-token", nil }}
-	mgr, _ := newOpsManager(t, map[string]*fakeRunnerHost{RunnerModeHost: host}, gh)
+	mgr, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeHost: host}, gh)
 	return mgr, host
 }
 
@@ -433,7 +429,7 @@ func TestRunnerDoctorHealthyAndWarnings(t *testing.T) {
 	home := "/Users/e2e"
 	badHost := newFakeHost(RunnerModeHost, "e2e", 501, home)
 	seedFakeRunner(t, badHost, home, RunnerRecord{ID: "broken", Dir: RunnerInstallDir(home, "broken"), Mode: RunnerModeHost}, seedRunnerOptions{})
-	badMgr, _ := newOpsManager(t, map[string]*fakeRunnerHost{RunnerModeHost: badHost}, &GitHubClient{GHTokenFn: func(string) (string, error) { return "gh-token", nil }})
+	badMgr, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeHost: badHost}, &GitHubClient{GHTokenFn: func(string) (string, error) { return "gh-token", nil }})
 	badReport, err := badMgr.Doctor()
 	if err != nil || badReport.OK || badReport.ExitCode() != 1 {
 		t.Fatalf("expected FAIL report: err=%v report=%+v", err, badReport)
@@ -490,7 +486,7 @@ func TestRunnerDoctorHealthyAndWarnings(t *testing.T) {
 	})
 	seedExecutableRunsvc(offHost, offDir)
 	hostLocal := newFakeHost(RunnerModeHost, "xd", 501, "/Users/xd")
-	offMgr, _ := newOpsManager(t, map[string]*fakeRunnerHost{RunnerModeHost: hostLocal, RunnerModeOffscreen: offHost}, &GitHubClient{GHTokenFn: func(string) (string, error) { return "gh-token", nil }})
+	offMgr, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeHost: hostLocal, RunnerModeOffscreen: offHost}, &GitHubClient{GHTokenFn: func(string) (string, error) { return "gh-token", nil }})
 	offMgr.FlagMode = RunnerModeOffscreen
 	offReport, err := offMgr.Doctor()
 	if err != nil || !offReport.OK {
@@ -613,7 +609,7 @@ func TestRunnerRemoteReconcile(t *testing.T) {
 		HTTPClient: srv.Client(),
 		GHTokenFn:  func(host string) (string, error) { return "remote-token", nil },
 	}
-	mgr, _ := newOpsManager(t, map[string]*fakeRunnerHost{RunnerModeHost: host}, gh)
+	mgr, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeHost: host}, gh)
 	rec, err := mgr.List(ListOptions{Remote: true})
 	if err != nil || !rec.OK || len(rec.Runners) != 4 {
 		t.Fatalf("remote list failed: err=%v rec=%+v", err, rec)
@@ -653,7 +649,7 @@ func TestRunnerRemoteReconcile(t *testing.T) {
 		t.Fatalf("expected status --remote call, got %d repo calls", repoCalls.Load())
 	}
 
-	noAuthMgr, _ := newOpsManager(t, map[string]*fakeRunnerHost{RunnerModeHost: host}, &GitHubClient{
+	noAuthMgr, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeHost: host}, &GitHubClient{
 		HTTPClient: srv.Client(),
 		GHTokenFn:  func(string) (string, error) { return "", errors.New("no github token") },
 	})
@@ -864,5 +860,85 @@ func TestUpdateFailsFastBeforeBootoutWhenIsolatedDirCreationFails(t *testing.T) 
 	}
 	if !base.launchd[RunnerLabelForID("iso-fail")].Running() {
 		t.Fatalf("Update stopped runner despite pre-bootout isolated dir failure: %+v", base.launchd[RunnerLabelForID("iso-fail")])
+	}
+}
+
+func TestExplicitModeNeverFallsBackToOtherHost(t *testing.T) {
+	hostHome := "/Users/alice"
+	host := newFakeHost(RunnerModeHost, "alice", 501, hostHome)
+	dir := RunnerInstallDir(hostHome, "shared-id")
+	seedFakeRunner(t, host, hostHome, RunnerRecord{ID: "shared-id", Dir: dir, Mode: RunnerModeHost}, seedRunnerOptions{
+		createDir: true, createPlist: true,
+	})
+	workFile := filepath.Join(dir, "_work", "keep.txt")
+	host.files[workFile] = []byte("important")
+	host.dirs[filepath.Join(dir, "_work")] = true
+
+	mgr, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeHost: host}, nil)
+	mgr.FlagMode = RunnerModeOffscreen
+	mgr.HostFactory = func(mode string) (RunnerHost, error) {
+		if mode == RunnerModeOffscreen {
+			return nil, errors.New("offscreen user unreachable")
+		}
+		return host, nil
+	}
+
+	if rec, err := mgr.Clean(CleanOptions{ID: "shared-id", Work: true}); err == nil || rec.OK {
+		t.Fatalf("explicit offscreen clean must fail when offscreen host is unreachable: rec=%+v err=%v", rec, err)
+	}
+	if !host.hasFile(workFile) {
+		t.Fatal("host _work directory was deleted despite explicit --mode offscreen")
+	}
+	if rec, err := mgr.Remove("shared-id", RemoveOptions{Force: true}); err == nil || rec.OK {
+		t.Fatalf("explicit offscreen remove must fail when offscreen host is unreachable: rec=%+v err=%v", rec, err)
+	}
+	if !host.hasFile(RunnerDescriptorPath(hostHome, "shared-id")) {
+		t.Fatal("host runner descriptor was deleted despite explicit --mode offscreen")
+	}
+}
+
+func TestUpdateAndRemoveRecheckBusyAfterNetworkCall(t *testing.T) {
+	home := "/Users/alice"
+	host := newFakeHost(RunnerModeHost, "alice", 501, home)
+	dir := RunnerInstallDir(home, "race-app")
+	seedFakeRunner(t, host, home, RunnerRecord{ID: "race-app", Dir: dir, Mode: RunnerModeHost}, seedRunnerOptions{
+		createDir:   true,
+		createPlist: true,
+		dotRunner:   opsDotRunner("11", "race-agent", "https://github.com/acme/demo"),
+		launchd:     &LaunchdStatus{Loaded: true, PID: 300, State: "running"},
+	})
+	host.files[filepath.Join(dir, "config.sh")] = []byte("#!/bin/sh\n")
+	gh, _ := newReleaseGitHubForOps(t, makeRunnerTarGz(t))
+	baseRT := gh.HTTPClient.Transport
+	gh.HTTPClient.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if strings.HasPrefix(r.URL.Path, "/download/") {
+			host.busy[dir] = 999
+		}
+		return baseRT.RoundTrip(r)
+	})
+	mgr, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeHost: host}, gh)
+	rec, err := mgr.Update(UpdateOptions{ID: "race-app"})
+	if !errors.Is(err, ErrRunnerBusy) || rec.ExitCode != 3 || len(host.bootouts) != 0 {
+		t.Fatalf("update must abort with busy rc=3 before bootout: err=%v rc=%d bootouts=%v", err, rec.ExitCode, host.bootouts)
+	}
+
+	delete(host.busy, dir)
+	ghRemove := &GitHubClient{
+		GHTokenFn: func(string) (string, error) { return "gh_test", nil },
+		HTTPClient: &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				host.busy[dir] = 1001
+				return &http.Response{
+					StatusCode: http.StatusCreated,
+					Body:       io.NopCloser(strings.NewReader(`{"token":"rm-tok-race"}`)),
+					Header:     make(http.Header),
+				}, nil
+			}),
+		},
+	}
+	mgr.GitHub = ghRemove
+	rmRec, rmErr := mgr.Remove("race-app", RemoveOptions{})
+	if !errors.Is(rmErr, ErrRunnerBusy) || rmRec.ExitCode != 3 || len(host.bootouts) != 0 {
+		t.Fatalf("remove must abort with busy rc=3 before bootout: err=%v rc=%d bootouts=%v", rmErr, rmRec.ExitCode, host.bootouts)
 	}
 }

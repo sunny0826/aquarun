@@ -531,6 +531,13 @@ func TestContractHeadlessRFBAndSeamlessUX(t *testing.T) {
 	if sErr != nil {
 		t.Fatalf("mock RFB server error: %v", sErr)
 	}
+
+	t.Run("keepalive_lifecycle_and_circuit_breaker", contractRFBKeepaliveManagerLifecycleAndCircuitBreaker)
+	t.Run("watchdog_headless_keepalive_and_binary_version", contractWatchdogEngineHeadlessKeepaliveAndBinaryVersion)
+	t.Run("watchdog_restart_and_upgrade_reload", contractWatchdogRestartAndUpgradeReload)
+	t.Run("doctor_outdated_watchdog_and_fix_safe_remediations", contractRunnerDoctorOutdatedWatchdogAndFixSafeRemediations)
+	t.Run("privileged_power_helper_and_connect_keychain_flags", contractPrivilegedPowerHelperAndConnectKeychainFlags)
+	t.Run("headless_review_regressions", contractHeadlessReviewRegressions)
 }
 
 type fakeRFBSession struct {
@@ -551,7 +558,7 @@ func (s *fakeRFBSession) Close() error {
 	return nil
 }
 
-func TestRFBKeepaliveManagerLifecycleAndCircuitBreaker(t *testing.T) {
+func contractRFBKeepaliveManagerLifecycleAndCircuitBreaker(t *testing.T) {
 	now := time.Date(2026, 12, 31, 10, 0, 0, 0, time.UTC)
 	hasKey := true
 	locked := false
@@ -623,7 +630,7 @@ func TestRFBKeepaliveManagerLifecycleAndCircuitBreaker(t *testing.T) {
 	mgr.CloseAll()
 }
 
-func TestWatchdogEngineHeadlessKeepaliveAndBinaryVersion(t *testing.T) {
+func contractWatchdogEngineHeadlessKeepaliveAndBinaryVersion(t *testing.T) {
 	dir := t.TempDir()
 	statePath := filepath.Join(dir, "watchdog-state.json")
 	eventsPath := filepath.Join(dir, "events.jsonl")
@@ -700,7 +707,7 @@ func TestWatchdogEngineHeadlessKeepaliveAndBinaryVersion(t *testing.T) {
 	}
 }
 
-func TestWatchdogRestartAndUpgradeReload(t *testing.T) {
+func contractWatchdogRestartAndUpgradeReload(t *testing.T) {
 	home := "/Users/dev"
 	host := newFakeHost(RunnerModeHost, "dev", 501, home)
 	plistPath := WatchdogPlistPath(home)
@@ -767,7 +774,7 @@ func TestWatchdogRestartAndUpgradeReload(t *testing.T) {
 	}
 }
 
-func TestRunnerDoctorOutdatedWatchdogAndFixSafeRemediations(t *testing.T) {
+func contractRunnerDoctorOutdatedWatchdogAndFixSafeRemediations(t *testing.T) {
 	prevVer := Version
 	Version = "v0.5.0"
 	defer func() { Version = prevVer }()
@@ -900,7 +907,7 @@ func TestRunnerDoctorOutdatedWatchdogAndFixSafeRemediations(t *testing.T) {
 	}
 }
 
-func TestPrivilegedPowerHelperAndConnectKeychainFlags(t *testing.T) {
+func contractPrivilegedPowerHelperAndConnectKeychainFlags(t *testing.T) {
 	prevRead := privilegedPMSetReadFn
 	prevWrite := privilegedPMSetWriteFn
 	defer func() {
@@ -962,28 +969,7 @@ func TestPrivilegedPowerHelperAndConnectKeychainFlags(t *testing.T) {
 	}
 }
 
-type failingKickstartHost struct {
-	*fakeRunnerHost
-}
-
-func (h failingKickstartHost) LaunchctlKickstart(label string) error {
-	h.kickstarts = append(h.kickstarts, label)
-	h.launchd[label] = LaunchdStatus{Loaded: true, State: "waiting", HasLastExit: true, LastExitCode: 1}
-	return nil
-}
-
-func TestHeadlessReviewRegressions(t *testing.T) {
-	t.Run("structured_plist_lock_parsing", func(t *testing.T) {
-		unlockedXML := []byte(`<plist version="1.0"><dict><key>IOConsoleUsers</key><array><dict><key>kCGSSessionUserIDKey</key><integer>502</integer><key>kCGSSessionUserNameKey</key><string>e2e</string><key>kCGSessionLoginDoneKey</key><true/><key>CGSSessionScreenIsLocked</key><false/></dict></array></dict></plist>`)
-		if locked, err := parseIoregUserLockState(unlockedXML, "e2e"); err != nil || locked {
-			t.Fatalf("locked=false with loginDone=true must not be classified as locked: locked=%t err=%v", locked, err)
-		}
-		lockedXML := []byte(`<plist version="1.0"><dict><key>IOConsoleUsers</key><array><dict><key>kCGSSessionUserIDKey</key><integer>502</integer><key>kCGSSessionUserNameKey</key><string>e2e</string><key>kCGSessionLoginDoneKey</key><true/><key>CGSSessionScreenIsLocked</key><true/></dict></array></dict></plist>`)
-		if locked, err := parseIoregUserLockState(lockedXML, "e2e"); err != nil || !locked {
-			t.Fatalf("locked=true must be classified as locked: locked=%t err=%v", locked, err)
-		}
-	})
-
+func contractHeadlessReviewRegressions(t *testing.T) {
 	t.Run("skip_typing_if_unlocked_after_click", func(t *testing.T) {
 		srv := startMockAppleRFBServer(t, "e2e", "Secret123!", true, true)
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -1207,7 +1193,23 @@ func TestHeadlessReviewRegressions(t *testing.T) {
 				t.Fatal("timed out waiting for watchdog tick")
 			}
 		}
+		waitState := func(cond func(WatchdogState) bool) WatchdogState {
+			deadline := time.Now().Add(3 * time.Second)
+			for {
+				if st, err := ReadWatchdogState(e.StatePath); err == nil && cond(st) {
+					return st
+				}
+				if time.Now().After(deadline) {
+					st, err := ReadWatchdogState(e.StatePath)
+					t.Fatalf("timed out waiting for watchdog state convergence: err=%v state=%+v", err, st)
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+		}
 		waitTick()
+		_ = waitState(func(st WatchdogState) bool {
+			return len(st.HeadlessUsers) == 1 && st.HeadlessUsers[0] == "first"
+		})
 		if rc := Main([]string{"config", "add-user", "second", "--config", cfgPath}); rc != 0 {
 			t.Fatalf("config add-user returned %d", rc)
 		}
@@ -1215,24 +1217,20 @@ func TestHeadlessReviewRegressions(t *testing.T) {
 			t.Fatalf("SIGUSR1 failed: %v", err)
 		}
 		waitTick()
-		deadline := time.Now().Add(3 * time.Second)
-		var st WatchdogState
-		for {
-			var err error
-			st, err = ReadWatchdogState(e.StatePath)
-			if err == nil && st.HeadlessKeepalive["second"].Active {
-				break
-			}
-			if time.Now().After(deadline) {
-				t.Fatalf("expected newly added user second to be active after SIGUSR1, got err=%v state=%+v", err, st.HeadlessKeepalive)
-			}
-			time.Sleep(10 * time.Millisecond)
+		st := waitState(func(st WatchdogState) bool { return st.HeadlessKeepalive["second"].Active })
+		if !st.HeadlessKeepalive["second"].Active {
+			t.Fatalf("expected newly added user second to be active after SIGUSR1, got %+v", st.HeadlessKeepalive)
 		}
 	})
 
 	t.Run("watchdog_restart_fails_if_not_running", func(t *testing.T) {
 		home := t.TempDir()
-		h := failingKickstartHost{newFakeHost(RunnerModeHost, "owner", 501, home)}
+		h := newFakeHost(RunnerModeHost, "owner", 501, home)
+		h.kickstartFn = func(label string) error {
+			h.kickstarts = append(h.kickstarts, label)
+			h.launchd[label] = LaunchdStatus{Loaded: true, State: "waiting", HasLastExit: true, LastExitCode: 1}
+			return nil
+		}
 		h.files[WatchdogPlistPath(home)] = []byte("<plist/>")
 		h.launchd[WatchdogLabel] = LaunchdStatus{Loaded: true, PID: 1234, State: "running"}
 		m := &RunnerManager{

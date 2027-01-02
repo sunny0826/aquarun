@@ -12,7 +12,6 @@ import (
 	"image"
 	"image/color"
 	"image/png"
-	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -190,7 +189,7 @@ func buildTestZlibRectFBU(x, y, w, h uint16, b, g, r byte, zw *zlib.Writer, zBuf
 	return out
 }
 
-func TestCaptureHeadlessRFBScreenshotEndToEndEncrypted(t *testing.T) {
+func contractCaptureHeadlessRFBScreenshotEndToEndEncrypted(t *testing.T) {
 	if _, err := CaptureHeadlessRFBScreenshot(context.Background(), RFBScreenshotOptions{
 		Addr:     "192.0.2.10:5900",
 		User:     "e2e",
@@ -300,30 +299,7 @@ func TestCaptureHeadlessRFBScreenshotEndToEndEncrypted(t *testing.T) {
 	}
 }
 
-func captureStdoutStderr(t *testing.T, fn func() int) (int, string, string) {
-	t.Helper()
-	oldOut, oldErr := os.Stdout, os.Stderr
-	rOut, wOut, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	rErr, wErr, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	os.Stdout, os.Stderr = wOut, wErr
-	rc := fn()
-	_ = wOut.Close()
-	_ = wErr.Close()
-	os.Stdout, os.Stderr = oldOut, oldErr
-	outBytes, _ := io.ReadAll(rOut)
-	errBytes, _ := io.ReadAll(rErr)
-	_ = rOut.Close()
-	_ = rErr.Close()
-	return rc, string(outBytes), string(errBytes)
-}
-
-func TestRunScreenshotCLIContracts(t *testing.T) {
+func contractRunScreenshotCLIContracts(t *testing.T) {
 	origGOOS := screenshotGOOS
 	origHas := screenshotHasKeychainFn
 	origRead := screenshotReadKeychainFn
@@ -336,7 +312,7 @@ func TestRunScreenshotCLIContracts(t *testing.T) {
 	})
 
 	screenshotGOOS = func() string { return "linux" }
-	rc, out, _ := captureStdoutStderr(t, func() int { return RunScreenshot([]string{"--json"}) })
+	rc, out, _ := captureTestStdio(t, func() int { return RunScreenshot([]string{"--json"}) })
 	if rc != 2 || !strings.Contains(out, "requires macOS") {
 		t.Fatalf("expected exit 2 on non-darwin, got rc=%d out=%q", rc, out)
 	}
@@ -348,18 +324,18 @@ func TestRunScreenshotCLIContracts(t *testing.T) {
 		return false
 	}
 	if selfUser := strings.TrimSpace(CurrentUsername()); selfUser != "" {
-		rc, out, _ = captureStdoutStderr(t, func() int { return RunScreenshot([]string{"--user", selfUser, "--json"}) })
+		rc, out, _ = captureTestStdio(t, func() int { return RunScreenshot([]string{"--user", selfUser, "--json"}) })
 		if rc != 2 || selfKeychainTouched {
 			t.Fatalf("expected primary user %q rejected with exit 2 before keychain lookup, got rc=%d touched=%t out=%q", selfUser, rc, selfKeychainTouched, out)
 		}
 	}
 	screenshotHasKeychainFn = func(string) bool { return false }
-	rc, out, _ = captureStdoutStderr(t, func() int { return RunScreenshot([]string{"--user", "offscreen_shot", "--display", "bad", "--json"}) })
+	rc, out, _ = captureTestStdio(t, func() int { return RunScreenshot([]string{"--user", "offscreen_shot", "--display", "bad", "--json"}) })
 	if rc != 2 || !strings.Contains(out, "invalid display selector") {
 		t.Fatalf("expected exit 2 on invalid display selector, got rc=%d out=%q", rc, out)
 	}
 
-	rc, out, _ = captureStdoutStderr(t, func() int { return RunScreenshot([]string{"--user", "offscreen_shot", "--json"}) })
+	rc, out, _ = captureTestStdio(t, func() int { return RunScreenshot([]string{"--user", "offscreen_shot", "--json"}) })
 	if rc != 2 || !strings.Contains(out, "aquarun connect --save-keychain") {
 		t.Fatalf("expected exit 2 with save-keychain guidance, got rc=%d out=%q", rc, out)
 	}
@@ -388,7 +364,7 @@ func TestRunScreenshotCLIContracts(t *testing.T) {
 	if err := os.WriteFile(outFile, []byte("old-private"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	rc, out, _ = captureStdoutStderr(t, func() int {
+	rc, out, _ = captureTestStdio(t, func() int {
 		return RunScreenshot([]string{"--user", "offscreen_shot", "--display", "main", "--json", outFile})
 	})
 	if rc != 0 {
@@ -414,7 +390,7 @@ func TestRunScreenshotCLIContracts(t *testing.T) {
 	}
 }
 
-func TestCaptureHeadlessRFBScreenshotLateLayoutAndPartialFrame(t *testing.T) {
+func contractCaptureHeadlessRFBScreenshotLateLayoutAndPartialFrame(t *testing.T) {
 	origGrace := rfbScreenshotLayoutGraceWait
 	rfbScreenshotLayoutGraceWait = 120 * time.Millisecond
 	t.Cleanup(func() { rfbScreenshotLayoutGraceWait = origGrace })
@@ -500,7 +476,7 @@ func TestCaptureHeadlessRFBScreenshotLateLayoutAndPartialFrame(t *testing.T) {
 	})
 }
 
-func TestDialHeadlessRFBReadOnlyTransportIsolation(t *testing.T) {
+func contractDialHeadlessRFBReadOnlyTransportIsolation(t *testing.T) {
 	srv := startMockAppleRFBServer(t, "e2e", "Pass!99", true, true)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -542,14 +518,14 @@ func TestDialHeadlessRFBReadOnlyTransportIsolation(t *testing.T) {
 }
 
 func TestContractXcodeDoctorPruneAndRFBScreenshot(t *testing.T) {
-	TestEvaluateXcodeFirstLaunchCheck(t)
-	TestApplyPrivilegedXcodeFirstLaunch(t)
-	TestEvaluateInitPlanXcodeFirstLaunchPending(t)
-	TestDefaultCheckXcodeFirstLaunchIgnoresCallerPATH(t)
-	TestPruneStaleRemoteBinariesShellSafety(t)
-	TestPruneStaleRemoteBinariesFailClosedOnUnreadablePlist(t)
-	TestDialHeadlessRFBReadOnlyTransportIsolation(t)
-	TestCaptureHeadlessRFBScreenshotEndToEndEncrypted(t)
-	TestCaptureHeadlessRFBScreenshotLateLayoutAndPartialFrame(t)
-	TestRunScreenshotCLIContracts(t)
+	t.Run("evaluate_xcode_first_launch_check", contractEvaluateXcodeFirstLaunchCheck)
+	t.Run("apply_privileged_xcode_first_launch", contractApplyPrivilegedXcodeFirstLaunch)
+	t.Run("evaluate_init_plan_xcode_first_launch_pending", contractEvaluateInitPlanXcodeFirstLaunchPending)
+	t.Run("default_check_xcode_first_launch_ignores_caller_path", contractDefaultCheckXcodeFirstLaunchIgnoresCallerPATH)
+	t.Run("prune_stale_remote_binaries_shell_safety", contractPruneStaleRemoteBinariesShellSafety)
+	t.Run("prune_stale_remote_binaries_fail_closed_on_unreadable_plist", contractPruneStaleRemoteBinariesFailClosedOnUnreadablePlist)
+	t.Run("dial_headless_rfb_read_only_transport_isolation", contractDialHeadlessRFBReadOnlyTransportIsolation)
+	t.Run("capture_headless_rfb_screenshot_end_to_end_encrypted", contractCaptureHeadlessRFBScreenshotEndToEndEncrypted)
+	t.Run("capture_headless_rfb_screenshot_late_layout_and_partial_frame", contractCaptureHeadlessRFBScreenshotLateLayoutAndPartialFrame)
+	t.Run("run_screenshot_cli_contracts", contractRunScreenshotCLIContracts)
 }

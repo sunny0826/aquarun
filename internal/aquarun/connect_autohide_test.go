@@ -137,18 +137,10 @@ echo '<plist version="1.0"><dict><key>IOConsoleUsers</key><array><dict><key>kCGS
 
 func connectWithCapturedStderr(t *testing.T, opts connectOptions, out io.Writer) (int, string) {
 	t.Helper()
-	r, w, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	oldErr := os.Stderr
-	os.Stderr = w
-	defer func() { os.Stderr = oldErr }()
-	rc := connectVirtualDesktopWithOptions(opts, out)
-	_ = w.Close()
-	raw, _ := io.ReadAll(r)
-	_ = r.Close()
-	return rc, string(raw)
+	rc, _, errText := captureTestStdio(t, func() int {
+		return connectVirtualDesktopWithOptions(opts, out)
+	})
+	return rc, errText
 }
 
 func TestConnectAutoHideDegradationAndSuccessPaths(t *testing.T) {

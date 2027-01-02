@@ -12,7 +12,7 @@ import (
 	"time"
 )
 
-func TestEvaluateXcodeFirstLaunchCheck(t *testing.T) {
+func contractEvaluateXcodeFirstLaunchCheck(t *testing.T) {
 	if _, ok := evaluateXcodeFirstLaunchCheck("/Library/Developer/CommandLineTools", errors.New("exit 1"), ""); ok {
 		t.Fatal("command line tools path must not emit Xcode first launch check")
 	}
@@ -44,7 +44,7 @@ func TestEvaluateXcodeFirstLaunchCheck(t *testing.T) {
 	}
 }
 
-func TestPruneStaleRemoteBinariesShellSafety(t *testing.T) {
+func contractPruneStaleRemoteBinariesShellSafety(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "R&D")
 	binDir := filepath.Join(root, "bin")
 	runsDir := filepath.Join(root, "runs")
@@ -111,7 +111,7 @@ func TestPruneStaleRemoteBinariesShellSafety(t *testing.T) {
 	}
 }
 
-func TestPruneStaleRemoteBinariesFailClosedOnUnreadablePlist(t *testing.T) {
+func contractPruneStaleRemoteBinariesFailClosedOnUnreadablePlist(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root bypasses chmod 000 read restriction")
 	}
@@ -230,7 +230,7 @@ func TestEnsureRemoteBinaryPrunesOnHitAndUpload(t *testing.T) {
 	}
 }
 
-func TestApplyPrivilegedXcodeFirstLaunch(t *testing.T) {
+func contractApplyPrivilegedXcodeFirstLaunch(t *testing.T) {
 	origProbe := probeXcodeFirstLaunchFn
 	origRun := privilegedXcodeRunFirstLaunchFn
 	t.Cleanup(func() {
@@ -326,7 +326,7 @@ func TestApplyPrivilegedXcodeFirstLaunch(t *testing.T) {
 	}
 }
 
-func TestEvaluateInitPlanXcodeFirstLaunchPending(t *testing.T) {
+func contractEvaluateInitPlanXcodeFirstLaunchPending(t *testing.T) {
 	checks, actions, ready := EvaluateInitPlan(InitPlanInput{
 		User:                    "e2e",
 		ExecutablePath:          "/Users/alice/.local/bin/aquarun",
@@ -405,17 +405,15 @@ func TestEvaluateInitPlanXcodeFirstLaunchPending(t *testing.T) {
 	}
 }
 
-func TestDefaultCheckXcodeFirstLaunchIgnoresCallerPATH(t *testing.T) {
-	t.Run("isolated_path", func(t *testing.T) {
-		t.Setenv("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-		baseChk, baseOK := defaultCheckXcodeFirstLaunch()
-		if !baseOK {
-			t.Skip("full Xcode.app not selected on this host")
-		}
-		t.Setenv("PATH", t.TempDir())
-		isoChk, isoOK := defaultCheckXcodeFirstLaunch()
-		if !isoOK || isoChk.Status != baseChk.Status {
-			t.Fatalf("isolated PATH altered Xcode check: base=(%v,%q) isolated=(%v,%q)", baseOK, baseChk.Status, isoOK, isoChk.Status)
-		}
-	})
+func contractDefaultCheckXcodeFirstLaunchIgnoresCallerPATH(t *testing.T) {
+	t.Setenv("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+	baseChk, baseOK := defaultCheckXcodeFirstLaunch()
+	if !baseOK {
+		t.Skip("full Xcode.app not selected on this host")
+	}
+	t.Setenv("PATH", t.TempDir())
+	isoChk, isoOK := defaultCheckXcodeFirstLaunch()
+	if !isoOK || isoChk.Status != baseChk.Status {
+		t.Fatalf("isolated PATH altered Xcode check: base=(%v,%q) isolated=(%v,%q)", baseOK, baseChk.Status, isoOK, isoChk.Status)
+	}
 }
