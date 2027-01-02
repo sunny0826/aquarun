@@ -308,7 +308,13 @@ func (m *RunnerManager) updateRunnerOn(id, mode, user string, opts UpdateOptions
 	}
 
 	changes := make([]RunnerChange, 0, 10)
-	if _, _, err := bootoutLaunchAgentAndWait(loc.entry.host, label, plistPath, m.sleep); err != nil {
+	if !loc.record.NoIsolateDirs {
+		if err := EnsureRunnerIsolatedDirsForHome(loc.entry.host, loc.home, loc.record.Dir); err != nil {
+			return m.failWithEvent(rec, fmt.Errorf("create isolated runner directories: %w", err), 1)
+		}
+		changes = append(changes, RunnerChange{Kind: "dir", Action: "create", Target: RunnerIsolatedRootDir(loc.record.Dir), Summary: "Ensured isolated tmp/cache directories (0700)"})
+	}
+	if _, err := bootoutLaunchAgentAndWait(loc.entry.host, label, plistPath, m.sleep); err != nil {
 		rec.Changes = changes
 		return m.failWithEvent(rec, err, 1)
 	}
@@ -335,7 +341,7 @@ func (m *RunnerManager) updateRunnerOn(id, mode, user string, opts UpdateOptions
 	syncChanges, syncErr := reconcileRunnerManagedState(loc.entry.host, loc.home, &loc.record, runnerManagedSyncOptions{
 		AquarunBin:                 m.AquarunBin,
 		MigrateLegacyPassthrough:   true,
-		RecordIsolatedDirChange:    true,
+		SkipIsolated:               true,
 		WriteDescriptorBeforeFiles: true,
 	})
 	changes = append(changes, syncChanges...)
@@ -1322,26 +1328,66 @@ func (m *RunnerManager) DoctorFix() (RunnerDoctorReport, error) {
 		resolvedStart, resolvedComplete, _ := resolveConfiguredHookPaths(loc.entry.host, loc.home, loc.record)
 		hookPathDrifted := filepath.Clean(resolvedStart) != filepath.Clean(RunnerStartHookScriptPath(loc.record.Dir)) ||
 			filepath.Clean(resolvedComplete) != filepath.Clean(RunnerCompleteHookScriptPath(loc.record.Dir))
-		hookChanges, hookErr := syncRunnerHookScripts(
-			loc.entry.host,
-			loc.record.Dir,
-			fixMgr.AquarunBin,
-			v.ID,
-			normalizeRunnerSessionTypeValue(loc.record.SessionType),
-			loc.record.MinFreeDiskGB,
+		var (
+			hookChanges []RunnerChange
+			hookErr     error
 		)
-		if hookErr == nil && hookPathDrifted {
-			if cfgChanges, cfgErr := syncRunnerConfigArtifacts(loc.entry.host, loc.home, loc.record, runnerSyncOptions{RecordDotEnvChange: true}); cfgErr == nil {
-				hookChanges = append(hookChanges, cfgChanges...)
-				label := loc.record.EffectiveLabel()
-				plistPath := RunnerPlistPath(loc.home, v.ID)
-				if st, _ := loc.entry.host.LaunchctlPrint(label); st.Loaded || st.Running() {
-					shouldStart := normalizeRunnerSessionTypeValue(loc.record.SessionType) == RunnerSessionBackground || loc.aquaReady
-					_, _, _ = rebootstrapLaunchAgent(loc.entry.host, label, plistPath, true, shouldStart, fixMgr.sleep)
+		if hookPathDrifted {
+			snap, snapErr := captureRunnerArtifactSnapshot(loc.entry.host, loc.home, loc.record, false)
+			if snapErr != nil {
+				hookErr = snapErr
+			} else {
+				hookChanges, hookErr = reconcileRunnerManagedState(loc.entry.host, loc.home, &loc.record, runnerManagedSyncOptions{
+					AquarunBin:                 fixMgr.AquarunBin,
+					MigrateLegacyPassthrough:   true,
+					RecordDotEnvChange:         true,
+					WriteDescriptorBeforeFiles: true,
+				})
+				if hookErr != nil {
+					snap.Restore(loc.entry.host)
+				} else {
+					label := loc.record.EffectiveLabel()
+					plistPath := RunnerPlistPath(loc.home, v.ID)
+					if st, _ := loc.entry.host.LaunchctlPrint(label); st.Loaded || st.Running() {
+						shouldStart := normalizeRunnerSessionTypeValue(loc.record.SessionType) == RunnerSessionBackground || loc.aquaReady
+						bootedOut, started, reErr := rebootstrapLaunchAgent(loc.entry.host, label, plistPath, true, shouldStart, fixMgr.sleep)
+						if bootedOut {
+							hookChanges = append(hookChanges, RunnerChange{Kind: "launchd", Action: "stop", Target: label, Summary: "Booted out LaunchAgent to apply repaired hook config"})
+						}
+						if reErr != nil {
+							if !bootedOut {
+								snap.Restore(loc.entry.host)
+							}
+							hookErr = reErr
+						} else if started {
+							hookChanges = append(hookChanges, RunnerChange{Kind: "launchd", Action: "start", Target: label, Summary: "Bootstrapped LaunchAgent with repaired hook config"})
+						}
+					}
 				}
 			}
+		} else {
+			hookChanges, hookErr = syncRunnerHookScripts(
+				loc.entry.host,
+				loc.record.Dir,
+				fixMgr.AquarunBin,
+				v.ID,
+				normalizeRunnerSessionTypeValue(loc.record.SessionType),
+				loc.record.MinFreeDiskGB,
+			)
 		}
-		if hookErr == nil && len(hookChanges) > 0 {
+		if hookErr != nil {
+			repairRec := RunnerReceipt{Action: "hook_repair", Actor: fixMgr.actor(), RunnerID: v.ID, Changes: hookChanges}
+			fixMgr.appendEvent(&repairRec, RunnerEvent{
+				Action:   "hook_repair",
+				RunnerID: v.ID,
+				Mode:     loc.entry.mode,
+				User:     loc.entry.host.User(),
+				Status:   "failed",
+				Message:  fmt.Sprintf("Repair runner hooks for %s failed: %s", v.ID, firstLine(hookErr.Error())),
+			})
+			continue
+		}
+		if len(hookChanges) > 0 {
 			repairRec := RunnerReceipt{Action: "hook_repair", Actor: fixMgr.actor(), RunnerID: v.ID, Changes: hookChanges}
 			fixMgr.appendEvent(&repairRec, RunnerEvent{
 				Action:   "hook_repair",

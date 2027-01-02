@@ -648,6 +648,7 @@ func (m *RunnerManager) reconcileUpExistingConfig(matched RunnerView, target Git
 		RecordDotPathChange:        plan.extraPathsChanged,
 		WriteDescriptor:            true,
 		WriteDescriptorBeforeFiles: true,
+		SkipHooks:                  !plan.hooksChanged,
 	})
 	rec.Changes = append(rec.Changes, syncChanges...)
 	if syncErr != nil {

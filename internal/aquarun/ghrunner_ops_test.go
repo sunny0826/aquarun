@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func newOpsManager(t *testing.T, hosts map[string]*fakeRunnerHost, gh *GitHubClient) (*RunnerManager, string) {
@@ -812,5 +813,56 @@ func TestDoctorChecksAllOffscreenUsersAndRespectsHostMode(t *testing.T) {
 	}
 	if findDoctorCheck(hostReport.Checks, "Offscreen session") != nil || findDoctorCheck(hostReport.Checks, "Offscreen screensaver") != nil {
 		t.Fatalf("Doctor --mode host must not emit offscreen checks: %+v", hostReport.Checks)
+	}
+}
+
+type mkdirFailHost struct {
+	*fakeRunnerHost
+	failDir string
+}
+
+func (h *mkdirFailHost) MkdirAll(path string, perm os.FileMode) error {
+	if filepath.Clean(path) == filepath.Clean(h.failDir) {
+		return errors.New("permission denied")
+	}
+	return h.fakeRunnerHost.MkdirAll(path, perm)
+}
+
+func TestUpdateFailsFastBeforeBootoutWhenIsolatedDirCreationFails(t *testing.T) {
+	home := "/Users/e2e"
+	base := newFakeHost(RunnerModeHost, "e2e", 501, home)
+	dir := RunnerInstallDir(home, "iso-fail")
+	seedFakeRunner(t, base, home, RunnerRecord{ID: "iso-fail", Dir: dir, Mode: RunnerModeHost}, seedRunnerOptions{
+		createDir:   true,
+		createPlist: true,
+		dotRunner:   opsDotRunner("1", "iso-fail", "https://github.com/acme/demo"),
+		launchd:     &LaunchdStatus{Loaded: true, PID: 700, State: "running"},
+	})
+	seedRunnerFile(base, RunnerVersionFilePath(dir), "2.323.0\n", 0o644)
+
+	tarBytes := makeRunnerTarGz(t)
+	gh, _ := newReleaseGitHubForOps(t, tarBytes)
+	fault := &mkdirFailHost{fakeRunnerHost: base, failDir: RunnerIsolatedCacheDir(dir)}
+	mgr, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeHost: base}, gh)
+	mgr.HostFactory = func(mode string) (RunnerHost, error) {
+		if mode != RunnerModeHost {
+			return nil, errors.New("unavailable")
+		}
+		return fault, nil
+	}
+	mgr.Sleep = func(time.Duration) {}
+
+	rec, err := mgr.Update(UpdateOptions{ID: "iso-fail"})
+	if err == nil || rec.OK {
+		t.Fatalf("expected Update to fail on isolated dir permission error: err=%v rec=%+v", err, rec)
+	}
+	if len(base.bootouts) != 0 || len(base.extracts) != 0 {
+		t.Fatalf("Update must fail before bootout or archive extract: bootouts=%v extracts=%d", base.bootouts, len(base.extracts))
+	}
+	if got := strings.TrimSpace(string(base.files[RunnerVersionFilePath(dir)])); got != "2.323.0" {
+		t.Fatalf("Update mutated .aquarun-version despite isolated dir failure: %q", got)
+	}
+	if !base.launchd[RunnerLabelForID("iso-fail")].Running() {
+		t.Fatalf("Update stopped runner despite pre-bootout isolated dir failure: %+v", base.launchd[RunnerLabelForID("iso-fail")])
 	}
 }

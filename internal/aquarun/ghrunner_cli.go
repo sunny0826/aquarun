@@ -781,11 +781,13 @@ func parseRunnerAddArgs(argv []string, cfgPath string) (AddOptions, *runnerCLIFl
 		flagTokenStdin     = fs.Bool("token-stdin", false, "Read runner registration token from stdin")
 		labels             stringList
 		extraPaths         stringList
+		unsetExtraPaths    stringList
 		envFlags           stringList
 		unsetEnvFlags      stringList
 	)
 	fs.Var(&labels, "labels", "Additional runner labels (comma-separated, repeatable)")
 	fs.Var(&extraPaths, "extra-path", "Additional PATH entry for the LaunchAgent (repeatable)")
+	fs.Var(&unsetExtraPaths, "unset-extra-path", "Remove PATH entry from an existing runner (repeatable)")
 	fs.Var(&envFlags, "env", "Environment variable KEY=VALUE for the runner (repeatable)")
 	fs.Var(&unsetEnvFlags, "unset-env", "Suppress ambient environment variable KEY (repeatable)")
 	positional, err := parseRunnerFlags(fs, argv)
@@ -806,6 +808,9 @@ func parseRunnerAddArgs(argv []string, cfgPath string) (AddOptions, *runnerCLIFl
 		return AddOptions{}, nil, envErr
 	}
 	if err := validateRunnerEnvMutation(env, unsetEnvFlags); err != nil {
+		return AddOptions{}, nil, err
+	}
+	if err := validateRunnerExtraPathMutation(extraPaths, unsetExtraPaths); err != nil {
 		return AddOptions{}, nil, err
 	}
 	return AddOptions{

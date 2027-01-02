@@ -1093,7 +1093,7 @@ func (m *RunnerManager) Add(opts AddOptions) (RunnerReceipt, error) {
 	rec.TokenSource = tokenSource
 
 	abort := func(cause error) (RunnerReceipt, error) {
-		_, _, _ = bootoutLaunchAgentAndWait(host, label, plistPath, m.sleep)
+		_, _ = bootoutLaunchAgentAndWait(host, label, plistPath, m.sleep)
 		_ = host.Remove(descriptorPath)
 		_ = host.Remove(plistPath)
 		if !opts.NoIsolateDirs {
@@ -1179,13 +1179,14 @@ func (m *RunnerManager) Add(opts AddOptions) (RunnerReceipt, error) {
 		CreatedAt:     m.now().UTC().Format(time.RFC3339),
 	}
 	syncChanges, syncErr := reconcileRunnerManagedState(host, home, &record, runnerManagedSyncOptions{
-		AquarunBin:           m.AquarunBin,
-		SkipIsolatedAndHooks: true,
-		RemoveEnvKeys:        opts.UnsetEnv,
-		RecordDotEnvChange:   true,
-		RecordDotPathChange:  true,
-		WriteDescriptor:      true,
-		DescriptorSummary:    "Wrote thin runner descriptor (0600)",
+		AquarunBin:          m.AquarunBin,
+		SkipIsolated:        true,
+		SkipHooks:           true,
+		RemoveEnvKeys:       opts.UnsetEnv,
+		RecordDotEnvChange:  true,
+		RecordDotPathChange: true,
+		WriteDescriptor:     true,
+		DescriptorSummary:   "Wrote thin runner descriptor (0600)",
 	})
 	changes = append(changes, syncChanges...)
 	if syncErr != nil {
@@ -1686,8 +1687,11 @@ func (m *RunnerManager) stopRunnerOn(id, mode, user string, waitSec int, force, 
 		rec.Summary = fmt.Sprintf("dry-run: would stop runner %q", id)
 		return rec, nil
 	}
-	after, afterErr, err := bootoutLaunchAgentAndWait(loc.entry.host, label, plistPath, m.sleep)
+	after, err := bootoutLaunchAgentAndWait(loc.entry.host, label, plistPath, m.sleep)
 	if err != nil {
+		if after.Running() {
+			return m.failWithEvent(rec, fmt.Errorf("runner %q is still running after bootout", id), 1)
+		}
 		return m.failWithEvent(rec, err, 1)
 	}
 	rec.Changes = []RunnerChange{{
@@ -1697,12 +1701,6 @@ func (m *RunnerManager) stopRunnerOn(id, mode, user string, waitSec int, force, 
 		Summary: "Booted out LaunchAgent",
 	}}
 	rec.RollbackCommand = "aquarun runner start --id " + FormatShellArg(id)
-	if afterErr != nil {
-		rec.Warnings = append(rec.Warnings, fmt.Sprintf("launchctl print after stop: %s", firstLine(afterErr.Error())))
-	}
-	if after.Running() {
-		return m.failWithEvent(rec, fmt.Errorf("runner %q is still running after bootout", id), 1)
-	}
 	if err := m.setRunnerManualStopped(&loc, true); err != nil {
 		return m.failWithEvent(rec, err, 1)
 	}
@@ -2143,7 +2141,7 @@ func (m *RunnerManager) Remove(id string, opts RemoveOptions) (RunnerReceipt, er
 
 	changes := make([]RunnerChange, 0, 5)
 	if status.Loaded || status.Running() || plistExists {
-		if _, _, err := bootoutLaunchAgentAndWait(loc.entry.host, label, plistPath, m.sleep); err != nil {
+		if _, err := bootoutLaunchAgentAndWait(loc.entry.host, label, plistPath, m.sleep); err != nil {
 			return m.failWithEvent(rec, err, 1)
 		}
 		changes = append(changes, RunnerChange{Kind: "launchd", Action: "stop", Target: label, Summary: "Booted out LaunchAgent"})

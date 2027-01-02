@@ -27,12 +27,13 @@ type runnerManagedSyncOptions struct {
 	WriteDescriptor            bool
 	WriteDescriptorBeforeFiles bool
 	DescriptorSummary          string
-	SkipIsolatedAndHooks       bool
+	SkipIsolated               bool
+	SkipHooks                  bool
 }
 
 type optionalRunnerFileSnapshot struct {
 	path    string
-	raw     string
+	raw     []byte
 	existed bool
 	perm    os.FileMode
 }
@@ -42,22 +43,30 @@ type runnerArtifactSnapshot struct {
 }
 
 func captureOptionalRunnerFile(host RunnerHost, path string, defaultPerm os.FileMode) (optionalRunnerFileSnapshot, error) {
-	raw, existed, err := readOptionalRunnerFile(host, path)
-	if err != nil {
-		return optionalRunnerFileSnapshot{}, err
+	exists, isDir, statErr := host.PathExists(path)
+	if statErr != nil {
+		return optionalRunnerFileSnapshot{}, fmt.Errorf("stat %s: %w", path, statErr)
+	}
+	if !exists {
+		return optionalRunnerFileSnapshot{path: path, perm: defaultPerm}, nil
+	}
+	if isDir {
+		return optionalRunnerFileSnapshot{}, fmt.Errorf("%s is a directory", path)
+	}
+	raw, readErr := host.ReadFile(path)
+	if readErr != nil {
+		return optionalRunnerFileSnapshot{}, fmt.Errorf("read %s: %w", path, readErr)
 	}
 	perm := defaultPerm
-	if existed {
-		if modeHost, ok := host.(runnerFileModeHost); ok {
-			if actual, known := modeHost.FilePerm(path); known && actual != 0 {
-				perm = actual
-			}
+	if modeHost, ok := host.(runnerFileModeHost); ok {
+		if actual, known := modeHost.FilePerm(path); known && actual != 0 {
+			perm = actual
 		}
 	}
 	return optionalRunnerFileSnapshot{
 		path:    path,
-		raw:     raw,
-		existed: existed,
+		raw:     append([]byte(nil), raw...),
+		existed: true,
 		perm:    perm,
 	}, nil
 }
@@ -73,6 +82,7 @@ func captureRunnerArtifactSnapshot(host RunnerHost, home string, rec RunnerRecor
 		{path: RunnerPlistPath(home, rec.ID), perm: 0o644},
 		{path: RunnerStartHookScriptPath(rec.Dir), perm: 0o755},
 		{path: RunnerCompleteHookScriptPath(rec.Dir), perm: 0o755},
+		{path: RunnerStagedBinaryPath(rec.Dir), perm: 0o755},
 	}
 	if includeRunsvc {
 		targets = append(targets, struct {
@@ -94,7 +104,11 @@ func captureRunnerArtifactSnapshot(host RunnerHost, home string, rec RunnerRecor
 func (s runnerArtifactSnapshot) Restore(host RunnerHost) {
 	for i := len(s.files) - 1; i >= 0; i-- {
 		f := s.files[i]
-		restoreOptionalRunnerFile(host, f.path, f.raw, f.existed, f.perm)
+		if f.existed {
+			_ = host.WriteFile(f.path, f.raw, f.perm)
+		} else {
+			_ = host.Remove(f.path)
+		}
 	}
 }
 
@@ -106,15 +120,15 @@ func reconcileRunnerManagedState(host RunnerHost, home string, rec *RunnerRecord
 	sessionType := normalizeRunnerSessionTypeValue(rec.SessionType)
 	minFreeGB := NormalizeHookMinFreeDiskGB(rec.MinFreeDiskGB)
 
-	if !opts.SkipIsolatedAndHooks {
-		if !rec.NoIsolateDirs {
-			if err := EnsureRunnerIsolatedDirsForHome(host, home, rec.Dir); err != nil {
-				return changes, fmt.Errorf("create isolated runner directories: %w", err)
-			}
-			if opts.RecordIsolatedDirChange {
-				changes = append(changes, RunnerChange{Kind: "dir", Action: "create", Target: RunnerIsolatedRootDir(rec.Dir), Summary: "Ensured isolated tmp/cache directories (0700)"})
-			}
+	if !opts.SkipIsolated && !rec.NoIsolateDirs {
+		if err := EnsureRunnerIsolatedDirsForHome(host, home, rec.Dir); err != nil {
+			return changes, fmt.Errorf("create isolated runner directories: %w", err)
 		}
+		if opts.RecordIsolatedDirChange {
+			changes = append(changes, RunnerChange{Kind: "dir", Action: "create", Target: RunnerIsolatedRootDir(rec.Dir), Summary: "Ensured isolated tmp/cache directories (0700)"})
+		}
+	}
+	if !opts.SkipHooks {
 		if rec.NoJobHooks {
 			startExists, _, _ := host.PathExists(RunnerStartHookScriptPath(rec.Dir))
 			completeExists, _, _ := host.PathExists(RunnerCompleteHookScriptPath(rec.Dir))

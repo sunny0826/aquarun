@@ -756,6 +756,48 @@ func TestAdoptAndDetachRestoreWaitForBootoutDrain(t *testing.T) {
 	if host.bootstrappedActive {
 		t.Fatal("Detach --restore-legacy bootstrapped legacy LaunchAgent before aquarun LaunchAgent finished draining")
 	}
+
+	stuckBase := newFakeHost(RunnerModeHost, "xd", 501, home)
+	stuckBootout := &stuckDrainHost{fakeRunnerHost: stuckBase}
+	stuckMgr, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeHost: stuckBase}, nil)
+	stuckMgr.HostFactory = func(mode string) (RunnerHost, error) {
+		if mode != RunnerModeHost {
+			return nil, errors.New("unavailable")
+		}
+		return stuckBootout, nil
+	}
+	stuckMgr.AquarunBin = "/usr/local/bin/aquarun"
+	stuckMgr.Sleep = func(time.Duration) {}
+
+	stuckDir := "/Users/xd/stuck-drain-runner"
+	stuckLabel := "actions.runner.acme-demo.stuck"
+	stuckPlist, _ := seedLegacyRunner(t, stuckBase, home, legacySeedOptions{
+		Dir:       stuckDir,
+		Label:     stuckLabel,
+		AgentName: "stuck",
+		TopRunsvc: true,
+		Launchd:   &LaunchdStatus{Loaded: true, PID: 889, State: "running"},
+	})
+	stuckRec, stuckErr := stuckMgr.Adopt(AdoptOptions{Dir: stuckDir, ID: "stuck-app"})
+	if stuckErr == nil || stuckRec.OK {
+		t.Fatalf("Adopt must fail closed when legacy LaunchAgent never finishes draining: err=%v rec=%+v", stuckErr, stuckRec)
+	}
+	if !stuckBase.hasFile(stuckPlist) || len(stuckBase.bootstrapped) != 0 {
+		t.Fatalf("Adopt must preserve legacy plist and refuse bootstrapping replacement when drain times out: hasLegacy=%t bootstraps=%v", stuckBase.hasFile(stuckPlist), stuckBase.bootstrapped)
+	}
+}
+
+type stuckDrainHost struct {
+	*fakeRunnerHost
+}
+
+func (h *stuckDrainHost) LaunchctlBootout(label, plistPath string) error {
+	h.bootouts = append(h.bootouts, label)
+	return nil
+}
+
+func (h *stuckDrainHost) LaunchctlPrint(label string) (LaunchdStatus, error) {
+	return LaunchdStatus{Loaded: true, PID: 889, State: "running"}, nil
 }
 
 func TestAdoptAllDiscovered(t *testing.T) {

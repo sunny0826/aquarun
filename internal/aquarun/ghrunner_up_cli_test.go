@@ -405,11 +405,35 @@ func TestRunnerStopWaitsForAsyncBootoutExit(t *testing.T) {
 	if sleeps != 2 || host.printsAfter != 4 {
 		t.Fatalf("expected 2 sleeps and 4 post-bootout prints (3 polls + 1 inspect), got sleeps=%d prints=%d", sleeps, host.printsAfter)
 	}
+
+	baseSlow := newFakeHost(RunnerModeHost, "e2e", 501, home)
+	seedFakeRunner(t, baseSlow, home, RunnerRecord{ID: "slow", Dir: RunnerInstallDir(home, "slow"), Mode: RunnerModeHost}, seedRunnerOptions{
+		createDir: true, createPlist: true, launchd: &running,
+		dotRunner: dotRunnerFixture("mac-slow", upTestURL),
+	})
+	slowHost := &delayedStopHost{fakeRunnerHost: baseSlow, delayPolls: 20}
+	slowMgr := &RunnerManager{
+		ConfigPath:  filepath.Join(t.TempDir(), "missing.json"),
+		Config:      DefaultConfig(),
+		Actor:       "tester",
+		EventsPath:  filepath.Join(t.TempDir(), "events.jsonl"),
+		CacheDir:    filepath.Join(t.TempDir(), "cache"),
+		HostFactory: func(mode string) (RunnerHost, error) { return slowHost, nil },
+	}
+	var waited time.Duration
+	slowMgr.Sleep = func(d time.Duration) { waited += d }
+	slowRec, slowErr := slowMgr.Stop("slow", false, 0, false, false)
+	if slowErr != nil || !slowRec.OK || slowRec.Status != RunnerStateStopped {
+		t.Fatalf("expected stop to wait 4s for slow async bootout exit: err=%v rec=%+v waited=%v", slowErr, slowRec, waited)
+	}
+	if waited != 4*time.Second {
+		t.Fatalf("expected 4s wait window across 20 polls, got %v", waited)
+	}
 }
 
 func TestRunnerAddAndAdoptCLIValidationAndForwarding(t *testing.T) {
 	cfgPath := filepath.Join(t.TempDir(), "missing.json")
-	addOpts, _, err := parseRunnerAddArgs([]string{"--url", upTestURL, "--env", "FOO=1", "--unset-env", "HTTP_PROXY"}, cfgPath)
+	addOpts, _, err := parseRunnerAddArgs([]string{"--url", upTestURL, "--env", "FOO=1", "--unset-env", "HTTP_PROXY", "--unset-extra-path", "/opt/old"}, cfgPath)
 	if err != nil {
 		t.Fatalf("parseRunnerAddArgs failed: %v", err)
 	}
@@ -417,13 +441,19 @@ func TestRunnerAddAndAdoptCLIValidationAndForwarding(t *testing.T) {
 		t.Fatalf("unexpected parsed add options: %+v", addOpts)
 	}
 	for _, bad := range [][]string{
-		{"--url", upTestURL, "--unset-extra-path", "/opt/old"},
+		{"--url", upTestURL, "--extra-path", "/opt/dup", "--unset-extra-path", "/opt/dup"},
 		{"--url", upTestURL, "--env", "BAD-KEY=1"},
 		{"--url", upTestURL, "--env", "DUP=1", "--unset-env", "DUP"},
 	} {
 		if _, _, err := parseRunnerAddArgs(bad, cfgPath); err == nil {
 			t.Fatalf("expected parseRunnerAddArgs error for %v", bad)
 		}
+	}
+	addRC, addOut := contractCaptureOutput(t, func() int {
+		return runRunnerAdd([]string{"--config", cfgPath, "--mode", "host", "--unset-extra-path", "/opt/old", "--json", "--dry-run"})
+	})
+	if addRC != 2 || !strings.Contains(addOut, `"action": "add"`) {
+		t.Fatalf("runRunnerAdd with --unset-extra-path --json must preserve JSON error receipt: rc=%d out=%q", addRC, addOut)
 	}
 
 	adoptOpts, scan, _, err := parseRunnerAdoptArgs([]string{

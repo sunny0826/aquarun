@@ -1,6 +1,7 @@
 package aquarun
 
 import (
+	"fmt"
 	"strings"
 	"time"
 )
@@ -53,32 +54,42 @@ func bootstrapLaunchAgentWithRetry(host RunnerHost, label, plistPath string, sle
 	return lastErr
 }
 
-func bootoutLaunchAgentAndWait(host RunnerHost, label, plistPath string, sleepFn func(time.Duration)) (LaunchdStatus, error, error) {
+func waitLaunchAgentUnloaded(host RunnerHost, label string, sleepFn func(time.Duration)) (LaunchdStatus, error) {
 	if sleepFn == nil {
 		sleepFn = time.Sleep
 	}
-	if err := host.LaunchctlBootout(label, plistPath); err != nil {
-		return LaunchdStatus{}, nil, err
-	}
 	trimmed := strings.TrimSpace(label)
 	if trimmed == "" {
-		return LaunchdStatus{}, nil, nil
+		return LaunchdStatus{}, nil
 	}
 	const drainAttempts = 25
 	var (
-		status LaunchdStatus
-		err    error
+		status  LaunchdStatus
+		lastErr error
 	)
 	for attempt := 0; attempt < drainAttempts; attempt++ {
-		status, err = host.LaunchctlPrint(trimmed)
-		if err != nil || (!status.Loaded && !status.Running()) {
-			return status, err, nil
+		status, lastErr = host.LaunchctlPrint(trimmed)
+		if lastErr == nil && !status.Loaded && !status.Running() {
+			return status, nil
 		}
 		if attempt < drainAttempts-1 {
-			sleepFn(150 * time.Millisecond)
+			sleepFn(200 * time.Millisecond)
 		}
 	}
-	return status, err, nil
+	if lastErr != nil {
+		return status, fmt.Errorf("confirm launchctl bootout %s: %w", trimmed, lastErr)
+	}
+	if status.Running() {
+		return status, fmt.Errorf("launch agent %s is still running after bootout", trimmed)
+	}
+	return status, fmt.Errorf("launch agent %s is still loaded after bootout", trimmed)
+}
+
+func bootoutLaunchAgentAndWait(host RunnerHost, label, plistPath string, sleepFn func(time.Duration)) (LaunchdStatus, error) {
+	if err := host.LaunchctlBootout(label, plistPath); err != nil {
+		return LaunchdStatus{}, err
+	}
+	return waitLaunchAgentUnloaded(host, label, sleepFn)
 }
 
 func rebootstrapLaunchAgent(host RunnerHost, label, plistPath string, wasLoaded, shouldStart bool, sleepFn func(time.Duration)) (bool, bool, error) {
@@ -87,10 +98,13 @@ func rebootstrapLaunchAgent(host RunnerHost, label, plistPath string, wasLoaded,
 	}
 	bootedOut := false
 	if wasLoaded {
-		if _, _, err := bootoutLaunchAgentAndWait(host, label, plistPath, sleepFn); err != nil {
+		if err := host.LaunchctlBootout(label, plistPath); err != nil {
 			return false, false, err
 		}
 		bootedOut = true
+		if _, err := waitLaunchAgentUnloaded(host, label, sleepFn); err != nil {
+			return true, false, err
+		}
 	}
 	if !shouldStart {
 		return bootedOut, false, nil

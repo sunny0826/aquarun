@@ -1117,4 +1117,149 @@ func TestShiftLeftRunnerConfigTruthDriftTmpdirRollbackAndRetry(t *testing.T) {
 			t.Fatalf("expected malformed plist XML drift, got %v", dCorrupt)
 		}
 	})
+
+	t.Run("doctor_fix_hook_drift_preserves_legacy_proxy_and_propagates_reload_failure", func(t *testing.T) {
+		for _, k := range passthroughEnvKeys {
+			t.Setenv(k, "")
+		}
+		home := "/Users/ci"
+		h := newFakeHost(RunnerModeHost, "ci", 501, home)
+		h.files["/usr/local/bin/aquarun"] = []byte("#!/bin/sh\n")
+		h.perms["/usr/local/bin/aquarun"] = 0o755
+		m, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeHost: h}, nil)
+		m.FlagMode = RunnerModeHost
+		m.WatchdogHost = h
+		m.AquarunBin = "/usr/local/bin/aquarun"
+		m.Sleep = func(time.Duration) {}
+		m.PMSetFn = func() (string, error) { return "AC Power:\n sleep 0\n", nil }
+		m.DiskFreeFn = func(string) (uint64, error) { return 50 << 30, nil }
+
+		dir := RunnerInstallDir(home, "proxy-hook")
+		rec := RunnerRecord{ID: "proxy-hook", Dir: dir, Mode: RunnerModeHost, User: "ci", SessionType: RunnerSessionAqua}
+		seedFakeRunner(t, h, home, rec, seedRunnerOptions{
+			createDir:   true,
+			createPlist: true,
+			dotRunner:   dotRunnerFixture("proxy-hook", "https://github.com/acme/demo"),
+			launchd:     &LaunchdStatus{Loaded: true, PID: 610, State: "running"},
+		})
+		plistPath := RunnerPlistPath(home, rec.ID)
+		h.files[plistPath] = BuildRunnerLaunchAgentPlist(RunnerPlistSpec{
+			ID:                     rec.ID,
+			RunnerDir:              dir,
+			HomeDir:                home,
+			SessionType:            RunnerSessionAqua,
+			Env:                    map[string]string{"GOPROXY": "https://proxy.example.org,direct"},
+			SkipAmbientPassthrough: true,
+		})
+		h.files[filepath.Join(dir, ".env")] = []byte(EnvHookJobStarted + "=/missing/stale.sh\n")
+
+		h.bootoutErr = errors.New("bootout denied")
+		failedFix, err := m.DoctorFix()
+		if err != nil {
+			t.Fatalf("DoctorFix failed: %v", err)
+		}
+		for _, item := range failedFix.Fixed {
+			if strings.Contains(item, "proxy-hook") {
+				t.Fatalf("DoctorFix must not report fixed when reload failed: %v", failedFix.Fixed)
+			}
+		}
+		events, _ := ReadRunnerEvents(m.EventsPath, 0)
+		foundFailedAudit := false
+		for _, ev := range events {
+			if ev.Action == "hook_repair" && ev.RunnerID == "proxy-hook" {
+				if ev.Status == "ok" {
+					t.Fatalf("DoctorFix must not emit ok audit event when reload failed: %+v", ev)
+				}
+				if ev.Status == "failed" {
+					foundFailedAudit = true
+				}
+			}
+		}
+		if !foundFailedAudit {
+			t.Fatalf("expected failed hook_repair audit event on bootout error, got %+v", events)
+		}
+
+		h.bootoutErr = nil
+		okFix, err := m.DoctorFix()
+		if err != nil {
+			t.Fatalf("DoctorFix retry failed: %v", err)
+		}
+		hooksChk := findDoctorCheck(okFix.Checks, "Runner QoS & hooks")
+		if hooksChk == nil || hooksChk.Status != "PASS" {
+			t.Fatalf("expected Runner QoS & hooks PASS after retry: %+v", okFix.Checks)
+		}
+		if got := parsePlistEnvMapForTest(t, h.files[plistPath])["GOPROXY"]; got != "https://proxy.example.org,direct" {
+			t.Fatalf("DoctorFix dropped legacy plist GOPROXY: got %q", got)
+		}
+		stored, err := ReadRunnerRecord(h, home, rec.ID)
+		if err != nil || stored.Env["GOPROXY"] != "https://proxy.example.org,direct" {
+			t.Fatalf("DoctorFix failed to migrate legacy GOPROXY into descriptor: err=%v env=%+v", err, stored.Env)
+		}
+	})
+
+	t.Run("up_env_only_keeps_staged_hook_binary_and_rolls_back_staged_binary_on_failure", func(t *testing.T) {
+		for _, k := range passthroughEnvKeys {
+			t.Setenv(k, "")
+		}
+		home := "/Users/ci"
+		h := newFakeHost(RunnerModeHost, "ci", 501, home)
+		m, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeHost: h}, nil)
+		m.FlagMode = RunnerModeHost
+		m.WatchdogHost = h
+		m.Sleep = func(time.Duration) {}
+
+		dir := RunnerInstallDir(home, "staged-rb")
+		rec := RunnerRecord{ID: "staged-rb", Dir: dir, Mode: RunnerModeHost, User: "ci", SessionType: RunnerSessionAqua, MinFreeDiskGB: 30}
+		seedFakeRunner(t, h, home, rec, seedRunnerOptions{
+			createDir:   true,
+			createPlist: true,
+			dotRunner:   dotRunnerFixture("staged-rb", "https://github.com/acme/demo"),
+			launchd:     &LaunchdStatus{Loaded: true, PID: 620, State: "running"},
+		})
+		staged := RunnerStagedBinaryPath(dir)
+		v1Bin := filepath.Join(t.TempDir(), "aquarun-v1")
+		if err := os.WriteFile(v1Bin, []byte("#!/bin/sh\necho v1\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := reconcileRunnerManagedState(h, home, &rec, runnerManagedSyncOptions{
+			AquarunBin:      v1Bin,
+			WriteDescriptor: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if got := string(h.files[staged]); !strings.Contains(got, "echo v1") {
+			t.Fatalf("expected v1 staged binary, got %q", got)
+		}
+
+		v2Bin := filepath.Join(t.TempDir(), "aquarun-v2")
+		if err := os.WriteFile(v2Bin, []byte("#!/bin/sh\necho v2\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		m.AquarunBin = v2Bin
+
+		if upRec, err := m.Up(UpOptions{
+			URL:           "https://github.com/acme/demo",
+			ID:            "staged-rb",
+			Env:           map[string]string{"ONLY_ENV": "1"},
+			WaitOnlineSec: 0,
+		}); err != nil || !upRec.OK {
+			t.Fatalf("Up env-only failed: err=%v rec=%+v", err, upRec)
+		}
+		if got := string(h.files[staged]); !strings.Contains(got, "echo v1") {
+			t.Fatalf("env-only Up must not overwrite staged hook binary: got %q", got)
+		}
+
+		h.writeErrs[RunnerDescriptorPath(home, "staged-rb")] = errors.New("read-only descriptor")
+		if _, err := m.Up(UpOptions{
+			URL:           "https://github.com/acme/demo",
+			ID:            "staged-rb",
+			MinFreeDiskGB: 50,
+			WaitOnlineSec: 0,
+		}); err == nil {
+			t.Fatal("expected descriptor write error")
+		}
+		if got := string(h.files[staged]); !strings.Contains(got, "echo v1") {
+			t.Fatalf("failed hook-changing Up must roll back staged hook binary to v1: got %q", got)
+		}
+	})
 }
