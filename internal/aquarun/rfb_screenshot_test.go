@@ -190,7 +190,7 @@ func buildTestZlibRectFBU(x, y, w, h uint16, b, g, r byte, zw *zlib.Writer, zBuf
 	return out
 }
 
-func TestCaptureHeadlessRFBScreenshotEndToEndEncrypted(t *testing.T) {
+func contractCaptureHeadlessRFBScreenshotEndToEndEncrypted(t *testing.T) {
 	if _, err := CaptureHeadlessRFBScreenshot(context.Background(), RFBScreenshotOptions{
 		Addr:     "192.0.2.10:5900",
 		User:     "e2e",
@@ -323,7 +323,7 @@ func captureStdoutStderr(t *testing.T, fn func() int) (int, string, string) {
 	return rc, string(outBytes), string(errBytes)
 }
 
-func TestRunScreenshotCLIContracts(t *testing.T) {
+func contractRunScreenshotCLIContracts(t *testing.T) {
 	origGOOS := screenshotGOOS
 	origHas := screenshotHasKeychainFn
 	origRead := screenshotReadKeychainFn
@@ -414,7 +414,7 @@ func TestRunScreenshotCLIContracts(t *testing.T) {
 	}
 }
 
-func TestCaptureHeadlessRFBScreenshotLateLayoutAndPartialFrame(t *testing.T) {
+func contractCaptureHeadlessRFBScreenshotLateLayoutAndPartialFrame(t *testing.T) {
 	origGrace := rfbScreenshotLayoutGraceWait
 	rfbScreenshotLayoutGraceWait = 120 * time.Millisecond
 	t.Cleanup(func() { rfbScreenshotLayoutGraceWait = origGrace })
@@ -500,7 +500,7 @@ func TestCaptureHeadlessRFBScreenshotLateLayoutAndPartialFrame(t *testing.T) {
 	})
 }
 
-func TestDialHeadlessRFBReadOnlyTransportIsolation(t *testing.T) {
+func contractDialHeadlessRFBReadOnlyTransportIsolation(t *testing.T) {
 	srv := startMockAppleRFBServer(t, "e2e", "Pass!99", true, true)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -542,14 +542,14 @@ func TestDialHeadlessRFBReadOnlyTransportIsolation(t *testing.T) {
 }
 
 func TestContractXcodeDoctorPruneAndRFBScreenshot(t *testing.T) {
-	TestEvaluateXcodeFirstLaunchCheck(t)
-	TestApplyPrivilegedXcodeFirstLaunch(t)
-	TestEvaluateInitPlanXcodeFirstLaunchPending(t)
-	TestDefaultCheckXcodeFirstLaunchIgnoresCallerPATH(t)
-	TestPruneStaleRemoteBinariesShellSafety(t)
-	TestPruneStaleRemoteBinariesFailClosedOnUnreadablePlist(t)
-	TestDialHeadlessRFBReadOnlyTransportIsolation(t)
-	TestCaptureHeadlessRFBScreenshotEndToEndEncrypted(t)
-	TestCaptureHeadlessRFBScreenshotLateLayoutAndPartialFrame(t)
-	TestRunScreenshotCLIContracts(t)
+	t.Run("evaluate_xcode_first_launch_check", contractEvaluateXcodeFirstLaunchCheck)
+	t.Run("apply_privileged_xcode_first_launch", contractApplyPrivilegedXcodeFirstLaunch)
+	t.Run("evaluate_init_plan_xcode_first_launch_pending", contractEvaluateInitPlanXcodeFirstLaunchPending)
+	t.Run("default_check_xcode_first_launch_ignores_caller_path", contractDefaultCheckXcodeFirstLaunchIgnoresCallerPATH)
+	t.Run("prune_stale_remote_binaries_shell_safety", contractPruneStaleRemoteBinariesShellSafety)
+	t.Run("prune_stale_remote_binaries_fail_closed_on_unreadable_plist", contractPruneStaleRemoteBinariesFailClosedOnUnreadablePlist)
+	t.Run("dial_headless_rfb_read_only_transport_isolation", contractDialHeadlessRFBReadOnlyTransportIsolation)
+	t.Run("capture_headless_rfb_screenshot_end_to_end_encrypted", contractCaptureHeadlessRFBScreenshotEndToEndEncrypted)
+	t.Run("capture_headless_rfb_screenshot_late_layout_and_partial_frame", contractCaptureHeadlessRFBScreenshotLateLayoutAndPartialFrame)
+	t.Run("run_screenshot_cli_contracts", contractRunScreenshotCLIContracts)
 }
