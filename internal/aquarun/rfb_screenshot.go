@@ -217,48 +217,42 @@ func CaptureHeadlessRFBScreenshot(ctx context.Context, opts RFBScreenshotOptions
 		ctx, cancel = context.WithTimeout(context.Background(), defaultRFBScreenshotTimeout)
 		defer cancel()
 	}
-	client, err := dialHeadlessRFBBase(ctx, RFBClientOptions{
-		Addr:        opts.Addr,
-		User:        opts.User,
-		Password:    opts.Password,
-		DialTimeout: opts.DialTimeout,
-	})
+	transport, err := dialHeadlessRFBReadOnly(ctx, opts)
 	if err != nil {
 		return RFBScreenshotResult{}, err
 	}
-	defer client.Close()
+	defer transport.Close()
 
 	ctxDeadline, hasCtxDeadline := ctx.Deadline()
 	if hasCtxDeadline {
-		_ = client.conn.SetDeadline(ctxDeadline)
+		_ = transport.setDeadline(ctxDeadline)
 	}
 	stopCancel := context.AfterFunc(ctx, func() {
-		_ = client.conn.SetDeadline(time.Now())
+		_ = transport.setDeadline(time.Now())
 	})
 	defer stopCancel()
 
-	if err := client.sendMessage(rfbBuildSetPixelFormat()); err != nil {
+	if err := transport.sendMessage(rfbBuildSetPixelFormat()); err != nil {
 		return RFBScreenshotResult{}, err
 	}
-	if err := client.sendMessage(rfbBuildScreenshotEncodings()); err != nil {
+	if err := transport.sendMessage(rfbBuildScreenshotEncodings()); err != nil {
 		return RFBScreenshotResult{}, err
 	}
 
-	fbW := int(client.width)
-	fbH := int(client.height)
+	fbW, fbH := transport.framebufferSize()
 	if fbW <= 0 || fbH <= 0 || fbW > rfbMaxFramebufferDim || fbH > rfbMaxFramebufferDim {
 		return RFBScreenshotResult{}, fmt.Errorf("invalid RFB framebuffer size %dx%d", fbW, fbH)
 	}
 	fb := image.NewRGBA(image.Rect(0, 0, fbW, fbH))
 
-	if err := client.sendMessage(rfbBuildAutoFramebufferUpdate(rfbArmIntervalUS, 0, 0, uint16(fbW), uint16(fbH))); err != nil {
+	if err := transport.sendMessage(rfbBuildAutoFramebufferUpdate(rfbArmIntervalUS, 0, 0, uint16(fbW), uint16(fbH))); err != nil {
 		return RFBScreenshotResult{}, err
 	}
-	if err := client.sendMessage(rfbBuildFramebufferUpdateRequest(false, 0, 0, uint16(fbW), uint16(fbH))); err != nil {
+	if err := transport.sendMessage(rfbBuildFramebufferUpdateRequest(false, 0, 0, uint16(fbW), uint16(fbH))); err != nil {
 		return RFBScreenshotResult{}, err
 	}
 
-	stream := &rfbEncryptedStreamReader{r: client.conn, decMode: client.decMode}
+	stream := transport.encryptedStreamReader()
 	var zlibDec rfbPersistentZlib
 	defer zlibDec.Close()
 	var zrleDec rfbPersistentZlib
@@ -271,14 +265,14 @@ func CaptureHeadlessRFBScreenshot(ctx context.Context, opts RFBScreenshotOptions
 		if layout == nil && !fullPaintedAt.IsZero() {
 			graceAt := fullPaintedAt.Add(rfbScreenshotLayoutGraceWait)
 			if !hasCtxDeadline || graceAt.Before(ctxDeadline) {
-				_ = client.conn.SetDeadline(graceAt)
+				_ = transport.setDeadline(graceAt)
 			} else {
-				_ = client.conn.SetDeadline(ctxDeadline)
+				_ = transport.setDeadline(ctxDeadline)
 			}
 		} else if hasCtxDeadline {
-			_ = client.conn.SetDeadline(ctxDeadline)
+			_ = transport.setDeadline(ctxDeadline)
 		} else {
-			_ = client.conn.SetDeadline(time.Time{})
+			_ = transport.setDeadline(time.Time{})
 		}
 
 		msgType, err := rfbReadByte(stream)
@@ -289,7 +283,7 @@ func CaptureHeadlessRFBScreenshot(ctx context.Context, opts RFBScreenshotOptions
 					return RFBScreenshotResult{}, selErr
 				}
 				if rfbAllRectsPainted(fb, requiredRects) {
-					_ = client.DisarmUpdates()
+					_ = transport.DisarmUpdates()
 					return rfbEncodeScreenshot(fb, cropRect, displayLabel, displayCount)
 				}
 			}
@@ -426,7 +420,7 @@ func CaptureHeadlessRFBScreenshot(ctx context.Context, opts RFBScreenshotOptions
 				}
 			}
 			if resized {
-				if err := client.sendMessage(rfbBuildFramebufferUpdateRequest(false, 0, 0, uint16(fbW), uint16(fbH))); err != nil {
+				if err := transport.sendMessage(rfbBuildFramebufferUpdateRequest(false, 0, 0, uint16(fbW), uint16(fbH))); err != nil {
 					return RFBScreenshotResult{}, err
 				}
 				continue
@@ -437,14 +431,14 @@ func CaptureHeadlessRFBScreenshot(ctx context.Context, opts RFBScreenshotOptions
 					return RFBScreenshotResult{}, err
 				}
 				if rfbAllRectsPainted(fb, requiredRects) {
-					_ = client.DisarmUpdates()
+					_ = transport.DisarmUpdates()
 					return rfbEncodeScreenshot(fb, cropRect, displayLabel, displayCount)
 				}
 				if gotLayoutNow && !requestedAfterLayout {
 					requestedAfterLayout = true
 					for _, r := range requiredRects {
 						if !rfbRectFullyPainted(fb, r) {
-							if err := client.sendMessage(rfbBuildFramebufferUpdateRequest(false, uint16(r.Min.X), uint16(r.Min.Y), uint16(r.Dx()), uint16(r.Dy()))); err != nil {
+							if err := transport.sendMessage(rfbBuildFramebufferUpdateRequest(false, uint16(r.Min.X), uint16(r.Min.Y), uint16(r.Dx()), uint16(r.Dy()))); err != nil {
 								return RFBScreenshotResult{}, err
 							}
 						}

@@ -843,8 +843,9 @@ func TestTopologyBidirectionalVerification(t *testing.T) {
 		}
 	}
 	mustContainFile(t, root, "internal/aquarun/screenshot.go", "DefaultHeadlessRFBAddr", "ReadOffscreenKeychainPassword", "CaptureHeadlessRFBScreenshot")
+	mustContainFile(t, root, "internal/aquarun/rfb_screenshot.go", "dialHeadlessRFBReadOnly")
 	rfbShotText := mustRead(t, filepath.Join(root, "internal", "aquarun", "rfb_screenshot.go"))
-	if strings.Contains(rfbShotText, "sendEncryptedKey") || strings.Contains(rfbShotText, "sendEncryptedPointer") {
+	if strings.Contains(rfbShotText, "sendEncryptedKey") || strings.Contains(rfbShotText, "sendEncryptedPointer") || strings.Contains(rfbShotText, "UnlockIfLocked") {
 		t.Fatal("rfb_screenshot.go must remain read-only and never inject keyboard or pointer events")
 	}
 	if kc, ok := storage["offscreen_vnc_keychain"]; !ok || kc.Path != "keychain:aquarun.offscreen.vnc" {

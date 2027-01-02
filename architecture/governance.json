@@ -113,6 +113,11 @@
       "enforced_by": "TestGovernanceRFBPreAuthNoCredentials"
     },
     {
+      "id": "GOV-013",
+      "name": "rfb_screenshot_readonly_transport_boundary",
+      "enforced_by": "TestGovernanceRFBScreenshotReadOnlyBoundary"
+    },
+    {
       "id": "ARCH-001",
       "name": "topology_bidirectional_verification",
       "enforced_by": "TestTopologyBidirectionalVerification"

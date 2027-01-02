@@ -57,22 +57,26 @@ type RFBClientOptions struct {
 	IsLockedFn     func(user string) bool
 }
 
+type rfbTransport struct {
+	mu        sync.Mutex
+	conn      net.Conn
+	width     uint16
+	height    uint16
+	wrapKey   [16]byte
+	encMode   cipher.BlockMode
+	decMode   cipher.BlockMode
+	encSeq    uint32
+	encrypted bool
+	closed    bool
+}
+
 type RFBClient struct {
-	mu              sync.Mutex
-	conn            net.Conn
-	width           uint16
-	height          uint16
+	*rfbTransport
 	displayClick    rfbDisplayPoint
 	hasDisplayClick bool
-	wrapKey         [16]byte
 	recKey          [16]byte
-	encMode         cipher.BlockMode
-	decMode         cipher.BlockMode
-	encSeq          uint32
-	encrypted       bool
 	lastInputAt     time.Time
 	done            chan struct{}
-	closed          bool
 }
 
 type rfbMacKeySpec struct {
@@ -322,9 +326,14 @@ func parseIoregUserLockState(raw []byte, user string) (bool, error) {
 }
 
 func DialHeadlessRFB(ctx context.Context, opts RFBClientOptions) (*RFBClient, error) {
-	client, err := dialHeadlessRFBBase(ctx, opts)
+	transport, recKey, err := dialHeadlessRFBTransport(ctx, opts, true)
 	if err != nil {
 		return nil, err
+	}
+	client := &RFBClient{
+		rfbTransport: transport,
+		recKey:       recKey,
+		done:         make(chan struct{}),
 	}
 	if err := client.sendMessage(rfbBuildSetPixelFormat()); err != nil {
 		_ = client.Close()
@@ -339,11 +348,13 @@ func DialHeadlessRFB(ctx context.Context, opts RFBClientOptions) (*RFBClient, er
 		return nil, err
 	}
 
-	conn := client.conn
-	decMode := client.decMode
+	conn := transport.conn
+	decMode := transport.decMode
+	width := transport.width
+	height := transport.height
 	go func() {
 		consumeEncryptedRFBServerFrames(conn, decMode, func(body []byte) {
-			if pt, ok := parseRFBDisplayInfoClickPoint(body, client.width, client.height); ok {
+			if pt, ok := parseRFBDisplayInfoClickPoint(body, width, height); ok {
 				client.mu.Lock()
 				client.displayClick = pt
 				client.hasDisplayClick = true
@@ -355,29 +366,39 @@ func DialHeadlessRFB(ctx context.Context, opts RFBClientOptions) (*RFBClient, er
 	return client, nil
 }
 
-func dialHeadlessRFBBase(ctx context.Context, opts RFBClientOptions) (*RFBClient, error) {
+func dialHeadlessRFBReadOnly(ctx context.Context, opts RFBScreenshotOptions) (*rfbTransport, error) {
+	transport, _, err := dialHeadlessRFBTransport(ctx, RFBClientOptions{
+		Addr:        opts.Addr,
+		User:        opts.User,
+		Password:    opts.Password,
+		DialTimeout: opts.DialTimeout,
+	}, false)
+	return transport, err
+}
+
+func dialHeadlessRFBTransport(ctx context.Context, opts RFBClientOptions, keepInputKey bool) (*rfbTransport, [16]byte, error) {
 	addr := strings.TrimSpace(opts.Addr)
 	if addr == "" {
 		addr = DefaultHeadlessRFBAddr
 	}
 	if err := ValidateLoopbackRFBAddr(addr); err != nil {
-		return nil, err
+		return nil, [16]byte{}, err
 	}
 	if strings.TrimSpace(opts.User) == "" {
-		return nil, errors.New("RFB target user must not be empty")
+		return nil, [16]byte{}, errors.New("RFB target user must not be empty")
 	}
 	if opts.Password == "" {
-		return nil, errors.New("RFB password must not be empty")
+		return nil, [16]byte{}, errors.New("RFB password must not be empty")
 	}
 	ch, _, err := dialAppleRFBDHChallenge(ctx, addr, opts.DialTimeout, defaultRFBHandshakeTimeout)
 	if err != nil {
-		return nil, err
+		return nil, [16]byte{}, err
 	}
 	conn := ch.conn
 	stopCancel := ch.stopCancel
-	fail := func(err error) (*RFBClient, error) {
+	fail := func(err error) (*rfbTransport, [16]byte, error) {
 		ch.close()
-		return nil, err
+		return nil, [16]byte{}, err
 	}
 
 	p := ch.prime
@@ -508,108 +529,111 @@ func dialHeadlessRFBBase(ctx context.Context, opts RFBClientOptions) (*RFBClient
 		return fail(fmt.Errorf("write SetMode: %w", err))
 	}
 
-	client := &RFBClient{
+	transport := &rfbTransport{
 		conn:    conn,
 		width:   width,
 		height:  height,
 		wrapKey: wrapKey,
-		done:    make(chan struct{}),
 	}
-	if err := client.enableRecordEncryption(); err != nil {
+	recKey, err := transport.enableRecordEncryption(keepInputKey)
+	if err != nil {
 		stopCancel()
-		_ = client.Close()
-		return nil, fmt.Errorf("enable RFB record encryption: %w", err)
+		_ = transport.Close()
+		return nil, [16]byte{}, fmt.Errorf("enable RFB record encryption: %w", err)
 	}
 	stopCancel()
 	_ = conn.SetDeadline(time.Time{})
-	return client, nil
+	return transport, recKey, nil
 }
 
-func (c *RFBClient) enableRecordEncryption() error {
-	if _, err := c.conn.Write(rfbBuildSetEncryption1()); err != nil {
-		return err
+func (t *rfbTransport) enableRecordEncryption(keepInputKey bool) ([16]byte, error) {
+	if _, err := t.conn.Write(rfbBuildSetEncryption1()); err != nil {
+		return [16]byte{}, err
 	}
-	if _, err := c.conn.Write(rfbBuildSetEncryption2()); err != nil {
-		return err
+	if _, err := t.conn.Write(rfbBuildSetEncryption2()); err != nil {
+		return [16]byte{}, err
 	}
 	for {
 		var msgType [1]byte
-		if _, err := io.ReadFull(c.conn, msgType[:]); err != nil {
-			return fmt.Errorf("read rekey message type: %w", err)
+		if _, err := io.ReadFull(t.conn, msgType[:]); err != nil {
+			return [16]byte{}, fmt.Errorf("read rekey message type: %w", err)
 		}
 		switch msgType[0] {
 		case 0x00:
 			var pad [1]byte
-			if _, err := io.ReadFull(c.conn, pad[:]); err != nil {
-				return err
+			if _, err := io.ReadFull(t.conn, pad[:]); err != nil {
+				return [16]byte{}, err
 			}
-			nRects, err := rfbReadU16(c.conn)
+			nRects, err := rfbReadU16(t.conn)
 			if err != nil {
-				return err
+				return [16]byte{}, err
 			}
 			for i := 0; i < int(nRects); i++ {
 				var hdr [12]byte
-				if _, err := io.ReadFull(c.conn, hdr[:]); err != nil {
-					return err
+				if _, err := io.ReadFull(t.conn, hdr[:]); err != nil {
+					return [16]byte{}, err
 				}
 				encType := binary.BigEndian.Uint32(hdr[8:12])
 				if encType == 0x44f {
 					var body [36]byte
-					if _, err := io.ReadFull(c.conn, body[:]); err != nil {
-						return err
+					if _, err := io.ReadFull(t.conn, body[:]); err != nil {
+						return [16]byte{}, err
 					}
-					wrapBlk, err := aes.NewCipher(c.wrapKey[:])
+					wrapBlk, err := aes.NewCipher(t.wrapKey[:])
 					if err != nil {
-						return err
+						return [16]byte{}, err
 					}
 					var key [16]byte
 					var iv [16]byte
 					wrapBlk.Decrypt(key[:], body[4:20])
 					wrapBlk.Decrypt(iv[:], body[20:36])
+					defer clear(iv[:])
 					recBlk, err := aes.NewCipher(key[:])
 					if err != nil {
-						return err
+						clear(key[:])
+						return [16]byte{}, err
 					}
 					decBlk, err := aes.NewCipher(key[:])
 					if err != nil {
-						return err
+						clear(key[:])
+						return [16]byte{}, err
 					}
-					c.recKey = key
-					c.encMode = cipher.NewCBCEncrypter(recBlk, iv[:])
-					c.decMode = cipher.NewCBCDecrypter(decBlk, iv[:])
-					c.encSeq = 0
-					c.encrypted = true
-					for j := range c.wrapKey {
-						c.wrapKey[j] = 0
+					t.encMode = cipher.NewCBCEncrypter(recBlk, iv[:])
+					t.decMode = cipher.NewCBCDecrypter(decBlk, iv[:])
+					t.encSeq = 0
+					t.encrypted = true
+					clear(t.wrapKey[:])
+					if !keepInputKey {
+						clear(key[:])
 					}
-					return nil
+					return key, nil
 				}
-				return fmt.Errorf("unexpected framebuffer encoding 0x%x before rekey", encType)
+				return [16]byte{}, fmt.Errorf("unexpected framebuffer encoding 0x%x before rekey", encType)
 			}
 		case 0x02:
 		case 0x0c:
 			var hdr [7]byte
-			if _, err := io.ReadFull(c.conn, hdr[:]); err != nil {
-				return err
+			if _, err := io.ReadFull(t.conn, hdr[:]); err != nil {
+				return [16]byte{}, err
 			}
 		default:
-			return fmt.Errorf("unexpected RFB server message 0x%02x before rekey", msgType[0])
+			return [16]byte{}, fmt.Errorf("unexpected RFB server message 0x%02x before rekey", msgType[0])
 		}
 	}
 }
 
-func (c *RFBClient) sendMessage(body []byte) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.sendMessageLocked(body)
+func (t *rfbTransport) sendMessage(body []byte) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.sendMessageLocked(body)
 }
 
-func (c *RFBClient) sendMessageLocked(body []byte) error {
-	if c.closed {
+func (t *rfbTransport) sendMessageLocked(body []byte) error {
+	if t.closed {
 		return net.ErrClosed
 	}
-	if !c.encrypted {
-		_, err := c.conn.Write(body)
+	if !t.encrypted {
+		_, err := t.conn.Write(body)
 		return err
 	}
 	baseLen := 2 + len(body)
@@ -624,14 +648,14 @@ func (c *RFBClient) sendMessageLocked(body []byte) error {
 
 	h := sha1.New()
 	var seqBuf [4]byte
-	binary.BigEndian.PutUint32(seqBuf[:], c.encSeq)
+	binary.BigEndian.PutUint32(seqBuf[:], t.encSeq)
 	h.Write(seqBuf[:])
 	h.Write(plain[:baseLen+fillLen])
 	copy(plain[baseLen+fillLen:], h.Sum(nil))
-	c.encSeq++
+	t.encSeq++
 
 	ct := make([]byte, len(plain))
-	c.encMode.CryptBlocks(ct, plain)
+	t.encMode.CryptBlocks(ct, plain)
 	for i := range plain {
 		plain[i] = 0
 	}
@@ -639,8 +663,41 @@ func (c *RFBClient) sendMessageLocked(body []byte) error {
 	frame := make([]byte, 2+len(ct))
 	binary.BigEndian.PutUint16(frame[0:2], uint16(len(ct)))
 	copy(frame[2:], ct)
-	_, err := c.conn.Write(frame)
+	_, err := t.conn.Write(frame)
 	return err
+}
+
+func (t *rfbTransport) DisarmUpdates() error {
+	return t.sendMessage(rfbBuildAutoFramebufferUpdate(rfbDisarmIntervalUS, 0, 0, 0, 0))
+}
+
+func (t *rfbTransport) framebufferSize() (int, int) {
+	return int(t.width), int(t.height)
+}
+
+func (t *rfbTransport) setDeadline(deadline time.Time) error {
+	return t.conn.SetDeadline(deadline)
+}
+
+func (t *rfbTransport) encryptedStreamReader() *rfbEncryptedStreamReader {
+	return &rfbEncryptedStreamReader{r: t.conn, decMode: t.decMode}
+}
+
+func (t *rfbTransport) closeLocked() error {
+	if t.closed {
+		return nil
+	}
+	t.closed = true
+	for i := range t.wrapKey {
+		t.wrapKey[i] = 0
+	}
+	return t.conn.Close()
+}
+
+func (t *rfbTransport) Close() error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.closeLocked()
 }
 
 func (c *RFBClient) nextInputDeltaUSLocked() uint32 {
@@ -772,10 +829,6 @@ func (c *RFBClient) clearPasswordField(ctx context.Context, delay time.Duration)
 		return err
 	}
 	return sleepWithContext(ctx, delay*2)
-}
-
-func (c *RFBClient) DisarmUpdates() error {
-	return c.sendMessage(rfbBuildAutoFramebufferUpdate(rfbDisarmIntervalUS, 0, 0, 0, 0))
 }
 
 func (c *RFBClient) unlockClickPoint() (uint16, uint16) {
@@ -927,15 +980,8 @@ func (c *RFBClient) Alive() bool {
 func (c *RFBClient) Close() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.closed {
-		return nil
-	}
-	c.closed = true
-	for i := range c.wrapKey {
-		c.wrapKey[i] = 0
-	}
 	for i := range c.recKey {
 		c.recKey[i] = 0
 	}
-	return c.conn.Close()
+	return c.closeLocked()
 }

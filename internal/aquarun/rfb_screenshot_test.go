@@ -482,6 +482,47 @@ func TestCaptureHeadlessRFBScreenshotLateLayoutAndPartialFrame(t *testing.T) {
 	})
 }
 
+func TestDialHeadlessRFBReadOnlyTransportIsolation(t *testing.T) {
+	srv := startMockAppleRFBServer(t, "e2e", "Pass!99", true, true)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	transport, err := dialHeadlessRFBReadOnly(ctx, RFBScreenshotOptions{
+		Addr:     srv.addr(),
+		User:     "e2e",
+		Password: "Pass!99",
+	})
+	if err != nil {
+		t.Fatalf("dialHeadlessRFBReadOnly: %v", err)
+	}
+	w, h := transport.framebufferSize()
+	if w != 1920 || h != 1080 {
+		t.Fatalf("unexpected framebufferSize: %dx%d", w, h)
+	}
+	if !transport.encrypted {
+		t.Fatal("read-only transport must enable encrypted record layer")
+	}
+	var zeroKey [16]byte
+	if transport.wrapKey != zeroKey {
+		t.Fatal("read-only transport must zero wrapKey after rekey")
+	}
+	if err := transport.DisarmUpdates(); err != nil {
+		t.Fatalf("DisarmUpdates failed: %v", err)
+	}
+	if err := transport.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+	if err := transport.Close(); err != nil {
+		t.Fatalf("second Close must be idempotent: %v", err)
+	}
+	if err := transport.DisarmUpdates(); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("expected net.ErrClosed after Close, got %v", err)
+	}
+	if srv.gotClick.Load() || srv.gotReturn.Load() || srv.gotClearField.Load() {
+		t.Fatal("read-only transport must never inject input events")
+	}
+}
+
 func TestContractXcodeDoctorPruneAndRFBScreenshot(t *testing.T) {
 	TestEvaluateXcodeFirstLaunchCheck(t)
 	TestApplyPrivilegedXcodeFirstLaunch(t)
@@ -489,6 +530,7 @@ func TestContractXcodeDoctorPruneAndRFBScreenshot(t *testing.T) {
 	TestDefaultCheckXcodeFirstLaunchIgnoresCallerPATH(t)
 	TestPruneStaleRemoteBinariesShellSafety(t)
 	TestPruneStaleRemoteBinariesFailClosedOnUnreadablePlist(t)
+	TestDialHeadlessRFBReadOnlyTransportIsolation(t)
 	TestCaptureHeadlessRFBScreenshotEndToEndEncrypted(t)
 	TestCaptureHeadlessRFBScreenshotLateLayoutAndPartialFrame(t)
 	TestRunScreenshotCLIContracts(t)
