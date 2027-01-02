@@ -1093,7 +1093,7 @@ func (m *RunnerManager) Add(opts AddOptions) (RunnerReceipt, error) {
 	rec.TokenSource = tokenSource
 
 	abort := func(cause error) (RunnerReceipt, error) {
-		_ = host.LaunchctlBootout(label, plistPath)
+		_, _, _ = bootoutLaunchAgentAndWait(host, label, plistPath, m.sleep)
 		_ = host.Remove(descriptorPath)
 		_ = host.Remove(plistPath)
 		if !opts.NoIsolateDirs {
@@ -1686,7 +1686,8 @@ func (m *RunnerManager) stopRunnerOn(id, mode, user string, waitSec int, force, 
 		rec.Summary = fmt.Sprintf("dry-run: would stop runner %q", id)
 		return rec, nil
 	}
-	if err := loc.entry.host.LaunchctlBootout(label, plistPath); err != nil {
+	after, afterErr, err := bootoutLaunchAgentAndWait(loc.entry.host, label, plistPath, m.sleep)
+	if err != nil {
 		return m.failWithEvent(rec, err, 1)
 	}
 	rec.Changes = []RunnerChange{{
@@ -1696,20 +1697,6 @@ func (m *RunnerManager) stopRunnerOn(id, mode, user string, waitSec int, force, 
 		Summary: "Booted out LaunchAgent",
 	}}
 	rec.RollbackCommand = "aquarun runner start --id " + FormatShellArg(id)
-	var (
-		after    LaunchdStatus
-		afterErr error
-	)
-	const stopWaitAttempts = 25
-	for attempt := 0; attempt < stopWaitAttempts; attempt++ {
-		after, afterErr = loc.entry.host.LaunchctlPrint(label)
-		if !after.Running() {
-			break
-		}
-		if attempt < stopWaitAttempts-1 {
-			m.sleep(200 * time.Millisecond)
-		}
-	}
 	if afterErr != nil {
 		rec.Warnings = append(rec.Warnings, fmt.Sprintf("launchctl print after stop: %s", firstLine(afterErr.Error())))
 	}
@@ -2156,7 +2143,7 @@ func (m *RunnerManager) Remove(id string, opts RemoveOptions) (RunnerReceipt, er
 
 	changes := make([]RunnerChange, 0, 5)
 	if status.Loaded || status.Running() || plistExists {
-		if err := loc.entry.host.LaunchctlBootout(label, plistPath); err != nil {
+		if _, _, err := bootoutLaunchAgentAndWait(loc.entry.host, label, plistPath, m.sleep); err != nil {
 			return m.failWithEvent(rec, err, 1)
 		}
 		changes = append(changes, RunnerChange{Kind: "launchd", Action: "stop", Target: label, Summary: "Booted out LaunchAgent"})

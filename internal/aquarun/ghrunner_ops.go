@@ -308,7 +308,7 @@ func (m *RunnerManager) updateRunnerOn(id, mode, user string, opts UpdateOptions
 	}
 
 	changes := make([]RunnerChange, 0, 10)
-	if _, _, err := rebootstrapLaunchAgent(loc.entry.host, label, plistPath, true, false, m.sleep); err != nil {
+	if _, _, err := bootoutLaunchAgentAndWait(loc.entry.host, label, plistPath, m.sleep); err != nil {
 		rec.Changes = changes
 		return m.failWithEvent(rec, err, 1)
 	}

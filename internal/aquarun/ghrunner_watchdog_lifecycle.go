@@ -442,7 +442,7 @@ func (m *RunnerManager) WatchdogStop(dryRun bool) (RunnerReceipt, error) {
 	status, _ := host.LaunchctlPrint(WatchdogLabel)
 	plistExists, _, _ := host.PathExists(plistPath)
 	if status.Loaded || status.Running() || plistExists {
-		if err := host.LaunchctlBootout(WatchdogLabel, plistPath); err != nil {
+		if _, _, err := bootoutLaunchAgentAndWait(host, WatchdogLabel, plistPath, m.sleep); err != nil {
 			return m.failWithEvent(rec, err, 1)
 		}
 		changes = append(changes, RunnerChange{Kind: "launchd", Action: "stop", Target: WatchdogLabel, Summary: "Booted out watchdog LaunchAgent"})

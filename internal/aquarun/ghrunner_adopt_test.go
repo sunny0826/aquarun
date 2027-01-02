@@ -681,6 +681,83 @@ func TestAdoptRollbackRestoresLegacyPlistOnWriteFailure(t *testing.T) {
 	}
 }
 
+type slowDrainAdoptHost struct {
+	*fakeRunnerHost
+	drainingLabel      string
+	remainingPolls     int
+	bootstrappedActive bool
+}
+
+func (h *slowDrainAdoptHost) LaunchctlBootout(label, plistPath string) error {
+	h.bootouts = append(h.bootouts, label)
+	h.drainingLabel = label
+	h.remainingPolls = 2
+	return nil
+}
+
+func (h *slowDrainAdoptHost) LaunchctlPrint(label string) (LaunchdStatus, error) {
+	if h.drainingLabel != "" && label == h.drainingLabel {
+		if h.remainingPolls > 0 {
+			h.remainingPolls--
+			return LaunchdStatus{Loaded: true, PID: 888, State: "running"}, nil
+		}
+		delete(h.launchd, label)
+		h.drainingLabel = ""
+		return LaunchdStatus{}, nil
+	}
+	return h.fakeRunnerHost.LaunchctlPrint(label)
+}
+
+func (h *slowDrainAdoptHost) LaunchctlBootstrap(plistPath string) error {
+	if h.drainingLabel != "" {
+		h.bootstrappedActive = true
+		return errors.New("previous LaunchAgent still draining")
+	}
+	return h.fakeRunnerHost.LaunchctlBootstrap(plistPath)
+}
+
+func TestAdoptAndDetachRestoreWaitForBootoutDrain(t *testing.T) {
+	home := "/Users/xd"
+	base := newFakeHost(RunnerModeHost, "xd", 501, home)
+	host := &slowDrainAdoptHost{fakeRunnerHost: base}
+	mgr, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeHost: base}, nil)
+	mgr.HostFactory = func(mode string) (RunnerHost, error) {
+		if mode != RunnerModeHost {
+			return nil, errors.New("unavailable")
+		}
+		return host, nil
+	}
+	mgr.AquarunBin = "/usr/local/bin/aquarun"
+	mgr.Sleep = func(time.Duration) {}
+
+	dir := "/Users/xd/slow-drain-runner"
+	legacyLabel := "actions.runner.acme-demo.drain"
+	seedLegacyRunner(t, base, home, legacySeedOptions{
+		Dir:       dir,
+		Label:     legacyLabel,
+		AgentName: "drain",
+		TopRunsvc: true,
+		Launchd:   &LaunchdStatus{Loaded: true, PID: 888, State: "running"},
+	})
+
+	adoptRec, err := mgr.Adopt(AdoptOptions{Dir: dir, ID: "drain-app"})
+	if err != nil || !adoptRec.OK {
+		t.Fatalf("Adopt must wait for legacy bootout drain before bootstrapping: err=%v rec=%+v", err, adoptRec)
+	}
+	if host.bootstrappedActive {
+		t.Fatal("Adopt bootstrapped new LaunchAgent before legacy LaunchAgent finished draining")
+	}
+
+	base.launchd[RunnerLabelForID("drain-app")] = LaunchdStatus{Loaded: true, PID: 999, State: "running"}
+	detachRec, err := mgr.Detach("drain-app", DetachOptions{RestoreLegacy: true})
+	if err != nil || !detachRec.OK {
+		t.Fatalf("Detach --restore-legacy must wait for aquarun bootout drain before restoring legacy LaunchAgent: err=%v rec=%+v", err, detachRec)
+	}
+	if host.bootstrappedActive {
+		t.Fatal("Detach --restore-legacy bootstrapped legacy LaunchAgent before aquarun LaunchAgent finished draining")
+	}
+}
+
 func TestAdoptAllDiscovered(t *testing.T) {
 	home := "/Users/xd"
 	host := newFakeHost(RunnerModeHost, "xd", 501, home)

@@ -944,7 +944,7 @@ func (m *RunnerManager) adoptOne(entry runnerHostEntry, opts AdoptOptions, dir s
 	bootstrapAttempted := false
 	restoreLegacy := func() {
 		if bootstrapAttempted {
-			_ = host.LaunchctlBootout(label, plistPath)
+			_, _, _ = bootoutLaunchAgentAndWait(host, label, plistPath, m.sleep)
 		}
 		snap.Restore(host)
 		if serviceRemoved {
@@ -979,7 +979,7 @@ func (m *RunnerManager) adoptOne(entry runnerHostEntry, opts AdoptOptions, dir s
 	}
 
 	for _, plan := range plans {
-		if err := host.LaunchctlBootout(plan.ref.Label, plan.ref.Path); err != nil {
+		if _, _, err := bootoutLaunchAgentAndWait(host, plan.ref.Label, plan.ref.Path, m.sleep); err != nil {
 			return abort(fmt.Errorf("stop legacy LaunchAgent %s: %w", plan.ref.Label, err))
 		}
 		stopped = append(stopped, plan)
@@ -1403,7 +1403,7 @@ func (m *RunnerManager) Detach(id string, opts DetachOptions) (RunnerReceipt, er
 
 	changes := make([]RunnerChange, 0, 8)
 	if status.Loaded || status.Running() || plistExists {
-		if err := loc.entry.host.LaunchctlBootout(label, plistPath); err != nil {
+		if _, _, err := bootoutLaunchAgentAndWait(loc.entry.host, label, plistPath, m.sleep); err != nil {
 			return m.failWithEvent(rec, err, 1)
 		}
 		changes = append(changes, RunnerChange{Kind: "launchd", Action: "stop", Target: label, Summary: "Booted out LaunchAgent"})
