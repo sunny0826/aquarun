@@ -103,7 +103,7 @@ func TestContractRunnerJobHooksSafety(t *testing.T) {
 			{PID: 506, PPID: 1, UID: 502, Command: "/usr/bin/sleep 60", EnvText: "HOME=/Users/e2e"},
 			{PID: 507, PPID: 1, UID: 502, Command: "/tmp/matrix-untagged-sibling", EnvText: "GITHUB_RUN_ID=9988"},
 		}
-		victims := SelectOrphanProcesses(procs, 400, 502, "inferyard", runnerDir, "inferyard-123", "9988")
+		victims := SelectOrphanProcesses(procs, 400, 502, "inferyard", runnerDir, "inferyard-123")
 		gotPIDs := make([]int, 0, len(victims))
 		for _, v := range victims {
 			gotPIDs = append(gotPIDs, v.PID)
@@ -376,7 +376,7 @@ func TestDefaultListHookProcessesReadsEnvOnMacOS(t *testing.T) {
 		if err != nil {
 			t.Fatalf("defaultListHookProcesses: %v", err)
 		}
-		victims := SelectOrphanProcesses(procs, os.Getpid(), os.Getuid(), "probe-slot", "", tag, "")
+		victims := SelectOrphanProcesses(procs, os.Getpid(), os.Getuid(), "probe-slot", "", tag)
 		for _, v := range victims {
 			if v.PID == cmd.Process.Pid {
 				return

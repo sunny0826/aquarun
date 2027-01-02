@@ -63,11 +63,6 @@ type batchLaunchdInfo struct {
 	plistChecked bool
 }
 
-func parseWatchdogBatchOutput(raw, user string) (bool, []watchdogBatchRunner) {
-	guiOK, items, _ := parseWatchdogBatchOutputWithPrefix(raw, user, "===AQB_TEST_")
-	return guiOK, items
-}
-
 func parseWatchdogBatchOutputWithPrefix(raw, user, prefix string) (bool, []watchdogBatchRunner, bool) {
 	type rawRec struct {
 		path string
