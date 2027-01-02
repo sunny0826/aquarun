@@ -1431,3 +1431,80 @@ func TestHeadlessRFBUnlockReleasesShiftOnCancel(t *testing.T) {
 		t.Fatalf("expected ShiftL to be released on cancel: downSeen=%t upSeen=%t down=%t", srv.shiftDownSeen.Load(), srv.shiftUpSeen.Load(), srv.shiftDown.Load())
 	}
 }
+
+func TestRFBKeepaliveKeychainFailureTimestampAndConcurrentCloseAll(t *testing.T) {
+	t.Run("multi_user_keychain_failure_records_completion_timestamp", func(t *testing.T) {
+		var mu sync.Mutex
+		curTime := time.Date(2026, 12, 31, 9, 0, 0, 0, time.UTC)
+		base := curTime
+
+		mgr := NewRFBKeepaliveManager(nil)
+		mgr.NowFn = func() time.Time {
+			mu.Lock()
+			defer mu.Unlock()
+			return curTime
+		}
+		mgr.HasKeychainFn = func(string) bool { return true }
+		mgr.IsLockedFn = func(string) bool { return true }
+		mgr.ReadKeychainFn = func(user string) (string, error) {
+			mu.Lock()
+			curTime = curTime.Add(time.Second)
+			mu.Unlock()
+			if user == "offscreen_badkc" {
+				return "", errors.New("keychain locked")
+			}
+			return "secret", nil
+		}
+		mgr.ConnectFn = func(_ context.Context, _ RFBClientOptions) (RFBKeepaliveSession, bool, error) {
+			mu.Lock()
+			curTime = curTime.Add(12 * time.Second)
+			mu.Unlock()
+			return newFakeRFBSession(), true, nil
+		}
+		defer mgr.CloseAll()
+
+		st := mgr.EnsureUsers(context.Background(), []string{"offscreen_slow", "offscreen_badkc"})
+		bad := st["offscreen_badkc"]
+		gotTS, err := time.Parse(time.RFC3339Nano, bad.LastErrorAt)
+		if err != nil {
+			t.Fatalf("parse LastErrorAt %q: %v", bad.LastErrorAt, err)
+		}
+		wantTS := base.Add(14 * time.Second)
+		if !gotTS.Equal(wantTS) {
+			t.Fatalf("expected keychain failure LastErrorAt=%s, got %s", wantTS, gotTS)
+		}
+	})
+
+	t.Run("concurrent_close_all_during_connect_closes_orphan_session", func(t *testing.T) {
+		inConnect := make(chan struct{})
+		releaseConnect := make(chan struct{})
+		orphanSess := newFakeRFBSession()
+
+		mgr := NewRFBKeepaliveManager(nil)
+		mgr.HasKeychainFn = func(string) bool { return true }
+		mgr.ReadKeychainFn = func(string) (string, error) { return "secret", nil }
+		mgr.IsLockedFn = func(string) bool { return true }
+		mgr.ConnectFn = func(_ context.Context, _ RFBClientOptions) (RFBKeepaliveSession, bool, error) {
+			close(inConnect)
+			<-releaseConnect
+			return orphanSess, true, nil
+		}
+
+		done := make(chan map[string]HeadlessKeepaliveStatus, 1)
+		go func() {
+			done <- mgr.EnsureUsers(context.Background(), []string{"offscreen_race"})
+		}()
+
+		<-inConnect
+		mgr.CloseAll()
+		close(releaseConnect)
+
+		st := <-done
+		if _, ok := st["offscreen_race"]; ok {
+			t.Fatalf("closed entry must not reappear in status map: %+v", st)
+		}
+		if orphanSess.closed.Load() != 1 {
+			t.Fatalf("expected orphaned session to be closed once, got %d", orphanSess.closed.Load())
+		}
+	})
+}

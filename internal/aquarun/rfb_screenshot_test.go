@@ -342,6 +342,17 @@ func TestRunScreenshotCLIContracts(t *testing.T) {
 	}
 
 	screenshotGOOS = func() string { return "darwin" }
+	selfKeychainTouched := false
+	screenshotHasKeychainFn = func(string) bool {
+		selfKeychainTouched = true
+		return false
+	}
+	if selfUser := strings.TrimSpace(CurrentUsername()); selfUser != "" {
+		rc, out, _ = captureStdoutStderr(t, func() int { return RunScreenshot([]string{"--user", selfUser, "--json"}) })
+		if rc != 2 || selfKeychainTouched {
+			t.Fatalf("expected primary user %q rejected with exit 2 before keychain lookup, got rc=%d touched=%t out=%q", selfUser, rc, selfKeychainTouched, out)
+		}
+	}
 	screenshotHasKeychainFn = func(string) bool { return false }
 	rc, out, _ = captureStdoutStderr(t, func() int { return RunScreenshot([]string{"--user", "e2e", "--display", "bad", "--json"}) })
 	if rc != 2 || !strings.Contains(out, "invalid display selector") {

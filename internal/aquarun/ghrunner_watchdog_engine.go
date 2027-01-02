@@ -153,7 +153,11 @@ func (e *WatchdogEngine) Step() error {
 	if e.Manager != nil && strings.TrimSpace(e.Manager.ConfigPath) != "" && fileExists(e.Manager.ConfigPath) {
 		e.Manager.Config = LoadConfig(e.Manager.ConfigPath)
 	}
-	e.syncStateHeader(now)
+	var headlessUsers []string
+	if e.AquaWatchdog {
+		headlessUsers = e.offscreenKeepaliveUsers()
+	}
+	e.syncStateHeader(now, headlessUsers)
 
 	if e.RFBKeepalive != nil && e.AquaWatchdog {
 		rfbCtx := e.runCtx
@@ -174,7 +178,7 @@ func (e *WatchdogEngine) Step() error {
 		for u, st := range e.state.HeadlessKeepalive {
 			prevActive[u] = st.Active
 		}
-		nextKeepalive := e.RFBKeepalive.EnsureUsers(rfbCtx, e.offscreenKeepaliveUsers())
+		nextKeepalive := e.RFBKeepalive.EnsureUsers(rfbCtx, headlessUsers)
 		e.state.HeadlessKeepalive = nextKeepalive
 		for u, st := range nextKeepalive {
 			if st.Active && !prevActive[u] {
@@ -523,7 +527,7 @@ func (e *WatchdogEngine) Shutdown() {
 	e.saveState()
 }
 
-func (e *WatchdogEngine) syncStateHeader(now time.Time) {
+func (e *WatchdogEngine) syncStateHeader(now time.Time, headlessUsers []string) {
 	intervalSec := int(e.Interval.Seconds())
 	if intervalSec <= 0 {
 		intervalSec = DefaultWatchdogIntervalSec
@@ -539,7 +543,7 @@ func (e *WatchdogEngine) syncStateHeader(now time.Time) {
 	e.state.AquaWatchdogEnabled = e.AquaWatchdog
 	e.state.NotifyCmd = strings.TrimSpace(e.NotifyCmd)
 	if e.AquaWatchdog {
-		e.state.HeadlessUsers = e.offscreenKeepaliveUsers()
+		e.state.HeadlessUsers = headlessUsers
 	} else {
 		e.state.HeadlessUsers = nil
 	}
@@ -549,7 +553,11 @@ func (e *WatchdogEngine) publishStartupState() {
 	if e.Manager != nil && strings.TrimSpace(e.Manager.ConfigPath) != "" && fileExists(e.Manager.ConfigPath) {
 		e.Manager.Config = LoadConfig(e.Manager.ConfigPath)
 	}
-	e.syncStateHeader(e.now())
+	var headlessUsers []string
+	if e.AquaWatchdog {
+		headlessUsers = e.offscreenKeepaliveUsers()
+	}
+	e.syncStateHeader(e.now(), headlessUsers)
 	e.saveState()
 }
 

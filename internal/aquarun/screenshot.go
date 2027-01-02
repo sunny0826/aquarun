@@ -111,7 +111,7 @@ func RunScreenshot(argv []string) int {
 	}
 
 	user := strings.TrimSpace(*flagUser)
-	if err := ValidateUsername(user); err != nil {
+	if err := validateOffscreenTargetUser(user); err != nil {
 		return emitScreenshotReceipt(*flagJSON, ScreenshotReceipt{OK: false, Error: err.Error()}, 2)
 	}
 	if err := validateRFBDisplaySelector(*flagDisplay); err != nil {
