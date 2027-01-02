@@ -286,6 +286,10 @@ func RunInAquaSession(opts RunOptions) (int, error) {
 	if out, err := runSSH(opts.User, opts.SSHKey, prepCmd, nil); err != nil {
 		return 1, fmt.Errorf("prepare run dir: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
+	defer func() {
+		cleanup := fmt.Sprintf("launchctl bootout gui/%d/%s 2>/dev/null || true; rm -rf %s", opts.UID, label, ShellQuote(runDir))
+		_, _ = runSSH(opts.User, opts.SSHKey, cleanup, nil)
+	}()
 	if out, err := runSSH(opts.User, opts.SSHKey, fmt.Sprintf("cat > %s && chmod 644 %s", ShellQuote(jobPath), ShellQuote(jobPath)), jobBytes); err != nil {
 		return 1, fmt.Errorf("write job spec: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
@@ -297,11 +301,6 @@ func RunInAquaSession(opts RunOptions) (int, error) {
 	if out, err := runSSH(opts.User, opts.SSHKey, bootCmd, nil); err != nil {
 		return 1, fmt.Errorf("bootstrap gui/%d launch agent: %w (%s)", opts.UID, err, strings.TrimSpace(string(out)))
 	}
-
-	defer func() {
-		cleanup := fmt.Sprintf("launchctl bootout gui/%d/%s 2>/dev/null || true; rm -rf %s", opts.UID, label, ShellQuote(runDir))
-		_, _ = runSSH(opts.User, opts.SSHKey, cleanup, nil)
-	}()
 
 	return waitForWorker(workerWaitOptions{
 		User:          opts.User,

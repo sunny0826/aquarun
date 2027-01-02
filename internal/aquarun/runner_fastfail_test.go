@@ -426,3 +426,50 @@ func TestRunInAquaSessionPassesExitFileToWorker(t *testing.T) {
 		}
 	}
 }
+
+func TestRunInAquaSessionCleansRunDirOnStagingOrBootstrapFailure(t *testing.T) {
+	cases := []struct {
+		name   string
+		failOn func(string) bool
+	}{
+		{
+			name:   "job_spec_write_failure",
+			failOn: func(cmd string) bool { return strings.HasPrefix(cmd, "cat > ") && strings.Contains(cmd, "job.json") },
+		},
+		{
+			name:   "plist_write_failure",
+			failOn: func(cmd string) bool { return strings.HasPrefix(cmd, "cat > ") && strings.Contains(cmd, ".plist") },
+		},
+		{
+			name:   "launchctl_bootstrap_failure",
+			failOn: func(cmd string) bool { return strings.Contains(cmd, "launchctl bootstrap") },
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sharedRoot := t.TempDir()
+			var cleanedRunDir string
+			baseSSH := fakeWorkerSSHRun(t, nil)
+			opts := baseFastFailRunOptions(sharedRoot, func(context.Context, string, string, int, string) (LaunchdStatus, error) {
+				return LaunchdStatus{}, nil
+			})
+			opts.sshRunFn = func(user, sshKey, remoteCmd string, stdin []byte) ([]byte, error) {
+				if strings.Contains(remoteCmd, "rm -rf ") {
+					cleanedRunDir = remoteCmd
+					return nil, nil
+				}
+				if tc.failOn(remoteCmd) {
+					return []byte("boom"), errors.New("simulated failure")
+				}
+				return baseSSH(user, sshKey, remoteCmd, stdin)
+			}
+			rc, err := RunInAquaSession(opts)
+			if err == nil || rc != 1 {
+				t.Fatalf("expected failure rc=1, got rc=%d err=%v", rc, err)
+			}
+			if cleanedRunDir == "" || !strings.Contains(cleanedRunDir, filepath.Join(sharedRoot, "runs")) {
+				t.Fatalf("expected defer cleanup to remove runDir, got %q", cleanedRunDir)
+			}
+		})
+	}
+}
