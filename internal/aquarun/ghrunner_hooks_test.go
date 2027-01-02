@@ -269,14 +269,20 @@ func TestContractRunnerJobHooksSafety(t *testing.T) {
 }
 
 func TestAddRegistersHooksAndHistoryMergesOffscreenEvents(t *testing.T) {
-	home := "/Users/e2e"
+	home := t.TempDir()
 	host := newFakeHost(RunnerModeOffscreen, "e2e", 502, home)
 	tarBytes := makeRunnerTarGz(t)
 	gh, _ := newReleaseGitHubForOps(t, tarBytes)
 	mgr, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeOffscreen: host}, gh)
 	mgr.FlagMode = RunnerModeOffscreen
 	mgr.FlagUser = "e2e"
-	mgr.AquarunBin = "/usr/local/bin/aquarun"
+
+	stubBin := filepath.Join(t.TempDir(), "aquarun-stub")
+	stubScript := "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$AQUARUN_HOOK_ARGS_FILE\"\nexit \"${AQUARUN_HOOK_EXIT:-0}\"\n"
+	if err := os.WriteFile(stubBin, []byte(stubScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mgr.AquarunBin = stubBin
 
 	rec, err := mgr.Add(AddOptions{
 		ID:           "hooked",
@@ -287,22 +293,55 @@ func TestAddRegistersHooksAndHistoryMergesOffscreenEvents(t *testing.T) {
 		t.Fatalf("add hooked runner failed: err=%v rec=%+v", err, rec)
 	}
 	dir := RunnerInstallDir(home, "hooked")
-	startBin, startOK := ParseRunnerHookBinary(host.files[RunnerStartHookScriptPath(dir)])
-	completeBin, completeOK := ParseRunnerHookBinary(host.files[RunnerCompleteHookScriptPath(dir)])
-	if !startOK || startBin != "/usr/local/bin/aquarun" || !completeOK || completeBin != "/usr/local/bin/aquarun" {
-		t.Fatalf("unexpected hook binaries: start=(%q,%t) complete=(%q,%t)", startBin, startOK, completeBin, completeOK)
+	startPath := RunnerStartHookScriptPath(dir)
+	completePath := RunnerCompleteHookScriptPath(dir)
+	stagedBin := RunnerStagedBinaryPath(dir)
+	startBin, startOK := ParseRunnerHookBinary(host.files[startPath])
+	completeBin, completeOK := ParseRunnerHookBinary(host.files[completePath])
+	if !startOK || startBin != stagedBin || !completeOK || completeBin != stagedBin {
+		t.Fatalf("unexpected hook binaries: start=(%q,%t) complete=(%q,%t) want %q", startBin, startOK, completeBin, completeOK, stagedBin)
 	}
-	failStubDir := t.TempDir()
-	failStub := filepath.Join(failStubDir, "aquarun-fail")
-	if err := os.WriteFile(failStub, []byte("#!/bin/sh\nexit 17\n"), 0o755); err != nil {
-		t.Fatal(err)
+	for _, p := range []string{stagedBin, startPath, completePath} {
+		data, exists := host.files[p]
+		if !exists {
+			t.Fatalf("expected installed hook artifact %s", p)
+		}
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, data, 0o755); err != nil {
+			t.Fatal(err)
+		}
 	}
-	completeScriptFile := filepath.Join(failStubDir, "job-completed.sh")
-	if err := os.WriteFile(completeScriptFile, RenderRunnerCompleteHookScript(failStub, "hooked", dir), 0o755); err != nil {
-		t.Fatal(err)
+	runHookScript := func(scriptPath, exitCode string) ([]string, error) {
+		argsFile := filepath.Join(t.TempDir(), "args.txt")
+		cmd := exec.Command("/bin/sh", scriptPath)
+		cmd.Env = append(os.Environ(), "AQUARUN_HOOK_ARGS_FILE="+argsFile, "AQUARUN_HOOK_EXIT="+exitCode)
+		_, runErr := cmd.CombinedOutput()
+		rawArgs, readErr := os.ReadFile(argsFile)
+		if readErr != nil {
+			t.Fatalf("hook script %s did not invoke stub binary: runErr=%v readErr=%v", scriptPath, runErr, readErr)
+		}
+		trimmed := strings.TrimSuffix(string(rawArgs), "\n")
+		if trimmed == "" {
+			return nil, runErr
+		}
+		return strings.Split(trimmed, "\n"), runErr
 	}
-	if out, runErr := exec.Command("/bin/sh", completeScriptFile).CombinedOutput(); runErr != nil {
-		t.Fatalf("complete hook must swallow failing binary exit status and exit 0: err=%v out=%q", runErr, string(out))
+
+	gotStartArgs, startErr := runHookScript(startPath, "0")
+	wantStartArgs := []string{"runner", "hook", "start", "--id", "hooked", "--runner-dir", dir, "--session-type", RunnerSessionAqua, "--min-free-disk-gb", "30"}
+	if startErr != nil || !slices.Equal(gotStartArgs, wantStartArgs) {
+		t.Fatalf("start hook execution mismatch: err=%v got=%v want=%v", startErr, gotStartArgs, wantStartArgs)
+	}
+	if _, failErr := runHookScript(startPath, "17"); failErr == nil {
+		t.Fatal("start hook must propagate non-zero exit code")
+	}
+
+	gotCompleteArgs, completeErr := runHookScript(completePath, "17")
+	wantCompleteArgs := []string{"runner", "hook", "complete", "--id", "hooked", "--runner-dir", dir}
+	if completeErr != nil || !slices.Equal(gotCompleteArgs, wantCompleteArgs) {
+		t.Fatalf("complete hook must swallow failing binary exit status and pass complete args: err=%v got=%v want=%v", completeErr, gotCompleteArgs, wantCompleteArgs)
 	}
 	dotEnv := ParseDotEnv(string(host.files[filepath.Join(dir, ".env")]))
 	if dotEnv[EnvHookJobStarted] != RunnerStartHookScriptPath(dir) ||

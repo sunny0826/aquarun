@@ -122,8 +122,13 @@ func parseInitArgs(argv []string, errOut io.Writer) (parsedInitArgs, int, bool) 
 	return out, 0, true
 }
 
+var (
+	initGOOS            = func() string { return runtime.GOOS }
+	runPrivilegedInitFn = RunPrivilegedInit
+)
+
 func RunInit(argv []string) int {
-	if runtime.GOOS != "darwin" {
+	if initGOOS() != "darwin" {
 		fmt.Fprintln(os.Stderr, "[aquarun] ERROR: aquarun init requires macOS")
 		return 2
 	}
@@ -134,7 +139,7 @@ func RunInit(argv []string) int {
 	}
 
 	if parsed.privileged {
-		return RunPrivilegedInit(parsed.privilegedOptions())
+		return runPrivilegedInitFn(parsed.privilegedOptions())
 	}
 
 	existing := LoadConfig(parsed.configPath)

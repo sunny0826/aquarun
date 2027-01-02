@@ -136,22 +136,27 @@ func contractAssertPrivilegedPrecedesConfigLoad(t *testing.T) {
 		if !ok {
 			return true
 		}
-		id, ok := call.Fun.(*ast.Ident)
-		if !ok {
-			return true
-		}
-		switch id.Name {
-		case "RunPrivilegedInit":
-			if privPos == token.NoPos {
-				privPos = call.Pos()
+		switch fun := call.Fun.(type) {
+		case *ast.Ident:
+			switch fun.Name {
+			case "RunPrivilegedInit", "runPrivilegedInitFn":
+				if privPos == token.NoPos {
+					privPos = call.Pos()
+				}
+			case "LoadConfig":
+				if configPos == token.NoPos {
+					configPos = call.Pos()
+				}
+			case "envOr":
+				if envPos == token.NoPos {
+					envPos = call.Pos()
+				}
 			}
-		case "LoadConfig":
-			if configPos == token.NoPos {
-				configPos = call.Pos()
-			}
-		case "envOr":
-			if envPos == token.NoPos {
-				envPos = call.Pos()
+		case *ast.SelectorExpr:
+			if pkg, ok := fun.X.(*ast.Ident); ok && pkg.Name == "os" && (fun.Sel.Name == "Getenv" || fun.Sel.Name == "LookupEnv") {
+				if envPos == token.NoPos {
+					envPos = call.Pos()
+				}
 			}
 		}
 		return true
@@ -160,10 +165,10 @@ func contractAssertPrivilegedPrecedesConfigLoad(t *testing.T) {
 		t.Fatal("RunInit must dispatch to RunPrivilegedInit")
 	}
 	if configPos != token.NoPos && privPos > configPos {
-		t.Fatal("RunInit must dispatch RunPrivilegedInit before calling LoadConfig")
+		t.Fatal("RunInit must dispatch privileged init before calling LoadConfig")
 	}
 	if envPos != token.NoPos && privPos > envPos {
-		t.Fatal("RunInit must dispatch RunPrivilegedInit before calling envOr")
+		t.Fatal("RunInit must dispatch privileged init before reading environment variables")
 	}
 }
 
@@ -219,36 +224,46 @@ func TestContractPrivilegedInitIgnoresConfigAndEnv(t *testing.T) {
 		}
 	}
 
-	parsedEmpty, rcParse, okParse := parseInitArgs([]string{"--privileged", "--config", cfgPath}, io.Discard)
-	if !okParse || rcParse != 0 || !parsedEmpty.privileged {
-		t.Fatalf("parseInitArgs(--privileged) failed: ok=%t rc=%d parsed=%+v", okParse, rcParse, parsedEmpty)
+	origGOOS := initGOOS
+	origPriv := runPrivilegedInitFn
+	t.Cleanup(func() {
+		initGOOS = origGOOS
+		runPrivilegedInitFn = origPriv
+	})
+	initGOOS = func() string { return "darwin" }
+
+	var dispatched []privilegedInitOptions
+	runPrivilegedInitFn = func(opts privilegedInitOptions) int {
+		dispatched = append(dispatched, opts)
+		return 0
 	}
-	emptyPriv := parsedEmpty.privilegedOptions()
-	if emptyPriv != (privilegedInitOptions{}) {
-		t.Fatalf("privileged init options leaked env/config defaults: %+v", emptyPriv)
+
+	if rcEmpty := RunInit([]string{"--privileged", "--config", cfgPath}); rcEmpty != 0 {
+		t.Fatalf("RunInit(--privileged) dispatch returned %d, want 0", rcEmpty)
+	}
+	if len(dispatched) != 1 || dispatched[0] != (privilegedInitOptions{}) {
+		t.Fatalf("RunInit(--privileged) leaked env/config defaults into dispatched options: %+v", dispatched)
 	}
 
 	explicitPub := filepath.Join(dir, "explicit.pub")
-	parsedExplicit, rcExp, okExp := parseInitArgs([]string{
+	if rcExp := RunInit([]string{
 		"--privileged",
 		"--config", cfgPath,
 		"--user", " explicit_e2e ",
 		"--ssh-pubkey", explicitPub,
 		"--skip-xcuitest",
 		"--skip-power",
-	}, io.Discard)
-	if !okExp || rcExp != 0 || !parsedExplicit.privileged {
-		t.Fatalf("parseInitArgs explicit flags failed: ok=%t rc=%d", okExp, rcExp)
+	}); rcExp != 0 {
+		t.Fatalf("RunInit(--privileged explicit flags) dispatch returned %d, want 0", rcExp)
 	}
-	gotExplicit := parsedExplicit.privilegedOptions()
 	wantExplicit := privilegedInitOptions{
 		User:         "explicit_e2e",
 		SSHPubKey:    explicitPub,
 		SkipXCUITest: true,
 		SkipPower:    true,
 	}
-	if gotExplicit != wantExplicit {
-		t.Fatalf("explicit privileged options=%+v want %+v", gotExplicit, wantExplicit)
+	if len(dispatched) != 2 || dispatched[1] != wantExplicit {
+		t.Fatalf("dispatched explicit privileged options=%+v want %+v", dispatched, wantExplicit)
 	}
 
 	rcDirect, outDirect := contractCaptureOutput(t, func() int {

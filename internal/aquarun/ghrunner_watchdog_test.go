@@ -204,6 +204,13 @@ func TestContractWatchdogSleepAndScreenLock(t *testing.T) {
 	if err != nil || stDisk.KeepAwakeActive || stDisk.PID != 0 {
 		t.Fatalf("persisted state after shutdown must show inactive keep_awake: %+v err=%v", stDisk, err)
 	}
+	stateInfo, err := os.Stat(statePath)
+	if err != nil {
+		t.Fatalf("stat persisted watchdog state: %v", err)
+	}
+	if perm := stateInfo.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("watchdog state perm=%#o want 0600", perm)
+	}
 }
 
 func TestOSKeepAwakeControllerCleansUpChild(t *testing.T) {

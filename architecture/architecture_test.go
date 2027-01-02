@@ -1961,6 +1961,39 @@ func primarySwitchCaseStrings(t *testing.T, path, funcName string) map[string]bo
 	return out
 }
 
+func astAssignedIntField(t *testing.T, path, funcName, fieldName string) string {
+	t.Helper()
+	_, file := parseGoFile(t, path)
+	var found string
+	ast.Inspect(file, func(n ast.Node) bool {
+		fn, ok := n.(*ast.FuncDecl)
+		if !ok || fn.Name.Name != funcName || fn.Body == nil {
+			return true
+		}
+		ast.Inspect(fn.Body, func(node ast.Node) bool {
+			assign, ok := node.(*ast.AssignStmt)
+			if !ok || len(assign.Lhs) != 1 || len(assign.Rhs) != 1 {
+				return true
+			}
+			sel, ok := assign.Lhs[0].(*ast.SelectorExpr)
+			if !ok || sel.Sel.Name != fieldName {
+				return true
+			}
+			lit, ok := assign.Rhs[0].(*ast.BasicLit)
+			if !ok || lit.Kind != token.INT {
+				return true
+			}
+			found = lit.Value
+			return false
+		})
+		return false
+	})
+	if found == "" {
+		t.Fatalf("int assignment to %s.%s not found in %s", funcName, fieldName, path)
+	}
+	return found
+}
+
 func TestEmbeddedRuntimeAssetsMatchCLIContract(t *testing.T) {
 	root := repoRoot(t)
 	gov := mustLoadGovernance(t, root)
@@ -1975,12 +2008,24 @@ func TestEmbeddedRuntimeAssetsMatchCLIContract(t *testing.T) {
 	if unavailVal != strconv.Itoa(dep.CompositeActionContract.DefaultUnavailableExitCode) {
 		t.Fatalf("auto.go DefaultUnavailableExitCode=%s want %d", unavailVal, dep.CompositeActionContract.DefaultUnavailableExitCode)
 	}
-	if _, ok := gov.ExitCodeContracts[unavailVal]; !ok {
-		t.Fatalf("governance.json exit_code_contracts missing DefaultUnavailableExitCode %s", unavailVal)
+	busyExitVal := astAssignedIntField(t, filepath.Join(root, "internal", "aquarun", "ghrunner_lifecycle.go"), "busyFailure", "ExitCode")
+	expectedExitCodes := map[string]bool{
+		"0":         true,
+		"1":         true,
+		"2":         true,
+		busyExitVal: true,
+		unavailVal:  true,
+		"124":       true,
+		"130":       true,
 	}
-	for _, requiredCode := range []string{"0", "1", "2", "124", "130"} {
-		if strings.TrimSpace(gov.ExitCodeContracts[requiredCode]) == "" {
-			t.Fatalf("governance.json exit_code_contracts missing code %s", requiredCode)
+	for code := range expectedExitCodes {
+		if strings.TrimSpace(gov.ExitCodeContracts[code]) == "" {
+			t.Fatalf("governance.json exit_code_contracts missing code %s", code)
+		}
+	}
+	for code := range gov.ExitCodeContracts {
+		if !expectedExitCodes[code] {
+			t.Fatalf("governance.json exit_code_contracts declares unimplemented exit code %q", code)
 		}
 	}
 
