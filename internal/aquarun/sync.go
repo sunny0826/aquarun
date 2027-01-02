@@ -282,6 +282,20 @@ func sanitizeSyncedBackTree(root string) error {
 	})
 }
 
+func buildRemoteSyncBackDirCheckCmd(remoteRoot, rel string) string {
+	var b strings.Builder
+	b.WriteString("cur=")
+	b.WriteString(ShellQuote(remoteRoot))
+	b.WriteString(`; [ -d "$cur" ] || exit 0`)
+	for _, seg := range strings.Split(rel, "/") {
+		b.WriteString(`; cur="$cur"/`)
+		b.WriteString(ShellQuote(seg))
+		b.WriteString(`; if [ -L "$cur" ]; then echo SYMLINK; exit 0; fi; [ -d "$cur" ] || exit 0`)
+	}
+	b.WriteString("; echo EXISTS")
+	return "/bin/sh -c " + ShellQuote(b.String())
+}
+
 func SyncBackWorkspacePaths(remoteRoot, localRoot, user, sshKey string, relPaths []string) {
 	absLocalRoot, rootErr := filepath.Abs(localRoot)
 	if rootErr != nil {
@@ -293,10 +307,17 @@ func SyncBackWorkspacePaths(remoteRoot, localRoot, user, sshKey string, relPaths
 			fmt.Fprintf(os.Stderr, "[aquarun] WARN: skipping unsafe sync-back path %q: %v\n", rawRel, err)
 			continue
 		}
-		remoteDir := filepath.Join(remoteRoot, rel)
-		checkCmd := fmt.Sprintf("[ -d %s ] && echo EXISTS", ShellQuote(remoteDir))
+		checkCmd := buildRemoteSyncBackDirCheckCmd(remoteRoot, rel)
 		out, err := sshRun(user, sshKey, checkCmd, nil)
-		if err != nil || !strings.Contains(string(out), "EXISTS") {
+		if err != nil {
+			continue
+		}
+		probe := strings.TrimSpace(string(out))
+		if strings.Contains(probe, "SYMLINK") {
+			fmt.Fprintf(os.Stderr, "[aquarun] WARN: skipping unsafe remote sync-back source %q: traverses symlink\n", rawRel)
+			continue
+		}
+		if !strings.Contains(probe, "EXISTS") {
 			continue
 		}
 		realRoot, safeLocalDir, err := ensureSafeLocalSyncBackDir(absLocalRoot, rel)

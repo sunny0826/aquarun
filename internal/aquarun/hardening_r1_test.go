@@ -200,6 +200,77 @@ func TestHardeningR1Regressions(t *testing.T) {
 		}
 	})
 
+	t.Run("rejects_remote_source_symlink_in_sync_back", func(t *testing.T) {
+		if _, err := exec.LookPath("rsync"); err != nil {
+			t.Skip("rsync not installed")
+		}
+		base := t.TempDir()
+		remoteRoot := filepath.Join(base, "remote")
+		outside := filepath.Join(base, "outside")
+		localRoot := filepath.Join(base, "local")
+		for _, dir := range []string{filepath.Join(remoteRoot, "good"), outside, localRoot} {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(outside, "secret.txt"), []byte("top-secret"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(remoteRoot, "good", "ok.txt"), []byte("ok"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, filepath.Join(remoteRoot, "direct_link")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, filepath.Join(remoteRoot, "ancestor")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(outside, "nested"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(outside, "nested", "secret2.txt"), []byte("top-secret-2"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		realRsync, err := exec.LookPath("rsync")
+		if err != nil {
+			t.Fatal(err)
+		}
+		binDir := t.TempDir()
+		fakeSSH := filepath.Join(binDir, "ssh")
+		sshShim := "#!/bin/sh\n" +
+			"while [ $# -gt 0 ]; do\n" +
+			"  case \"$1\" in\n" +
+			"    -O) exit 1 ;;\n" +
+			"    rsync) exec \"$@\" ;;\n" +
+			"    *@127.0.0.1)\n" +
+			"      shift\n" +
+			"      if [ \"$1\" = \"rsync\" ]; then exec \"$@\"; fi\n" +
+			"      exec /bin/sh -c \"$*\"\n" +
+			"      ;;\n" +
+			"  esac\n" +
+			"  shift\n" +
+			"done\n" +
+			"exit 1\n"
+		if err := os.WriteFile(fakeSSH, []byte(sshShim), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", binDir+string(os.PathListSeparator)+filepath.Dir(realRsync)+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+		SyncBackWorkspacePaths(remoteRoot, localRoot, "e2e", "", []string{"direct_link", "ancestor/nested", "good"})
+
+		if _, err := os.Lstat(filepath.Join(localRoot, "direct_link", "secret.txt")); !os.IsNotExist(err) {
+			t.Fatalf("remote target symlink must not sync external file, err=%v", err)
+		}
+		if _, err := os.Lstat(filepath.Join(localRoot, "ancestor", "nested", "secret2.txt")); !os.IsNotExist(err) {
+			t.Fatalf("remote ancestor symlink must not sync external file, err=%v", err)
+		}
+		got, err := os.ReadFile(filepath.Join(localRoot, "good", "ok.txt"))
+		if err != nil || string(got) != "ok" {
+			t.Fatalf("legitimate directory must still sync back, got=%q err=%v", string(got), err)
+		}
+	})
+
 	t.Run("r1_b4_auto_offline_foreground_fallback_enforces_memory_admission", func(t *testing.T) {
 		if runtime.GOOS != "darwin" {
 			t.Skip("darwin-only admission path")
