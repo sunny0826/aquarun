@@ -292,11 +292,15 @@ func TestContractGUILockIgnoresTmpdirAndRetainsInode(t *testing.T) {
 	}
 
 	var status bytes.Buffer
+	timeoutStart := time.Now()
 	if second, err := AcquireGUILock(context.Background(), GUILockOptions{
 		SharedRoot: root, User: "e2e", UID: 501,
 		Timeout: 120 * time.Millisecond, PollInterval: 15 * time.Millisecond, StatusWriter: &status,
 	}); !errors.Is(err, ErrGUILockTimeout) || second != nil {
 		t.Fatalf("expected ErrGUILockTimeout, lock=%v err=%v", second, err)
+	}
+	if elapsed := time.Since(timeoutStart); elapsed < 80*time.Millisecond {
+		t.Fatalf("timeout returned too early: %v", elapsed)
 	}
 	if !strings.Contains(status.String(), "user=e2e") || !strings.Contains(status.String(), "gui/501") || !strings.Contains(status.String(), "pid=") {
 		t.Fatalf("unexpected queue status %q", status.String())
@@ -1063,6 +1067,10 @@ func TestContractRunnerPlistDefaults(t *testing.T) {
 	exited := ParseLaunchctlPrint("gui/501/x = {\n\tstate = exited\n\tlast exit code = (never exited)\n}")
 	if !exited.Loaded || exited.PID != 0 || exited.State != "exited" || exited.HasLastExit || exited.Running() {
 		t.Fatalf("exited-never status=%+v", exited)
+	}
+	cleanExit := ParseLaunchctlPrint("gui/501/x = {\n\tstate = exited\n\tlast exit code = 0\n}")
+	if !cleanExit.Loaded || cleanExit.PID != 0 || cleanExit.State != "exited" || !cleanExit.HasLastExit || cleanExit.LastExitCode != 0 || cleanExit.Running() {
+		t.Fatalf("exited-zero status=%+v", cleanExit)
 	}
 	failed := ParseLaunchctlPrint("program = /bin/true\nlast exit code = 75\n")
 	if !failed.Loaded || !failed.HasLastExit || failed.LastExitCode != 75 || failed.Running() {
