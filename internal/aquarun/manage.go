@@ -298,6 +298,31 @@ func defaultUpgradeRefreshRunnerHooks(exe string, out io.Writer) {
 		Actor:      "upgrade",
 		AquarunBin: exe,
 	}
+	if wdHost, ok := mgr.watchdogHost(); ok && wdHost != nil {
+		if wdHome, hErr := wdHost.HomeDir(); hErr == nil {
+			if raw, readErr := wdHost.ReadFile(WatchdogPlistPath(wdHome)); readErr == nil {
+				needsRepair := len(InspectWatchdogBinaryHealth(wdHost, wdHome)) > 0
+				if !needsRepair {
+					if parsed, parseErr := parsePlistXML(raw); parseErr == nil {
+						if dict, ok := parsed.(map[string]any); ok {
+							if args, ok := dict["ProgramArguments"].([]any); ok && len(args) > 0 {
+								if bin, ok := args[0].(string); ok && filepath.Clean(strings.TrimSpace(bin)) == filepath.Clean(WatchdogStagedBinaryPath(wdHome)) {
+									needsRepair = true
+								}
+							}
+						}
+					}
+				}
+				if needsRepair {
+					ws := mgr.InspectWatchdogStatus()
+					wdOpts := watchdogOptionsFromExisting(wdHost, wdHome, ws, true, true)
+					if rec, err := mgr.WatchdogStart(wdOpts); err == nil && rec.OK {
+						fmt.Fprintf(out, "[aquarun] Refreshed %s plist binary to %s\n", WatchdogLabel, exe)
+					}
+				}
+			}
+		}
+	}
 	refreshed := mgr.RefreshManagedRunnerHooks(out)
 	for _, id := range refreshed {
 		fmt.Fprintf(out, "[aquarun] Refreshed runner hooks for %s\n", id)

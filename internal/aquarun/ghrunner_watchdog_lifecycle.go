@@ -5,9 +5,82 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
+
+func watchdogOptionsFromExisting(host RunnerHost, home string, ws *WatchdogStatus, defaultKeepAwake, defaultAquaWatchdog bool) WatchdogOptions {
+	var opts WatchdogOptions
+	if host != nil && strings.TrimSpace(home) != "" {
+		if raw, err := host.ReadFile(WatchdogPlistPath(home)); err == nil {
+			if parsed, parseErr := parsePlistXML(raw); parseErr == nil {
+				if dict, ok := parsed.(map[string]any); ok {
+					if args, ok := dict["ProgramArguments"].([]any); ok {
+						for i := 0; i < len(args); i++ {
+							arg, _ := args[i].(string)
+							switch arg {
+							case "--interval":
+								if i+1 < len(args) {
+									if val, ok := args[i+1].(string); ok {
+										if n, convErr := strconv.Atoi(strings.TrimSpace(val)); convErr == nil && n > 0 {
+											opts.IntervalSec = n
+										}
+									}
+									i++
+								}
+							case "--notify-cmd":
+								if i+1 < len(args) {
+									if val, ok := args[i+1].(string); ok {
+										opts.NotifyCmd = strings.TrimSpace(val)
+									}
+									i++
+								}
+							case "--keep-awake":
+								v := true
+								opts.KeepAwake = &v
+							case "--no-keep-awake":
+								v := false
+								opts.KeepAwake = &v
+							case "--aqua-watchdog":
+								v := true
+								opts.AquaWatchdog = &v
+							case "--no-aqua-watchdog":
+								v := false
+								opts.AquaWatchdog = &v
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	if ws != nil {
+		if opts.IntervalSec <= 0 && ws.IntervalSec > 0 {
+			opts.IntervalSec = ws.IntervalSec
+		}
+		if opts.NotifyCmd == "" && strings.TrimSpace(ws.NotifyCmd) != "" {
+			opts.NotifyCmd = strings.TrimSpace(ws.NotifyCmd)
+		}
+		if opts.KeepAwake == nil && ws.Installed {
+			v := ws.KeepAwakeEnabled
+			opts.KeepAwake = &v
+		}
+		if opts.AquaWatchdog == nil && ws.Installed {
+			v := ws.AquaWatchdogEnabled
+			opts.AquaWatchdog = &v
+		}
+	}
+	if opts.KeepAwake == nil {
+		v := defaultKeepAwake
+		opts.KeepAwake = &v
+	}
+	if opts.AquaWatchdog == nil {
+		v := defaultAquaWatchdog
+		opts.AquaWatchdog = &v
+	}
+	return opts
+}
 
 func (m *RunnerManager) resolveWatchdogBooleans(opts WatchdogOptions) (keepAwake, aquaWatchdog bool) {
 	mode, _ := m.resolveMode()
@@ -52,7 +125,7 @@ func (m *RunnerManager) WatchdogStart(opts WatchdogOptions) (RunnerReceipt, erro
 	plistPath := WatchdogPlistPath(home)
 	logPath := WatchdogLogPath(home)
 
-	binPath, binErr := resolveWatchdogBinary(host, home, m.AquarunBin)
+	binPath, stagedChanged, binErr := resolveWatchdogBinary(host, home, m.AquarunBin, opts.DryRun)
 	if binErr != nil {
 		return failRunnerReceipt(rec, binErr, 1)
 	}
@@ -103,7 +176,7 @@ func (m *RunnerManager) WatchdogStart(opts WatchdogOptions) (RunnerReceipt, erro
 	existingStatus, _ := host.LaunchctlPrint(WatchdogLabel)
 	existingBytes, readErr := host.ReadFile(plistPath)
 	samePlist := readErr == nil && string(existingBytes) == string(plistBytes)
-	if samePlist && existingStatus.Running() {
+	if samePlist && !stagedChanged && existingStatus.Running() {
 		ws := m.InspectWatchdogStatus()
 		rec.Watchdog = ws
 		if ws != nil {

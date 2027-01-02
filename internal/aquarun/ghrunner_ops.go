@@ -1158,22 +1158,25 @@ func (m *RunnerManager) DoctorFix() (RunnerDoctorReport, error) {
 
 	if ws := fixMgr.InspectWatchdogStatus(); ws != nil && (ws.Installed || ws.Running || hasOffscreenAqua) {
 		wdBinBad := false
-		if wdHost, ok := fixMgr.watchdogHost(); ok && wdHost != nil {
-			if wdHome, hErr := wdHost.HomeDir(); hErr == nil && len(InspectWatchdogBinaryHealth(wdHost, wdHome)) > 0 {
-				wdBinBad = true
+		wdHost, hasWDHost := fixMgr.watchdogHost()
+		wdHome := ""
+		if hasWDHost && wdHost != nil {
+			if h, hErr := wdHost.HomeDir(); hErr == nil {
+				wdHome = h
+				if len(InspectWatchdogBinaryHealth(wdHost, wdHome)) > 0 {
+					wdBinBad = true
+				}
 			}
 		}
 		switch {
 		case wdBinBad:
-			keepAwake := hasOffscreenAqua || ws.KeepAwakeEnabled
-			aquaWD := ws.AquaWatchdogEnabled || hasOffscreenAqua
-			if rec, err := fixMgr.WatchdogStart(WatchdogOptions{KeepAwake: &keepAwake, AquaWatchdog: &aquaWD}); err == nil && rec.OK {
+			wdOpts := watchdogOptionsFromExisting(wdHost, wdHome, ws, hasOffscreenAqua, true)
+			if rec, err := fixMgr.WatchdogStart(wdOpts); err == nil && rec.OK {
 				fixed = append(fixed, fmt.Sprintf("Repaired %s plist binary", WatchdogLabel))
 			}
 		case !ws.Running:
-			keepAwake := hasOffscreenAqua || ws.KeepAwakeEnabled
-			aquaWD := true
-			if rec, err := fixMgr.WatchdogStart(WatchdogOptions{KeepAwake: &keepAwake, AquaWatchdog: &aquaWD}); err == nil && rec.OK {
+			wdOpts := watchdogOptionsFromExisting(wdHost, wdHome, ws, hasOffscreenAqua, true)
+			if rec, err := fixMgr.WatchdogStart(wdOpts); err == nil && rec.OK {
 				fixed = append(fixed, fmt.Sprintf("Started %s", WatchdogLabel))
 			}
 		case strings.TrimSpace(ws.BinaryVersion) != "" && Version != "dev" && ws.BinaryVersion != Version:

@@ -2,6 +2,7 @@ package aquarun
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -9,6 +10,27 @@ import (
 	"testing"
 	"time"
 )
+
+func parseWatchdogPlistBinaryForTest(t *testing.T, plistBytes []byte) string {
+	t.Helper()
+	parsed, err := parsePlistXML(plistBytes)
+	if err != nil {
+		t.Fatalf("parse watchdog plist: %v\n%s", err, string(plistBytes))
+	}
+	dict, ok := parsed.(map[string]any)
+	if !ok {
+		t.Fatalf("watchdog plist root is %T", parsed)
+	}
+	args, ok := dict["ProgramArguments"].([]any)
+	if !ok || len(args) == 0 {
+		t.Fatalf("watchdog plist missing ProgramArguments: %+v", dict)
+	}
+	bin, _ := args[0].(string)
+	if strings.TrimSpace(bin) == "" {
+		t.Fatalf("watchdog plist has empty ProgramArguments[0]: %+v", args)
+	}
+	return bin
+}
 
 func createEphemeralVerifyBinary(t *testing.T, prefix string) string {
 	t.Helper()
@@ -82,13 +104,15 @@ func TestShiftLeftRunnerHookBinaryIntegrity(t *testing.T) {
 			t.Fatalf("remove ephemeral binary: %v", err)
 		}
 
-		startScript := string(host.files[RunnerStartHookScriptPath(dir)])
-		completeScript := string(host.files[RunnerCompleteHookScriptPath(dir)])
-		if strings.Contains(startScript, "/tmp/") || strings.Contains(startScript, "/private/tmp/") || strings.Contains(startScript, "aquarun-verify-") {
-			t.Fatalf("job-started.sh persisted ephemeral binary path:\n%s", startScript)
+		startRaw := host.files[RunnerStartHookScriptPath(dir)]
+		completeRaw := host.files[RunnerCompleteHookScriptPath(dir)]
+		startBin, ok := ParseRunnerHookBinary(startRaw)
+		if !ok || isEphemeralHookBinaryForRunner(startBin, dir) {
+			t.Fatalf("job-started.sh persisted invalid or ephemeral binary %q (ok=%t):\n%s", startBin, ok, string(startRaw))
 		}
-		if strings.Contains(completeScript, "/tmp/") || strings.Contains(completeScript, "/private/tmp/") || strings.Contains(completeScript, "aquarun-verify-") {
-			t.Fatalf("job-completed.sh persisted ephemeral binary path:\n%s", completeScript)
+		completeBin, ok := ParseRunnerHookBinary(completeRaw)
+		if !ok || isEphemeralHookBinaryForRunner(completeBin, dir) {
+			t.Fatalf("job-completed.sh persisted invalid or ephemeral binary %q (ok=%t):\n%s", completeBin, ok, string(completeRaw))
 		}
 
 		staged := RunnerStagedBinaryPath(dir)
@@ -98,8 +122,8 @@ func TestShiftLeftRunnerHookBinaryIntegrity(t *testing.T) {
 		if perm, ok := host.FilePerm(staged); !ok || perm&0o111 == 0 {
 			t.Fatalf("expected staged binary %s to be executable, perm=%o ok=%t", staged, perm, ok)
 		}
-		if !strings.Contains(startScript, staged) || !strings.Contains(completeScript, staged) {
-			t.Fatalf("expected hooks to invoke staged binary %s:\nstart=%s\ncomplete=%s", staged, startScript, completeScript)
+		if startBin != staged || completeBin != staged {
+			t.Fatalf("expected hooks to invoke staged binary %s: startBin=%q completeBin=%q", staged, startBin, completeBin)
 		}
 
 		recordedHookChange := false
@@ -125,6 +149,18 @@ func TestShiftLeftRunnerHookBinaryIntegrity(t *testing.T) {
 
 		keepTrue := true
 		wdTrue := true
+		dryRec, err := mgr.WatchdogStart(WatchdogOptions{
+			KeepAwake:    &keepTrue,
+			AquaWatchdog: &wdTrue,
+			DryRun:       true,
+		})
+		if err != nil || !dryRec.OK {
+			t.Fatalf("WatchdogStart dry-run failed: err=%v rec=%+v", err, dryRec)
+		}
+		if host.hasFile(WatchdogStagedBinaryPath(home)) || host.hasFile(WatchdogPlistPath(home)) {
+			t.Fatalf("WatchdogStart dry-run must not write staged binary or plist")
+		}
+
 		rec, err := mgr.WatchdogStart(WatchdogOptions{
 			KeepAwake:    &keepTrue,
 			AquaWatchdog: &wdTrue,
@@ -132,9 +168,23 @@ func TestShiftLeftRunnerHookBinaryIntegrity(t *testing.T) {
 		if err != nil || !rec.OK {
 			t.Fatalf("WatchdogStart failed: err=%v rec=%+v", err, rec)
 		}
-		plistRaw := string(host.files[WatchdogPlistPath(home)])
-		if strings.Contains(plistRaw, "/tmp/") || strings.Contains(plistRaw, "/private/tmp/") || strings.Contains(plistRaw, "aquarun-verify-") {
-			t.Fatalf("watchdog plist persisted ephemeral binary path:\n%s", plistRaw)
+		plistBin := parseWatchdogPlistBinaryForTest(t, host.files[WatchdogPlistPath(home)])
+		if isEphemeralWatchdogBinaryForHome(plistBin, home) || plistBin != WatchdogStagedBinaryPath(home) {
+			t.Fatalf("watchdog plist persisted ephemeral binary %q, want %q", plistBin, WatchdogStagedBinaryPath(home))
+		}
+
+		if err := os.WriteFile(tmpBin, []byte("#!/bin/sh\nexit 2\n"), 0o755); err != nil {
+			t.Fatalf("update ephemeral binary: %v", err)
+		}
+		rec2, err := mgr.WatchdogStart(WatchdogOptions{
+			KeepAwake:    &keepTrue,
+			AquaWatchdog: &wdTrue,
+		})
+		if err != nil || !rec2.OK {
+			t.Fatalf("second WatchdogStart failed: err=%v rec=%+v", err, rec2)
+		}
+		if len(host.bootstrapped) < 2 {
+			t.Fatalf("expected updated staged watchdog binary to trigger reload, bootstrapped=%d", len(host.bootstrapped))
 		}
 	})
 
@@ -350,8 +400,8 @@ func TestShiftLeftRunnerHookBinaryIntegrity(t *testing.T) {
 		if !host.hasFile(staged) {
 			t.Fatalf("expected binary staged at %s", staged)
 		}
-		if got := string(host.files[RunnerStartHookScriptPath(dir)]); !strings.Contains(got, staged) || strings.Contains(got, "/tmp/") {
-			t.Fatalf("unexpected start hook:\n%s", got)
+		if gotBin, ok := ParseRunnerHookBinary(host.files[RunnerStartHookScriptPath(dir)]); !ok || gotBin != staged {
+			t.Fatalf("unexpected start hook binary %q (ok=%t), want %q", gotBin, ok, staged)
 		}
 	})
 
@@ -441,12 +491,21 @@ func TestShiftLeftRunnerHookBinaryIntegrity(t *testing.T) {
 		badWD := BuildWatchdogLaunchAgentPlist(WatchdogPlistSpec{
 			BinaryPath:   "/private/tmp/aquarun-verify-wd",
 			HomeDir:      home,
-			IntervalSec:  30,
+			IntervalSec:  77,
 			KeepAwake:    true,
 			AquaWatchdog: true,
+			NotifyCmd:    "notify-local",
 			LogPath:      WatchdogLogPath(home),
 		})
 		_ = host.WriteFile(WatchdogPlistPath(home), badWD, 0o644)
+		wdStateRaw, _ := jsonMarshalIndentNewline(WatchdogState{
+			PID:                 9002,
+			IntervalSec:         77,
+			KeepAwakeEnabled:    true,
+			AquaWatchdogEnabled: true,
+			NotifyCmd:           "notify-local",
+		})
+		_ = host.WriteFile(WatchdogStatePath(home), wdStateRaw, 0o600)
 		host.launchd[WatchdogLabel] = LaunchdStatus{Loaded: true, PID: 9002, State: "running"}
 
 		gh := &GitHubClient{GHTokenFn: func(string) (string, error) { return "gh-token", nil }}
@@ -478,8 +537,13 @@ func TestShiftLeftRunnerHookBinaryIntegrity(t *testing.T) {
 		if !fixedReport.OK || fixedReport.ExitCode() != 0 {
 			t.Fatalf("expected DoctorFix to make report healthy, got %+v", fixedReport)
 		}
-		if strings.Contains(string(host.files[WatchdogPlistPath(home)]), "/private/tmp/") {
-			t.Fatalf("DoctorFix did not repair watchdog plist binary:\n%s", string(host.files[WatchdogPlistPath(home)]))
+		repairedWDBin := parseWatchdogPlistBinaryForTest(t, host.files[WatchdogPlistPath(home)])
+		if repairedWDBin != "/usr/local/bin/aquarun" {
+			t.Fatalf("DoctorFix did not repair watchdog plist binary, got %q", repairedWDBin)
+		}
+		wsAfter := mgr.InspectWatchdogStatus()
+		if wsAfter == nil || wsAfter.IntervalSec != 77 || wsAfter.NotifyCmd != "notify-local" {
+			t.Fatalf("DoctorFix lost watchdog policy options: %+v", wsAfter)
 		}
 	})
 
@@ -580,6 +644,28 @@ func TestShiftLeftRunnerHookBinaryIntegrity(t *testing.T) {
 		staged := RunnerStagedBinaryPath(dir)
 		if !runnerBinaryExecutable(host, staged) {
 			t.Fatalf("expected staged binary %s to remain executable on disk", staged)
+		}
+	})
+
+	t.Run("hook_sync_rolls_back_start_script_when_complete_write_fails", func(t *testing.T) {
+		home := "/Users/xd"
+		host := newFakeHost(RunnerModeHost, "xd", 501, home)
+		dir := RunnerInstallDir(home, "rollback-demo")
+		startPath := RunnerStartHookScriptPath(dir)
+		completePath := RunnerCompleteHookScriptPath(dir)
+		if err := EnsureRunnerHookScripts(host, "/opt/old/aquarun", "rollback-demo", dir, RunnerSessionAqua, 30); err != nil {
+			t.Fatalf("seed old hooks: %v", err)
+		}
+		oldStart := append([]byte(nil), host.files[startPath]...)
+		oldComplete := append([]byte(nil), host.files[completePath]...)
+		host.writeErrs[completePath] = errors.New("no space left on device")
+
+		changes, err := syncRunnerHookScripts(host, dir, "/usr/local/bin/aquarun", "rollback-demo", RunnerSessionAqua, 30)
+		if err == nil || len(changes) != 0 {
+			t.Fatalf("expected failure with zero changes, got err=%v changes=%+v", err, changes)
+		}
+		if !bytes.Equal(host.files[startPath], oldStart) || !bytes.Equal(host.files[completePath], oldComplete) {
+			t.Fatalf("failed second hook write must roll back first hook script:\nstart=%q\ncomplete=%q", string(host.files[startPath]), string(host.files[completePath]))
 		}
 	})
 }

@@ -210,22 +210,33 @@ func resolveCandidateBinary(configuredBin string) (string, error) {
 	return exe, nil
 }
 
-func resolveWatchdogBinary(host RunnerHost, home, configuredBin string) (string, error) {
+func resolveWatchdogBinary(host RunnerHost, home, configuredBin string, dryRun bool) (string, bool, error) {
 	exe, err := resolveCandidateBinary(configuredBin)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	if isEphemeralWatchdogBinaryForHome(exe, home) {
 		if host == nil || strings.TrimSpace(home) == "" {
-			return "", fmt.Errorf("refusing to persist ephemeral watchdog binary %s", exe)
+			return "", false, fmt.Errorf("refusing to persist ephemeral watchdog binary %s", exe)
 		}
 		staged := WatchdogStagedBinaryPath(home)
-		if _, stageErr := stageBinaryToHost(host, exe, staged); stageErr != nil {
-			return "", fmt.Errorf("stage ephemeral watchdog binary %s: %w", exe, stageErr)
+		if dryRun {
+			info, statErr := os.Stat(exe)
+			if statErr != nil || info.IsDir() {
+				if statErr == nil {
+					statErr = fmt.Errorf("%s is a directory", exe)
+				}
+				return "", false, fmt.Errorf("stat ephemeral watchdog binary %s: %w", exe, statErr)
+			}
+			return staged, false, nil
 		}
-		return staged, nil
+		changed, stageErr := stageBinaryToHost(host, exe, staged)
+		if stageErr != nil {
+			return "", false, fmt.Errorf("stage ephemeral watchdog binary %s: %w", exe, stageErr)
+		}
+		return staged, changed, nil
 	}
-	return exe, nil
+	return exe, false, nil
 }
 
 func RunnerHookEnvKeys() []string {
@@ -351,8 +362,20 @@ func syncRunnerHookScripts(host RunnerHost, runnerDir, configuredBin, runnerID, 
 	startBytes := RenderRunnerStartHookScript(hookBin, runnerID, runnerDir, sessionType, minFreeDiskGB)
 	completeBytes := RenderRunnerCompleteHookScript(hookBin, runnerID, runnerDir)
 
-	existingStart, startExisted, _ := readOptionalRunnerFile(host, startPath)
-	existingComplete, completeExisted, _ := readOptionalRunnerFile(host, completePath)
+	existingStart, startExisted, startReadErr := readOptionalRunnerFile(host, startPath)
+	if startReadErr != nil {
+		return nil, startReadErr
+	}
+	existingComplete, completeExisted, completeReadErr := readOptionalRunnerFile(host, completePath)
+	if completeReadErr != nil {
+		return nil, completeReadErr
+	}
+	startPerm := os.FileMode(0o755)
+	if modeHost, ok := host.(runnerFileModeHost); ok {
+		if perm, known := modeHost.FilePerm(startPath); known {
+			startPerm = perm
+		}
+	}
 	startOK := startExisted && existingStart == string(startBytes) && runnerBinaryExecutable(host, startPath)
 	completeOK := completeExisted && existingComplete == string(completeBytes) && runnerBinaryExecutable(host, completePath)
 	if startOK && completeOK {
@@ -366,8 +389,23 @@ func syncRunnerHookScripts(host RunnerHost, runnerDir, configuredBin, runnerID, 
 		}
 		return nil, nil
 	}
-	if err := EnsureRunnerHookScripts(host, hookBin, runnerID, runnerDir, sessionType, minFreeDiskGB); err != nil {
-		return nil, err
+	if err := host.MkdirAll(RunnerHooksDir(runnerDir), 0o700); err != nil {
+		return nil, fmt.Errorf("create runner hooks directory: %w", err)
+	}
+	if err := host.WriteFile(startPath, startBytes, 0o755); err != nil {
+		return nil, fmt.Errorf("write start hook script: %w", err)
+	}
+	if err := host.WriteFile(completePath, completeBytes, 0o755); err != nil {
+		var restoreErr error
+		if startExisted {
+			restoreErr = host.WriteFile(startPath, []byte(existingStart), startPerm)
+		} else {
+			restoreErr = host.Remove(startPath)
+		}
+		if restoreErr != nil {
+			return nil, fmt.Errorf("write complete hook script: %w (rollback start hook failed: %v)", err, restoreErr)
+		}
+		return nil, fmt.Errorf("write complete hook script: %w", err)
 	}
 	return []RunnerChange{{
 		Kind:    "hook",
