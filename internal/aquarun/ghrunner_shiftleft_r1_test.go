@@ -12,25 +12,6 @@ import (
 	"time"
 )
 
-type drainingBootoutHost struct {
-	*fakeRunnerHost
-	draining bool
-	attempts int
-}
-
-func (h *drainingBootoutHost) LaunchctlBootout(label, path string) error {
-	h.draining = true
-	return nil
-}
-
-func (h *drainingBootoutHost) LaunchctlBootstrap(path string) error {
-	h.attempts++
-	if h.draining {
-		return errors.New("exit status 37")
-	}
-	return h.fakeRunnerHost.LaunchctlBootstrap(path)
-}
-
 func TestShiftLeftWatchdogBatchShellFramingIsolation(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
@@ -102,12 +83,23 @@ func TestShiftLeftLaunchdSlowDrainMustConfirmRealBootstrap(t *testing.T) {
 	home := t.TempDir()
 	h := newFakeHost(RunnerModeOffscreen, "e2e", 502, home)
 	local := newFakeHost(RunnerModeHost, "owner", 501, t.TempDir())
-	host := &drainingBootoutHost{fakeRunnerHost: h}
+	draining := false
+	attempts := 0
+	h.bootoutFn = func(label, path string) error {
+		draining = true
+		return nil
+	}
+	h.bootstrapFn = func(path string) error {
+		attempts++
+		if draining {
+			return errors.New("exit status 37")
+		}
+		return h.defaultLaunchctlBootstrap(path)
+	}
 	m, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeOffscreen: h, RunnerModeHost: local}, nil)
 	m.FlagMode = RunnerModeOffscreen
 	m.FlagUser = "e2e"
 	m.WatchdogHost = local
-	m.HostFactory = func(string) (RunnerHost, error) { return host, nil }
 
 	seedFakeRunner(t, h, home, RunnerRecord{
 		ID:          "demo",
@@ -125,8 +117,8 @@ func TestShiftLeftLaunchdSlowDrainMustConfirmRealBootstrap(t *testing.T) {
 	elapsed := time.Duration(0)
 	m.Sleep = func(d time.Duration) {
 		elapsed += d
-		if elapsed >= time.Second && host.draining {
-			host.draining = false
+		if elapsed >= time.Second && draining {
+			draining = false
 			delete(h.launchd, RunnerLabelForID("demo"))
 		}
 	}
@@ -135,8 +127,8 @@ func TestShiftLeftLaunchdSlowDrainMustConfirmRealBootstrap(t *testing.T) {
 	if err != nil || !rec.OK {
 		t.Fatalf("Restart should wait for drain and bootstrap cleanly: err=%v rec=%+v", err, rec)
 	}
-	if len(h.bootstrapped) != 1 || host.attempts == 0 {
-		t.Fatalf("Restart must confirm an actual bootstrap after drain: bootstraps=%d attempts=%d elapsed=%v", len(h.bootstrapped), host.attempts, elapsed)
+	if len(h.bootstrapped) != 1 || attempts == 0 {
+		t.Fatalf("Restart must confirm an actual bootstrap after drain: bootstraps=%d attempts=%d elapsed=%v", len(h.bootstrapped), attempts, elapsed)
 	}
 }
 

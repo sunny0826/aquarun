@@ -34,20 +34,6 @@ func (h *printFailHost) LaunchctlPrint(label string) (LaunchdStatus, error) {
 	return h.fakeRunnerHost.LaunchctlPrint(label)
 }
 
-type transientReadFailHost struct {
-	*fakeRunnerHost
-	failPath string
-	failed   bool
-}
-
-func (h *transientReadFailHost) ReadFile(path string) ([]byte, error) {
-	if path == h.failPath && !h.failed {
-		h.failed = true
-		return nil, errors.New("transient read error")
-	}
-	return h.fakeRunnerHost.ReadFile(path)
-}
-
 func parsePlistEnvMapForTest(t *testing.T, plistBytes []byte) map[string]string {
 	t.Helper()
 	parsed, err := parsePlistXML(plistBytes)
@@ -73,9 +59,7 @@ func parsePlistEnvMapForTest(t *testing.T, plistBytes []byte) map[string]string 
 
 func TestShiftLeftRunnerConfigTruthDriftTmpdirRollbackAndRetry(t *testing.T) {
 	t.Run("up_reconciles_env_and_extra_paths_across_descriptor_dotenv_and_plist", func(t *testing.T) {
-		for _, key := range passthroughEnvKeys {
-			t.Setenv(key, "")
-		}
+		clearPassthroughEnv(t)
 		home := "/Users/e2e"
 		host := newFakeHost(RunnerModeOffscreen, "e2e", 502, home)
 		local := newFakeHost(RunnerModeHost, "xd", 501, "/Users/xd")
@@ -179,9 +163,7 @@ func TestShiftLeftRunnerConfigTruthDriftTmpdirRollbackAndRetry(t *testing.T) {
 	})
 
 	t.Run("doctor_detects_dotenv_plist_drift_and_restart_resyncs_with_stable_proxy", func(t *testing.T) {
-		for _, key := range passthroughEnvKeys {
-			t.Setenv(key, "")
-		}
+		clearPassthroughEnv(t)
 		t.Setenv("HTTP_PROXY", "http://127.0.0.1:7897")
 
 		home := "/Users/e2e"
@@ -241,9 +223,7 @@ func TestShiftLeftRunnerConfigTruthDriftTmpdirRollbackAndRetry(t *testing.T) {
 	})
 
 	t.Run("isolated_tmpdir_fits_macos_unix_socket_sun_path_budget", func(t *testing.T) {
-		for _, key := range passthroughEnvKeys {
-			t.Setenv(key, "")
-		}
+		clearPassthroughEnv(t)
 		home := "/Users/e2e"
 		host := newFakeHost(RunnerModeOffscreen, "e2e", 502, home)
 		local := newFakeHost(RunnerModeHost, "xd", 501, "/Users/xd")
@@ -472,7 +452,7 @@ func TestShiftLeftRunnerConfigTruthDriftTmpdirRollbackAndRetry(t *testing.T) {
 		}
 		host := newFakeHost(RunnerModeOffscreen, "e2e", 502, home)
 		local := newFakeHost(RunnerModeHost, "xd", 501, "/Users/xd")
-		mgr, _ := newOpsManager(t, map[string]*fakeRunnerHost{
+		mgr, _ := newFakeManager(t, map[string]*fakeRunnerHost{
 			RunnerModeOffscreen: host,
 			RunnerModeHost:      local,
 		}, nil)
@@ -533,9 +513,7 @@ func TestShiftLeftRunnerConfigTruthDriftTmpdirRollbackAndRetry(t *testing.T) {
 		const testURL = "https://github.com/acme/demo"
 		newLive := func(t *testing.T) (*RunnerManager, *fakeRunnerHost, string) {
 			t.Helper()
-			for _, k := range passthroughEnvKeys {
-				t.Setenv(k, "")
-			}
+			clearPassthroughEnv(t)
 			h := newFakeHost(RunnerModeHost, "ci", 501, testHome)
 			m, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeHost: h}, nil)
 			m.Sleep = func(time.Duration) {}
@@ -657,9 +635,7 @@ func TestShiftLeftRunnerConfigTruthDriftTmpdirRollbackAndRetry(t *testing.T) {
 		})
 
 		t.Run("up_unset_env_applies_during_legacy_adopt", func(t *testing.T) {
-			for _, k := range passthroughEnvKeys {
-				t.Setenv(k, "")
-			}
+			clearPassthroughEnv(t)
 			h := newFakeHost(RunnerModeHost, "ci", 501, testHome)
 			m, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeHost: h}, nil)
 			m.Sleep = func(time.Duration) {}
@@ -710,12 +686,14 @@ func TestShiftLeftRunnerConfigTruthDriftTmpdirRollbackAndRetry(t *testing.T) {
 		t.Run("transient_dotenv_read_error_fails_closed_without_clobbering", func(t *testing.T) {
 			m, h, d := newLive(t)
 			h.files[d+"/.env"] = []byte("JAVA_HOME=/tools/jdk\n")
-			fault := &transientReadFailHost{fakeRunnerHost: h, failPath: d + "/.env"}
-			m.HostFactory = func(mode string) (RunnerHost, error) {
-				if mode != RunnerModeHost {
-					return nil, errors.New("unavailable")
+			failPath := d + "/.env"
+			failed := false
+			h.readFileFn = func(path string) ([]byte, error) {
+				if path == failPath && !failed {
+					failed = true
+					return nil, errors.New("transient read error")
 				}
-				return fault, nil
+				return h.defaultReadFile(path)
 			}
 			if rec, err := m.Restart("demo", false, 0, false, false); err == nil || rec.OK {
 				t.Fatalf("Restart must fail closed when existing .env cannot be read: err=%v rec=%+v", err, rec)
@@ -726,9 +704,7 @@ func TestShiftLeftRunnerConfigTruthDriftTmpdirRollbackAndRetry(t *testing.T) {
 		})
 
 		t.Run("legacy_plist_passthrough_proxy_migrates_once_and_stays_unsettable", func(t *testing.T) {
-			for _, k := range passthroughEnvKeys {
-				t.Setenv(k, "")
-			}
+			clearPassthroughEnv(t)
 			t.Setenv("HTTPS_PROXY", "http://proxy.invalid:3128")
 			h := newFakeHost(RunnerModeHost, "ci", 501, testHome)
 			m, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeHost: h}, nil)
@@ -765,9 +741,7 @@ func TestShiftLeftRunnerConfigTruthDriftTmpdirRollbackAndRetry(t *testing.T) {
 		})
 
 		t.Run("transient_plist_read_error_fails_closed_preserving_legacy_proxy", func(t *testing.T) {
-			for _, k := range passthroughEnvKeys {
-				t.Setenv(k, "")
-			}
+			clearPassthroughEnv(t)
 			t.Setenv("HTTPS_PROXY", "http://proxy.invalid:3128")
 			h := newFakeHost(RunnerModeHost, "ci", 501, testHome)
 			m, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeHost: h}, nil)
@@ -783,12 +757,13 @@ func TestShiftLeftRunnerConfigTruthDriftTmpdirRollbackAndRetry(t *testing.T) {
 				launchd:     &LaunchdStatus{Loaded: true, PID: 4242, State: "running"},
 			})
 			plistPath := RunnerPlistPath(testHome, "demo")
-			fault := &transientReadFailHost{fakeRunnerHost: h, failPath: plistPath}
-			m.HostFactory = func(mode string) (RunnerHost, error) {
-				if mode != RunnerModeHost {
-					return nil, errors.New("unavailable")
+			failed := false
+			h.readFileFn = func(path string) ([]byte, error) {
+				if path == plistPath && !failed {
+					failed = true
+					return nil, errors.New("transient read error")
 				}
-				return fault, nil
+				return h.defaultReadFile(path)
 			}
 			if rec, err := m.Restart("demo", false, 0, false, false); err == nil || rec.OK {
 				t.Fatalf("Restart must fail closed on plist read error: err=%v rec=%+v", err, rec)
@@ -832,9 +807,7 @@ func TestShiftLeftRunnerConfigTruthDriftTmpdirRollbackAndRetry(t *testing.T) {
 
 	t.Run("default_locale_syncs_dotenv_and_plist_while_preserving_explicit_override", func(t *testing.T) {
 		const testURL = "https://github.com/acme/demo"
-		for _, k := range passthroughEnvKeys {
-			t.Setenv(k, "")
-		}
+		clearPassthroughEnv(t)
 		h := newFakeHost(RunnerModeOffscreen, "e2e", 502, "/Users/e2e")
 		local := newFakeHost(RunnerModeHost, "xd", 501, "/Users/xd")
 		tarBytes := makeRunnerTarGz(t)

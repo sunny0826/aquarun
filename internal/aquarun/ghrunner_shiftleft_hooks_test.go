@@ -227,7 +227,7 @@ func TestShiftLeftRunnerHookBinaryIntegrity(t *testing.T) {
 
 		localHost := newFakeHost(RunnerModeHost, "xd", 501, "/Users/xd")
 		gh := &GitHubClient{GHTokenFn: func(string) (string, error) { return "gh-token", nil }}
-		mgr, _ := newOpsManager(t, map[string]*fakeRunnerHost{
+		mgr, _ := newFakeManager(t, map[string]*fakeRunnerHost{
 			RunnerModeOffscreen: host,
 			RunnerModeHost:      localHost,
 		}, gh)
@@ -321,7 +321,7 @@ func TestShiftLeftRunnerHookBinaryIntegrity(t *testing.T) {
 
 		localHost := newFakeHost(RunnerModeHost, "xd", 501, "/Users/xd")
 		gh := &GitHubClient{GHTokenFn: func(string) (string, error) { return "gh-token", nil }}
-		mgr, _ := newOpsManager(t, map[string]*fakeRunnerHost{
+		mgr, _ := newFakeManager(t, map[string]*fakeRunnerHost{
 			RunnerModeOffscreen: host,
 			RunnerModeHost:      localHost,
 		}, gh)
@@ -492,7 +492,7 @@ func TestShiftLeftRunnerHookBinaryIntegrity(t *testing.T) {
 		host.launchd[WatchdogLabel] = LaunchdStatus{Loaded: true, PID: 9002, State: "running"}
 
 		gh := &GitHubClient{GHTokenFn: func(string) (string, error) { return "gh-token", nil }}
-		mgr, _ := newOpsManager(t, map[string]*fakeRunnerHost{RunnerModeHost: host}, gh)
+		mgr, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeHost: host}, gh)
 		mgr.WatchdogHost = host
 		mgr.AquarunBin = "/usr/local/bin/aquarun"
 		mgr.Sleep = func(time.Duration) {}
@@ -790,7 +790,7 @@ func TestShiftLeftRunnerHookBinaryIntegrity(t *testing.T) {
 		host.launchd[WatchdogLabel] = LaunchdStatus{Loaded: true, PID: 9010, State: "running"}
 
 		gh := &GitHubClient{GHTokenFn: func(string) (string, error) { return "gh-token", nil }}
-		mgr, _ := newOpsManager(t, map[string]*fakeRunnerHost{RunnerModeHost: host}, gh)
+		mgr, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeHost: host}, gh)
 		mgr.WatchdogHost = host
 		mgr.AquarunBin = "/usr/local/bin/aquarun"
 		mgr.Sleep = func(time.Duration) {}

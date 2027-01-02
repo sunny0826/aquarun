@@ -1,10 +1,8 @@
 package aquarun
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,82 +10,51 @@ import (
 	"time"
 )
 
-type launchdRaceHost struct {
-	*fakeRunnerHost
-	transientBootFailures int
-	pendingFailures       map[string]int
-	bootstrapAttempts     int
-}
-
-func newLaunchdRaceHost(base *fakeRunnerHost, transientFailures int) *launchdRaceHost {
-	return &launchdRaceHost{
-		fakeRunnerHost:        base,
-		transientBootFailures: transientFailures,
-		pendingFailures:       map[string]int{},
+func configureLaunchdExit5Race(h *fakeRunnerHost, transientFailures int) *int {
+	pending := map[string]int{}
+	attempts := 0
+	h.bootoutFn = func(label, plistPath string) error {
+		if err := h.defaultLaunchctlBootout(label, plistPath); err != nil {
+			return err
+		}
+		if transientFailures > 0 {
+			pending[plistPath] = transientFailures
+		}
+		return nil
 	}
-}
-
-func (h *launchdRaceHost) LaunchctlBootout(label, plistPath string) error {
-	if err := h.fakeRunnerHost.LaunchctlBootout(label, plistPath); err != nil {
-		return err
+	h.bootstrapFn = func(plistPath string) error {
+		attempts++
+		if rem := pending[plistPath]; rem > 0 {
+			pending[plistPath] = rem - 1
+			return fmt.Errorf("launchctl bootstrap gui/%d %s: exit status 5 (Bootstrap failed: 5: Input/output error)", h.uid, plistPath)
+		}
+		return h.defaultLaunchctlBootstrap(plistPath)
 	}
-	if h.transientBootFailures > 0 {
-		h.pendingFailures[plistPath] = h.transientBootFailures
-	}
-	return nil
-}
-
-func (h *launchdRaceHost) LaunchctlBootstrap(plistPath string) error {
-	h.bootstrapAttempts++
-	if rem := h.pendingFailures[plistPath]; rem > 0 {
-		h.pendingFailures[plistPath] = rem - 1
-		return fmt.Errorf("launchctl bootstrap gui/%d %s: exit status 5 (Bootstrap failed: 5: Input/output error)", h.uid, plistPath)
-	}
-	return h.fakeRunnerHost.LaunchctlBootstrap(plistPath)
+	return &attempts
 }
 
 func TestShiftLeftLaunchdRebootstrapRaceAndAudit(t *testing.T) {
 	home := "/Users/e2e"
 	localHome := "/Users/xd"
-	baseOff := newFakeHost(RunnerModeOffscreen, "e2e", 502, home)
-	baseLocal := newFakeHost(RunnerModeHost, "xd", 501, localHome)
-	offHost := newLaunchdRaceHost(baseOff, 2)
-	localHost := newLaunchdRaceHost(baseLocal, 2)
+	offHost := newFakeHost(RunnerModeOffscreen, "e2e", 502, home)
+	localHost := newFakeHost(RunnerModeHost, "xd", 501, localHome)
+	_ = configureLaunchdExit5Race(offHost, 2)
+	_ = configureLaunchdExit5Race(localHost, 2)
 
 	tarBytes := makeRunnerTarGz(t)
-	releaseServer, _ := newRunnerReleaseServer(t, tarBytes)
-	defer releaseServer.Close()
-
-	mgr := &RunnerManager{
-		ConfigPath:   filepath.Join(t.TempDir(), "missing-config.json"),
-		Config:       DefaultConfig(),
-		Actor:        "agent",
-		FlagMode:     RunnerModeOffscreen,
-		FlagUser:     "e2e",
-		EventsPath:   filepath.Join(t.TempDir(), "runner-events.jsonl"),
-		CacheDir:     t.TempDir(),
-		WatchdogHost: localHost,
-		AquarunBin:   "/usr/local/bin/aquarun",
-		GOARCH:       "arm64",
-		GOOS:         "darwin",
-		GitHub: &GitHubClient{
-			HTTPClient:            releaseServer.Client(),
-			RunnerReleasesAPIBase: releaseServer.URL,
-			GHTokenFn: func(string) (string, error) {
-				return "", errors.New("no token")
-			},
-		},
-		Sleep: func(time.Duration) {},
-		HostFactory: func(mode string) (RunnerHost, error) {
-			if mode == RunnerModeOffscreen {
-				return offHost, nil
-			}
-			return localHost, nil
-		},
-	}
+	gh, _ := newReleaseGitHubForOps(t, tarBytes)
+	mgr, _ := newFakeManager(t, map[string]*fakeRunnerHost{
+		RunnerModeOffscreen: offHost,
+		RunnerModeHost:      localHost,
+	}, gh)
+	mgr.Actor = "agent"
+	mgr.FlagMode = RunnerModeOffscreen
+	mgr.FlagUser = "e2e"
+	mgr.WatchdogHost = localHost
+	mgr.Sleep = func(time.Duration) {}
 
 	dir := RunnerInstallDir(home, "aquarun")
-	seedFakeRunner(t, baseOff, home, RunnerRecord{
+	seedFakeRunner(t, offHost, home, RunnerRecord{
 		ID:          "aquarun",
 		Dir:         dir,
 		Mode:        RunnerModeOffscreen,
@@ -305,16 +272,6 @@ func TestShiftLeftObservabilityAndHygiene(t *testing.T) {
 	})
 
 	t.Run("watchdog_logs_transitions_and_errors_to_stderr", func(t *testing.T) {
-		origStderr := os.Stderr
-		r, w, err := os.Pipe()
-		if err != nil {
-			t.Fatal(err)
-		}
-		os.Stderr = w
-		defer func() {
-			os.Stderr = origStderr
-		}()
-
 		engine := &WatchdogEngine{
 			Interval:         30 * time.Second,
 			KeepAwakeEnabled: false,
@@ -326,15 +283,12 @@ func TestShiftLeftObservabilityAndHygiene(t *testing.T) {
 				return nil, nil, errors.New("simulated scan failure")
 			},
 		}
-		_ = engine.Step()
-
-		_ = w.Close()
-		os.Stderr = origStderr
-		var buf bytes.Buffer
-		_, _ = io.Copy(&buf, r)
-		_ = r.Close()
-		if !strings.Contains(buf.String(), "simulated scan failure") {
-			t.Fatalf("watchdog must write scan errors to stderr/watchdog.log, got %q", buf.String())
+		_, _, errOut := captureTestStdio(t, func() int {
+			_ = engine.Step()
+			return 0
+		})
+		if !strings.Contains(errOut, "simulated scan failure") {
+			t.Fatalf("watchdog must write scan errors to stderr/watchdog.log, got %q", errOut)
 		}
 	})
 

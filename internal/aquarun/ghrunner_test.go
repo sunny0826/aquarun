@@ -53,18 +53,25 @@ type fakeRunnerHost struct {
 	busy      map[string]int
 	dirSizes  map[string]int64
 
-	runs         []fakeRunCall
-	runFn        func(cmd string, stdin []byte) ([]byte, error)
-	extracts     []fakeExtractCall
-	extractErr   error
-	bootstrapped []string
-	bootouts     []string
-	kickstarts   []string
-	bootstrapErr error
-	bootoutErr   error
-	kickstartErr error
-	globErr      error
-	removedAll   []string
+	runs             []fakeRunCall
+	runFn            func(cmd string, stdin []byte) ([]byte, error)
+	readFileFn       func(path string) ([]byte, error)
+	launchctlPrintFn func(label string) (LaunchdStatus, error)
+	bootstrapFn      func(plistPath string) error
+	bootoutFn        func(label, plistPath string) error
+	kickstartFn      func(label string) error
+	rpcCalls         int
+	rpcLog           []string
+	extracts         []fakeExtractCall
+	extractErr       error
+	bootstrapped     []string
+	bootouts         []string
+	kickstarts       []string
+	bootstrapErr     error
+	bootoutErr       error
+	kickstartErr     error
+	globErr          error
+	removedAll       []string
 }
 
 func newFakeHost(mode, user string, uid int, home string) *fakeRunnerHost {
@@ -97,11 +104,22 @@ func (h *fakeRunnerHost) HomeDir() (string, error) {
 	}
 	return h.home, nil
 }
+func (h *fakeRunnerHost) recordRPC(op string) {
+	h.rpcCalls++
+	h.rpcLog = append(h.rpcLog, op)
+}
+
+func (h *fakeRunnerHost) resetRPC() {
+	h.rpcCalls = 0
+	h.rpcLog = nil
+}
+
 func (h *fakeRunnerHost) AquaSessionReady() (bool, string) {
+	h.recordRPC("AquaSessionReady")
 	return h.aquaReady, h.aquaDetail
 }
 
-func (h *fakeRunnerHost) ReadFile(path string) ([]byte, error) {
+func (h *fakeRunnerHost) defaultReadFile(path string) ([]byte, error) {
 	raw, ok := h.files[path]
 	if !ok {
 		return nil, fmt.Errorf("open %s: no such file or directory", path)
@@ -109,7 +127,16 @@ func (h *fakeRunnerHost) ReadFile(path string) ([]byte, error) {
 	return append([]byte(nil), raw...), nil
 }
 
+func (h *fakeRunnerHost) ReadFile(path string) ([]byte, error) {
+	h.recordRPC("ReadFile:" + filepath.Base(path))
+	if h.readFileFn != nil {
+		return h.readFileFn(path)
+	}
+	return h.defaultReadFile(path)
+}
+
 func (h *fakeRunnerHost) WriteFile(path string, data []byte, perm os.FileMode) error {
+	h.recordRPC("WriteFile:" + filepath.Base(path))
 	if err, ok := h.writeErrs[path]; ok && err != nil {
 		return err
 	}
@@ -122,6 +149,7 @@ func (h *fakeRunnerHost) WriteFile(path string, data []byte, perm os.FileMode) e
 }
 
 func (h *fakeRunnerHost) Remove(path string) error {
+	h.recordRPC("Remove:" + filepath.Base(path))
 	delete(h.files, path)
 	delete(h.perms, path)
 	delete(h.execBins, path)
@@ -130,6 +158,7 @@ func (h *fakeRunnerHost) Remove(path string) error {
 }
 
 func (h *fakeRunnerHost) RemoveAll(path string) error {
+	h.recordRPC("RemoveAll:" + filepath.Base(path))
 	h.removedAll = append(h.removedAll, path)
 	for p := range h.files {
 		if p == path || strings.HasPrefix(p, path+"/") {
@@ -152,6 +181,7 @@ func (h *fakeRunnerHost) RemoveAll(path string) error {
 }
 
 func (h *fakeRunnerHost) MkdirAll(path string, perm os.FileMode) error {
+	h.recordRPC("MkdirAll:" + filepath.Base(path))
 	for dir := path; dir != "/" && dir != "."; dir = filepath.Dir(dir) {
 		if !h.dirs[dir] {
 			h.dirs[dir] = true
@@ -163,6 +193,7 @@ func (h *fakeRunnerHost) MkdirAll(path string, perm os.FileMode) error {
 }
 
 func (h *fakeRunnerHost) PathExists(path string) (bool, bool, error) {
+	h.recordRPC("PathExists:" + filepath.Base(path))
 	if _, ok := h.files[path]; ok {
 		return true, false, nil
 	}
@@ -176,6 +207,7 @@ func (h *fakeRunnerHost) PathExists(path string) (bool, bool, error) {
 }
 
 func (h *fakeRunnerHost) Glob(pattern string) ([]string, error) {
+	h.recordRPC("Glob:" + filepath.Base(pattern))
 	if h.globErr != nil {
 		return nil, h.globErr
 	}
@@ -190,6 +222,7 @@ func (h *fakeRunnerHost) Glob(pattern string) ([]string, error) {
 }
 
 func (h *fakeRunnerHost) Run(shellCmd string, stdin []byte) ([]byte, error) {
+	h.recordRPC("Run")
 	h.runs = append(h.runs, fakeRunCall{Cmd: shellCmd, Stdin: append([]byte(nil), stdin...)})
 	if h.runFn != nil {
 		return h.runFn(shellCmd, stdin)
@@ -198,6 +231,7 @@ func (h *fakeRunnerHost) Run(shellCmd string, stdin []byte) ([]byte, error) {
 }
 
 func (h *fakeRunnerHost) ExtractTarGz(tarBytes []byte, destDir string) error {
+	h.recordRPC("ExtractTarGz")
 	h.extracts = append(h.extracts, fakeExtractCall{Dest: destDir, Size: len(tarBytes)})
 	if h.extractErr != nil {
 		return h.extractErr
@@ -207,14 +241,22 @@ func (h *fakeRunnerHost) ExtractTarGz(tarBytes []byte, destDir string) error {
 	return nil
 }
 
-func (h *fakeRunnerHost) LaunchctlPrint(label string) (LaunchdStatus, error) {
+func (h *fakeRunnerHost) defaultLaunchctlPrint(label string) (LaunchdStatus, error) {
 	if err, ok := h.launchdEr[label]; ok {
 		return LaunchdStatus{}, err
 	}
 	return h.launchd[label], nil
 }
 
-func (h *fakeRunnerHost) LaunchctlBootstrap(plistPath string) error {
+func (h *fakeRunnerHost) LaunchctlPrint(label string) (LaunchdStatus, error) {
+	h.recordRPC("LaunchctlPrint:" + label)
+	if h.launchctlPrintFn != nil {
+		return h.launchctlPrintFn(label)
+	}
+	return h.defaultLaunchctlPrint(label)
+}
+
+func (h *fakeRunnerHost) defaultLaunchctlBootstrap(plistPath string) error {
 	h.bootstrapped = append(h.bootstrapped, plistPath)
 	if h.bootstrapErr != nil {
 		return h.bootstrapErr
@@ -233,7 +275,15 @@ func (h *fakeRunnerHost) LaunchctlBootstrap(plistPath string) error {
 	return nil
 }
 
-func (h *fakeRunnerHost) LaunchctlBootout(label, plistPath string) error {
+func (h *fakeRunnerHost) LaunchctlBootstrap(plistPath string) error {
+	h.recordRPC("LaunchctlBootstrap:" + filepath.Base(plistPath))
+	if h.bootstrapFn != nil {
+		return h.bootstrapFn(plistPath)
+	}
+	return h.defaultLaunchctlBootstrap(plistPath)
+}
+
+func (h *fakeRunnerHost) defaultLaunchctlBootout(label, plistPath string) error {
 	h.bootouts = append(h.bootouts, label)
 	if h.bootoutErr != nil {
 		return h.bootoutErr
@@ -253,7 +303,19 @@ func (h *fakeRunnerHost) LaunchctlBootout(label, plistPath string) error {
 	return nil
 }
 
+func (h *fakeRunnerHost) LaunchctlBootout(label, plistPath string) error {
+	h.recordRPC("LaunchctlBootout:" + label)
+	if h.bootoutFn != nil {
+		return h.bootoutFn(label, plistPath)
+	}
+	return h.defaultLaunchctlBootout(label, plistPath)
+}
+
 func (h *fakeRunnerHost) LaunchctlKickstart(label string) error {
+	h.recordRPC("LaunchctlKickstart:" + label)
+	if h.kickstartFn != nil {
+		return h.kickstartFn(label)
+	}
 	h.kickstarts = append(h.kickstarts, label)
 	if h.kickstartErr != nil {
 		return h.kickstartErr
@@ -263,6 +325,7 @@ func (h *fakeRunnerHost) LaunchctlKickstart(label string) error {
 }
 
 func (h *fakeRunnerHost) DetectBusyWorker(runnerDir string) (int, bool) {
+	h.recordRPC("DetectBusyWorker")
 	if pid := h.busy[filepath.Clean(runnerDir)]; pid > 0 {
 		return pid, true
 	}
@@ -332,6 +395,13 @@ func newFakeManager(t *testing.T, hosts map[string]*fakeRunnerHost, gh *GitHubCl
 		},
 	}
 	return mgr, cfgPath
+}
+
+func clearPassthroughEnv(t *testing.T) {
+	t.Helper()
+	for _, key := range passthroughEnvKeys {
+		t.Setenv(key, "")
+	}
 }
 
 func envLookupNone(string) string { return "" }
@@ -980,9 +1050,7 @@ func TestResolveRunnerTokenPriorityAndAutoMint(t *testing.T) {
 }
 
 func TestBuildRunnerPlistRoundTrip(t *testing.T) {
-	for _, key := range passthroughEnvKeys {
-		t.Setenv(key, "")
-	}
+	clearPassthroughEnv(t)
 	t.Setenv("HTTP_PROXY", "http://proxy.local:8080")
 	home := t.TempDir()
 	runnerDir := filepath.Join(home, ".local", "share", "aquarun", "runners", "demo")
@@ -1726,9 +1794,7 @@ func seedFakeRunner(t *testing.T, host *fakeRunnerHost, home string, rec RunnerR
 }
 
 func dotRunnerFixture(agentName, githubURL string) []byte {
-	return append([]byte{0xef, 0xbb, 0xbf}, []byte(fmt.Sprintf(
-		`{"agentId":1,"agentName":%q,"poolId":1,"poolName":"Default","gitHubUrl":%q,"workFolder":"_work"}`, agentName, githubURL,
-	))...)
+	return opsDotRunner("1", agentName, githubURL)
 }
 
 func TestRunnerManagerListAndStatus(t *testing.T) {

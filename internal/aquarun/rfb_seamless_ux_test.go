@@ -962,16 +962,6 @@ func TestPrivilegedPowerHelperAndConnectKeychainFlags(t *testing.T) {
 	}
 }
 
-type failingKickstartHost struct {
-	*fakeRunnerHost
-}
-
-func (h failingKickstartHost) LaunchctlKickstart(label string) error {
-	h.kickstarts = append(h.kickstarts, label)
-	h.launchd[label] = LaunchdStatus{Loaded: true, State: "waiting", HasLastExit: true, LastExitCode: 1}
-	return nil
-}
-
 func TestHeadlessReviewRegressions(t *testing.T) {
 	t.Run("structured_plist_lock_parsing", func(t *testing.T) {
 		unlockedXML := []byte(`<plist version="1.0"><dict><key>IOConsoleUsers</key><array><dict><key>kCGSSessionUserIDKey</key><integer>502</integer><key>kCGSSessionUserNameKey</key><string>e2e</string><key>kCGSessionLoginDoneKey</key><true/><key>CGSSessionScreenIsLocked</key><false/></dict></array></dict></plist>`)
@@ -1232,7 +1222,12 @@ func TestHeadlessReviewRegressions(t *testing.T) {
 
 	t.Run("watchdog_restart_fails_if_not_running", func(t *testing.T) {
 		home := t.TempDir()
-		h := failingKickstartHost{newFakeHost(RunnerModeHost, "owner", 501, home)}
+		h := newFakeHost(RunnerModeHost, "owner", 501, home)
+		h.kickstartFn = func(label string) error {
+			h.kickstarts = append(h.kickstarts, label)
+			h.launchd[label] = LaunchdStatus{Loaded: true, State: "waiting", HasLastExit: true, LastExitCode: 1}
+			return nil
+		}
 		h.files[WatchdogPlistPath(home)] = []byte("<plist/>")
 		h.launchd[WatchdogLabel] = LaunchdStatus{Loaded: true, PID: 1234, State: "running"}
 		m := &RunnerManager{

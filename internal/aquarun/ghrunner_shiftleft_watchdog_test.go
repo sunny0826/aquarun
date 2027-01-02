@@ -8,61 +8,6 @@ import (
 	"time"
 )
 
-type countingRunnerHost struct {
-	*fakeRunnerHost
-	rpcCalls int
-	callLog  []string
-}
-
-func newCountingRunnerHost(base *fakeRunnerHost) *countingRunnerHost {
-	return &countingRunnerHost{fakeRunnerHost: base}
-}
-
-func (h *countingRunnerHost) record(op string) {
-	h.rpcCalls++
-	h.callLog = append(h.callLog, op)
-}
-
-func (h *countingRunnerHost) reset() {
-	h.rpcCalls = 0
-	h.callLog = nil
-}
-
-func (h *countingRunnerHost) AquaSessionReady() (bool, string) {
-	h.record("AquaSessionReady")
-	return h.fakeRunnerHost.AquaSessionReady()
-}
-
-func (h *countingRunnerHost) ReadFile(path string) ([]byte, error) {
-	h.record("ReadFile:" + filepath.Base(path))
-	return h.fakeRunnerHost.ReadFile(path)
-}
-
-func (h *countingRunnerHost) PathExists(path string) (bool, bool, error) {
-	h.record("PathExists:" + filepath.Base(path))
-	return h.fakeRunnerHost.PathExists(path)
-}
-
-func (h *countingRunnerHost) Glob(pattern string) ([]string, error) {
-	h.record("Glob:" + filepath.Base(pattern))
-	return h.fakeRunnerHost.Glob(pattern)
-}
-
-func (h *countingRunnerHost) Run(shellCmd string, stdin []byte) ([]byte, error) {
-	h.record("Run")
-	return h.fakeRunnerHost.Run(shellCmd, stdin)
-}
-
-func (h *countingRunnerHost) LaunchctlPrint(label string) (LaunchdStatus, error) {
-	h.record("LaunchctlPrint:" + label)
-	return h.fakeRunnerHost.LaunchctlPrint(label)
-}
-
-func (h *countingRunnerHost) DetectBusyWorker(runnerDir string) (int, bool) {
-	h.record("DetectBusyWorker")
-	return h.fakeRunnerHost.DetectBusyWorker(runnerDir)
-}
-
 func TestShiftLeftWatchdogStateMachineMatrix(t *testing.T) {
 	t.Run("pending_aqua_auto_resumes_on_unlock", func(t *testing.T) {
 		offHome := t.TempDir()
@@ -514,12 +459,10 @@ func TestShiftLeftWatchdogStateMachineMatrix(t *testing.T) {
 func TestShiftLeftWatchdogRPCBudget(t *testing.T) {
 	offHome := "/Users/e2e"
 	hostHome := "/Users/xd"
-	baseOff := newFakeHost(RunnerModeOffscreen, "e2e", 502, offHome)
-	baseLocal := newFakeHost(RunnerModeHost, "xd", 501, hostHome)
-	offHost := newCountingRunnerHost(baseOff)
-	localHost := newCountingRunnerHost(baseLocal)
+	offHost := newFakeHost(RunnerModeOffscreen, "e2e", 502, offHome)
+	localHost := newFakeHost(RunnerModeHost, "xd", 501, hostHome)
 
-	seedFakeRunner(t, baseOff, offHome, RunnerRecord{
+	seedFakeRunner(t, offHost, offHome, RunnerRecord{
 		ID:          "aquarun",
 		Dir:         RunnerInstallDir(offHome, "aquarun"),
 		Mode:        RunnerModeOffscreen,
@@ -532,7 +475,7 @@ func TestShiftLeftWatchdogRPCBudget(t *testing.T) {
 		launchd:     &LaunchdStatus{Loaded: true, PID: 4242, State: "running"},
 		dotRunner:   opsDotRunner("1", "aquarun", "https://github.com/sunny0826/aquarun"),
 	})
-	seedFakeRunner(t, baseLocal, hostHome, RunnerRecord{
+	seedFakeRunner(t, localHost, hostHome, RunnerRecord{
 		ID:          "inferyard-64g",
 		Dir:         RunnerInstallDir(hostHome, "inferyard-64g"),
 		Mode:        RunnerModeHost,
@@ -547,22 +490,19 @@ func TestShiftLeftWatchdogRPCBudget(t *testing.T) {
 	})
 
 	offFactoryCalls := 0
-	mgr := &RunnerManager{
-		ConfigPath:   filepath.Join(t.TempDir(), "missing-config.json"),
-		Config:       DefaultConfig(),
-		FlagMode:     RunnerModeOffscreen,
-		FlagUser:     "e2e",
-		EventsPath:   filepath.Join(t.TempDir(), "runner-events.jsonl"),
-		WatchdogHost: localHost,
-		GOARCH:       "arm64",
-		GOOS:         "darwin",
-		HostFactory: func(mode string) (RunnerHost, error) {
-			if mode == RunnerModeOffscreen {
-				offFactoryCalls++
-				return offHost, nil
-			}
-			return localHost, nil
-		},
+	mgr, _ := newFakeManager(t, map[string]*fakeRunnerHost{
+		RunnerModeOffscreen: offHost,
+		RunnerModeHost:      localHost,
+	}, nil)
+	mgr.FlagMode = RunnerModeOffscreen
+	mgr.FlagUser = "e2e"
+	mgr.WatchdogHost = localHost
+	baseFactory := mgr.HostFactory
+	mgr.HostFactory = func(mode string) (RunnerHost, error) {
+		if mode == RunnerModeOffscreen {
+			offFactoryCalls++
+		}
+		return baseFactory(mode)
 	}
 
 	engine := &WatchdogEngine{
@@ -579,24 +519,24 @@ func TestShiftLeftWatchdogRPCBudget(t *testing.T) {
 	_ = engine.Step()
 
 	offFactoryCalls = 0
-	offHost.reset()
+	offHost.resetRPC()
 	_ = engine.Step()
 	if offFactoryCalls > 1 {
 		t.Fatalf("watchdog tick instantiated offscreen host %d times (want <= 1)", offFactoryCalls)
 	}
 	if offHost.rpcCalls > 4 {
-		t.Fatalf("watchdog unlocked tick made %d offscreen RPCs (budget <= 4): %v", offHost.rpcCalls, offHost.callLog)
+		t.Fatalf("watchdog unlocked tick made %d offscreen RPCs (budget <= 4): %v", offHost.rpcCalls, offHost.rpcLog)
 	}
 
-	baseOff.aquaReady = false
-	baseOff.aquaDetail = `user "e2e" GUI session is locked`
+	offHost.aquaReady = false
+	offHost.aquaDetail = `user "e2e" GUI session is locked`
 	_ = engine.Step()
 
 	offFactoryCalls = 0
-	offHost.reset()
+	offHost.resetRPC()
 	_ = engine.Step()
 	if offHost.rpcCalls > 2 {
-		t.Fatalf("watchdog steady-state locked tick made %d offscreen RPCs (budget <= 2): %v", offHost.rpcCalls, offHost.callLog)
+		t.Fatalf("watchdog steady-state locked tick made %d offscreen RPCs (budget <= 2): %v", offHost.rpcCalls, offHost.rpcLog)
 	}
 }
 

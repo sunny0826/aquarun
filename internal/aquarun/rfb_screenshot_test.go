@@ -12,7 +12,6 @@ import (
 	"image"
 	"image/color"
 	"image/png"
-	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -300,29 +299,6 @@ func contractCaptureHeadlessRFBScreenshotEndToEndEncrypted(t *testing.T) {
 	}
 }
 
-func captureStdoutStderr(t *testing.T, fn func() int) (int, string, string) {
-	t.Helper()
-	oldOut, oldErr := os.Stdout, os.Stderr
-	rOut, wOut, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	rErr, wErr, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	os.Stdout, os.Stderr = wOut, wErr
-	rc := fn()
-	_ = wOut.Close()
-	_ = wErr.Close()
-	os.Stdout, os.Stderr = oldOut, oldErr
-	outBytes, _ := io.ReadAll(rOut)
-	errBytes, _ := io.ReadAll(rErr)
-	_ = rOut.Close()
-	_ = rErr.Close()
-	return rc, string(outBytes), string(errBytes)
-}
-
 func contractRunScreenshotCLIContracts(t *testing.T) {
 	origGOOS := screenshotGOOS
 	origHas := screenshotHasKeychainFn
@@ -336,7 +312,7 @@ func contractRunScreenshotCLIContracts(t *testing.T) {
 	})
 
 	screenshotGOOS = func() string { return "linux" }
-	rc, out, _ := captureStdoutStderr(t, func() int { return RunScreenshot([]string{"--json"}) })
+	rc, out, _ := captureTestStdio(t, func() int { return RunScreenshot([]string{"--json"}) })
 	if rc != 2 || !strings.Contains(out, "requires macOS") {
 		t.Fatalf("expected exit 2 on non-darwin, got rc=%d out=%q", rc, out)
 	}
@@ -348,18 +324,18 @@ func contractRunScreenshotCLIContracts(t *testing.T) {
 		return false
 	}
 	if selfUser := strings.TrimSpace(CurrentUsername()); selfUser != "" {
-		rc, out, _ = captureStdoutStderr(t, func() int { return RunScreenshot([]string{"--user", selfUser, "--json"}) })
+		rc, out, _ = captureTestStdio(t, func() int { return RunScreenshot([]string{"--user", selfUser, "--json"}) })
 		if rc != 2 || selfKeychainTouched {
 			t.Fatalf("expected primary user %q rejected with exit 2 before keychain lookup, got rc=%d touched=%t out=%q", selfUser, rc, selfKeychainTouched, out)
 		}
 	}
 	screenshotHasKeychainFn = func(string) bool { return false }
-	rc, out, _ = captureStdoutStderr(t, func() int { return RunScreenshot([]string{"--user", "offscreen_shot", "--display", "bad", "--json"}) })
+	rc, out, _ = captureTestStdio(t, func() int { return RunScreenshot([]string{"--user", "offscreen_shot", "--display", "bad", "--json"}) })
 	if rc != 2 || !strings.Contains(out, "invalid display selector") {
 		t.Fatalf("expected exit 2 on invalid display selector, got rc=%d out=%q", rc, out)
 	}
 
-	rc, out, _ = captureStdoutStderr(t, func() int { return RunScreenshot([]string{"--user", "offscreen_shot", "--json"}) })
+	rc, out, _ = captureTestStdio(t, func() int { return RunScreenshot([]string{"--user", "offscreen_shot", "--json"}) })
 	if rc != 2 || !strings.Contains(out, "aquarun connect --save-keychain") {
 		t.Fatalf("expected exit 2 with save-keychain guidance, got rc=%d out=%q", rc, out)
 	}
@@ -388,7 +364,7 @@ func contractRunScreenshotCLIContracts(t *testing.T) {
 	if err := os.WriteFile(outFile, []byte("old-private"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	rc, out, _ = captureStdoutStderr(t, func() int {
+	rc, out, _ = captureTestStdio(t, func() int {
 		return RunScreenshot([]string{"--user", "offscreen_shot", "--display", "main", "--json", outFile})
 	})
 	if rc != 0 {

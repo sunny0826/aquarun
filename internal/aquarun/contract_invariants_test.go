@@ -21,6 +21,45 @@ import (
 	"time"
 )
 
+func captureTestStdio(t *testing.T, fn func() int) (int, string, string) {
+	t.Helper()
+	oldOut, oldErr := os.Stdout, os.Stderr
+	rOut, wOut, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("stdout pipe: %v", err)
+	}
+	rErr, wErr, err := os.Pipe()
+	if err != nil {
+		_ = rOut.Close()
+		_ = wOut.Close()
+		t.Fatalf("stderr pipe: %v", err)
+	}
+	os.Stdout, os.Stderr = wOut, wErr
+	defer func() {
+		os.Stdout = oldOut
+		os.Stderr = oldErr
+	}()
+	outDone := make(chan string, 1)
+	errDone := make(chan string, 1)
+	go func() {
+		raw, _ := io.ReadAll(rOut)
+		outDone <- string(raw)
+	}()
+	go func() {
+		raw, _ := io.ReadAll(rErr)
+		errDone <- string(raw)
+	}()
+	rc := fn()
+	_ = wOut.Close()
+	_ = wErr.Close()
+	os.Stdout, os.Stderr = oldOut, oldErr
+	outText := <-outDone
+	errText := <-errDone
+	_ = rOut.Close()
+	_ = rErr.Close()
+	return rc, outText, errText
+}
+
 func contractCaptureOutput(t *testing.T, fn func() int) (int, string) {
 	t.Helper()
 	oldOut, oldErr := os.Stdout, os.Stderr
@@ -940,9 +979,7 @@ func TestContractValidationBoundaries(t *testing.T) {
 }
 
 func TestContractRunnerPlistDefaults(t *testing.T) {
-	for _, key := range passthroughEnvKeys {
-		t.Setenv(key, "")
-	}
+	clearPassthroughEnv(t)
 	home := t.TempDir()
 	runnerDir := filepath.Join(home, ".local", "share", "aquarun", "runners", "demo")
 	minimal := RunnerPlistSpec{ID: "demo", RunnerDir: runnerDir, HomeDir: home}

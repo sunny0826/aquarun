@@ -181,7 +181,7 @@ func TestUpdateRebuildsIsolatedEnv(t *testing.T) {
 	host := newFakeHost(RunnerModeHost, "e2e", 501, home)
 	tarBytes := makeRunnerTarGz(t)
 	gh, _ := newReleaseGitHubForOps(t, tarBytes)
-	mgr, _ := newOpsManager(t, map[string]*fakeRunnerHost{RunnerModeHost: host}, gh)
+	mgr, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeHost: host}, gh)
 	dir := RunnerInstallDir(home, "iso-up")
 	seedFakeRunner(t, host, home, RunnerRecord{ID: "iso-up", Dir: dir, Mode: RunnerModeHost}, seedRunnerOptions{
 		createDir: true, createPlist: true, configSH: true,
@@ -206,7 +206,7 @@ func TestUpdateRebuildsIsolatedEnv(t *testing.T) {
 func TestCleanWorkRemovesOnlyIsolatedTmp(t *testing.T) {
 	home := "/Users/e2e"
 	host := newFakeHost(RunnerModeHost, "e2e", 501, home)
-	mgr, _ := newOpsManager(t, map[string]*fakeRunnerHost{RunnerModeHost: host}, nil)
+	mgr, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeHost: host}, nil)
 	dir := RunnerInstallDir(home, "iso-clean")
 	seedFakeRunner(t, host, home, RunnerRecord{ID: "iso-clean", Dir: dir, Mode: RunnerModeHost}, seedRunnerOptions{createDir: true, createPlist: true})
 	tmpDir := RunnerIsolatedTmpDir(dir)
@@ -251,7 +251,7 @@ func TestCleanWorkRemovesOnlyIsolatedTmp(t *testing.T) {
 func TestStartAndRestartRebuildIsolatedEnv(t *testing.T) {
 	home := "/Users/e2e"
 	host := newFakeHost(RunnerModeHost, "e2e", 501, home)
-	mgr, _ := newOpsManager(t, map[string]*fakeRunnerHost{RunnerModeHost: host}, nil)
+	mgr, _ := newFakeManager(t, map[string]*fakeRunnerHost{RunnerModeHost: host}, nil)
 	dir := RunnerInstallDir(home, "iso-restart")
 	seedFakeRunner(t, host, home, RunnerRecord{
 		ID: "iso-restart", Dir: dir, Mode: RunnerModeHost,
